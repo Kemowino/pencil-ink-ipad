@@ -67,6 +67,7 @@ final class MacPerformanceEfficiencyTests: XCTestCase {
         XCTAssertLessThanOrEqual(zw * zh, 1_760_000, "Tier-2 Retina zoomed pixel area must stay <= 1.75 MP")
     }
 
+    @MainActor
     func testMacDiagnosticsTelemetrySnapshotAndCalibrator() {
         let weights = MacEnergyImpactCalibrator.shared.weights
         XCTAssertGreaterThan(weights.cpuWeight, 0)

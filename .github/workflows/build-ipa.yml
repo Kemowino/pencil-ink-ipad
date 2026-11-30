@@ -64,15 +64,16 @@ jobs:
 
       - name: Run Automated macOS Performance & Efficiency Tests (Track 7)
         run: |
-          HOST_ARCH=$(uname -m)
           xcodebuild \
             -project PencilInkNative.xcodeproj \
             -scheme PencilInkMac \
             -configuration Debug \
-            -destination "platform=macOS,arch=${HOST_ARCH}" \
+            -destination 'platform=macOS' \
             -derivedDataPath build-mac-test \
-            ARCHS="${HOST_ARCH}" \
             ONLY_ACTIVE_ARCH=YES \
+            CODE_SIGNING_ALLOWED=YES \
+            CODE_SIGNING_REQUIRED=NO \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
             CODE_SIGN_IDENTITY="-" \
             test
 
