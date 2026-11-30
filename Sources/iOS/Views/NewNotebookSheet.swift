@@ -102,6 +102,27 @@ private struct LiveCoverPreviewCard: View {
                                     }
                                     y += step
                                 }
+                            case .cornell:
+                                let cueX: CGFloat = sz.width * 0.30
+                                let headerY: CGFloat = 18
+                                let summaryY: CGFloat = sz.height - 22
+                                var y: CGFloat = headerY + 9
+                                while y < summaryY - 3 {
+                                    var p = Path()
+                                    p.move(to: CGPoint(x: cueX + 3, y: y))
+                                    p.addLine(to: CGPoint(x: sz.width - 6, y: y))
+                                    ctx.stroke(p, with: .color(strokeCol), lineWidth: 0.65)
+                                    y += 9
+                                }
+                                let ruleCol = Color(red: 0.78, green: 0.48, blue: 0.48)
+                                var divider = Path()
+                                divider.move(to: CGPoint(x: 6, y: headerY))
+                                divider.addLine(to: CGPoint(x: sz.width - 6, y: headerY))
+                                divider.move(to: CGPoint(x: cueX, y: headerY))
+                                divider.addLine(to: CGPoint(x: cueX, y: summaryY))
+                                divider.move(to: CGPoint(x: 6, y: summaryY))
+                                divider.addLine(to: CGPoint(x: sz.width - 6, y: summaryY))
+                                ctx.stroke(divider, with: .color(ruleCol), lineWidth: 0.85)
                             }
                         }
                     }

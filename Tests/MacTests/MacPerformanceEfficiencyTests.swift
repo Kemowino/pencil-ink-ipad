@@ -69,8 +69,8 @@ final class MacPerformanceEfficiencyTests: XCTestCase {
 
     func testMacDiagnosticsTelemetrySnapshotAndCalibrator() {
         let weights = MacEnergyImpactCalibrator.shared.weights
-        XCTAssertGreaterThan(weights.kCpuUser, 0)
-        XCTAssertGreaterThan(weights.kPkgIdleWakeup, 0)
+        XCTAssertGreaterThan(weights.cpuWeight, 0)
+        XCTAssertGreaterThan(weights.pkgIdleWakeupWeight, 0)
 
         let s1 = MacDiagnosticsCollector.captureSnapshot()
         Thread.sleep(forTimeInterval: 0.12)

@@ -113,6 +113,7 @@ targets:
     settings:
       base:
         PRODUCT_NAME: PencilInkNative
+        PRODUCT_MODULE_NAME: PencilInkNative
         PRODUCT_BUNDLE_IDENTIFIER: com.pencilink.native.mac
         ARCHS: x86_64
         ONLY_ACTIVE_ARCH: NO
