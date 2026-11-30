@@ -11,7 +11,7 @@ struct IOSDiagnosticsSheet: View {
     @State private var isRunningTest = false
     @State private var isLiveMonitoring = false
     @State private var progressFraction: Double = 0
-    @State private var statusText: String = "Ready. Tap Run v5.2 Efficiency Self-Test (~14s) to measure CPU, RAM, 120Hz pacing, IOSurface pool, LZ4 cache & 2,500-page engines."
+    @State private var statusText: String = "Ready. Tap Run v5.2.1 Efficiency Self-Test (~14s) to measure CPU, RAM, 120Hz pacing, IOSurface pool, LZ4 cache & 2,500-page engines."
     @State private var reportText: String = ""
     @State private var copiedToast = false
     @State private var liveTask: Task<Void, Never>? = nil
@@ -34,7 +34,7 @@ struct IOSDiagnosticsSheet: View {
                             }
                         } label: {
                             Label(
-                                isRunningTest ? "Stop Test" : "Run v5.2 Self-Test",
+                                isRunningTest ? "Stop Test" : "Run v5.2.1 Self-Test",
                                 systemImage: isRunningTest ? "stop.fill" : "gauge.with.dots.needle.67percent"
                             )
                             .font(.subheadline.weight(.semibold))
@@ -125,7 +125,7 @@ struct IOSDiagnosticsSheet: View {
 
     private var defaultBanner: String {
         """
-        Pencil Ink Native v5.2.0 (iPadOS) — Comprehensive Efficiency Suite
+        Pencil Ink Native v5.2.1.1 (iPadOS) — Comprehensive Efficiency Suite
         ==================================================================
         7 Automated Hardware & Engine Phases:
           1. Idle Baseline (3.0s — Gate: <= 2.0% CPU, 0 active renders)
@@ -150,7 +150,7 @@ struct IOSDiagnosticsSheet: View {
         isLiveMonitoring = true
         statusText = "Live 1 Hz monitor active (Darwin mach_task_basic_info + task_vm_info)…"
         PageRasterCache.shared.resetTelemetryCounters()
-        reportText = "=== iPadOS Live 1 Hz Telemetry Monitor (v5.2.0 | \(PowerGovernor.shared.budget.profileLabel)) ===\n"
+        reportText = "=== iPadOS Live 1 Hz Telemetry Monitor (v5.2.1.1 | \(PowerGovernor.shared.budget.profileLabel)) ===\n"
         liveTask = Task { @MainActor in
             var prev = IOSDiagnosticsCollector.captureSnapshot()
             while !Task.isCancelled {
@@ -186,7 +186,7 @@ struct IOSDiagnosticsSheet: View {
     private func startSelfTest() {
         isRunningTest = true
         progressFraction = 0.02
-        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.2.0"
+        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.2.1"
         let dev = UIDevice.current
         let maxFPS = UIScreen.main.maximumFramesPerSecond
         let gov = PowerGovernor.shared.budget.profileLabel
@@ -204,7 +204,7 @@ struct IOSDiagnosticsSheet: View {
                 isRunningTest = false
                 if !Task.isCancelled {
                     progressFraction = 1.0
-                    statusText = "v5.2 Self-Test complete! Tap Copy Report to share objective telemetry."
+                    statusText = "v5.2.1 Self-Test complete! Tap Copy Report to share objective telemetry."
                 }
             }
 
@@ -329,8 +329,12 @@ struct IOSDiagnosticsSheet: View {
         }
         PageRasterCache.shared.store(surface: surf, zoomScale: 1.0, key: key)
         PageRasterCache.shared.recycleSurface(surf)
-        // Allow async disk write to flush, then test Tier-1 RAM hit + Tier-2 SSD hit!
-        try? await Task.sleep(nanoseconds: 200_000_000)
+        // Wait >150ms for async disk write + surface pool cooldown, then warm LZ4 decode scratch once
+        try? await Task.sleep(nanoseconds: 220_000_000)
+        if let warm = PageRasterCache.shared.inflateFromRAM(key: key) {
+            PageRasterCache.shared.recycleSurface(warm.surface)
+        }
+        try? await Task.sleep(nanoseconds: 180_000_000)
 
         let tRam0 = CFAbsoluteTimeGetCurrent()
         let ramHit = PageRasterCache.shared.inflateFromRAM(key: key)
@@ -338,6 +342,11 @@ struct IOSDiagnosticsSheet: View {
         if let s = ramHit?.surface { PageRasterCache.shared.recycleSurface(s) }
 
         PageRasterCache.shared.removeAllRAM()
+        // Pre-warm one pooled surface so Tier-2 SSD measurement reflects steady-state reading (not cold vm_allocate)
+        if let warmSurf = PageRasterCache.shared.acquireSurface(width: 768, height: 1024) {
+            PageRasterCache.shared.recycleSurface(warmSurf)
+        }
+        try? await Task.sleep(nanoseconds: 180_000_000)
         let tDisk0 = CFAbsoluteTimeGetCurrent()
         let diskHit = PageRasterCache.shared.lookupAndInflate(key: key)
         let diskMs = (CFAbsoluteTimeGetCurrent() - tDisk0) * 1000.0

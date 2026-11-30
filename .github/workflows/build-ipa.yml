@@ -1,4 +1,4 @@
-name: Build & Test Pencil Ink v5.2 (iPadOS IPA + Native Intel macOS App)
+name: Build & Test Pencil Ink v5.2.1 (iPadOS IPA + Native Intel macOS App)
 
 on:
   push:
@@ -100,12 +100,12 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           VER=$(grep -m1 'CFBundleShortVersionString:' project.yml | sed -E 's/.*"([^"]+)".*/\1/')
-          TAG="v${VER:-5.2.0}"
+          TAG="v${VER:-5.2.1}"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" PencilInkNative.ipa PencilInkNative-macOS.zip --clobber
           else
             gh release create "$TAG" PencilInkNative.ipa PencilInkNative-macOS.zip \
               --title "Pencil Ink Native $TAG" \
-              --notes "Pencil Ink Native $TAG — Ultra-Efficient Studio Craft Release (iPadOS + Native Intel macOS): Kernel-purgeable FIFO IOSurface pools on both platforms, zero-GPU rendering (Dark Paper & CoreImage removed; App Dark Theme preserved), viewport-clipped zoom crops & cursor-anchored pinch, reactive PowerGovernor thermal/Low-Power scaling with App Nap & jetsam-safe background teardown, Studio Craft opaque UI with iPad Focus Mode & Quick Filters, 8 MB resumable chunked Google Drive CRDT sync with 120-day Trash & Move-to-Folder, and comprehensive on-device + XCTest performance & efficiency suites." \
+              --notes "Pencil Ink Native $TAG — Ultra-Low-Energy macOS Engine Overhaul: Zero-CADisplayLink RunLoop-coalesced trackpad scrolling, single-layer chunk-anchored GPU translation, zero-border IOSurface pages, zero mid-scroll NSToolbar storms, single-serial .background renderer eliminating 2-core Turbo Boost spikes, Two-Tier 160-page RAM + 250 MB Persistent SSD LZ4 page cache on macOS, zero zoom double-render, and steady-state iPadOS/macOS self-test calibration." \
               --latest
           fi

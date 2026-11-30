@@ -56,15 +56,15 @@ final class MacPerformanceEfficiencyTests: XCTestCase {
     func testProgressiveRendererPixelCapsStayBounded() {
         let a4 = CGSize(width: 595, height: 842)
         let (dw, dh) = MacProgressivePDFRenderer.draftPixelSize(forPageSize: a4)
-        XCTAssertLessThanOrEqual(dw * dh, 430_000, "Tier-1 Draft pixel area must stay <= 0.42 MP")
+        XCTAssertLessThanOrEqual(dw * dh, 270_000, "Tier-1 Draft pixel area must stay <= 0.26 MP")
         XCTAssertEqual(dw % 2, 0)
         XCTAssertEqual(dh % 2, 0)
 
         let (rw, rh) = MacProgressivePDFRenderer.retinaPixelSize(forViewSize: CGSize(width: 900, height: 1270), backingScale: 2.0, isZoomedIn: false)
-        XCTAssertLessThanOrEqual(rw * rh, 1_260_000, "Tier-2 Retina normal pixel area must stay <= 1.25 MP")
+        XCTAssertLessThanOrEqual(rw * rh, 930_000, "Tier-2 Retina normal pixel area must stay <= 0.92 MP")
 
         let (zw, zh) = MacProgressivePDFRenderer.retinaPixelSize(forViewSize: CGSize(width: 1800, height: 2540), backingScale: 2.0, isZoomedIn: true)
-        XCTAssertLessThanOrEqual(zw * zh, 1_760_000, "Tier-2 Retina zoomed pixel area must stay <= 1.75 MP")
+        XCTAssertLessThanOrEqual(zw * zh, 1_360_000, "Tier-2 Retina zoomed pixel area must stay <= 1.35 MP")
     }
 
     @MainActor

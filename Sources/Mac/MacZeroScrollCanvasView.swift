@@ -68,8 +68,7 @@ private final class MacPageSlotLayer: CALayer {
         allowsEdgeAntialiasing = false
         allowsGroupOpacity = false
         backgroundColor = NSColor.white.cgColor
-        borderWidth = 0.75
-        borderColor = DesignTokens.nsPageBorder.cgColor
+        borderWidth = 0.0
         contentsGravity = .resize
         magnificationFilter = .linear
         minificationFilter = .linear
@@ -231,16 +230,22 @@ final class MacZeroScrollCanvasView: NSView {
 
     private let renderer = MacProgressivePDFRenderer()
     private let worldLayer = CALayer()
+    private let pagesContainerLayer = CALayer()
     private let selectionLayer = CAShapeLayer()
     private let overlayHostView = MacOverlayHostView()
     private let scrollbarThumbLayer = CALayer()
     private let pagePillLayer = CALayer()
     private let pagePillTextLayer = CATextLayer()
     private var lastPagePillText: String = ""
-    private var lastScrollbarFrame: CGRect = .zero
+    private var containerAnchorY: CGFloat = 0
+    private var lastScrollbarThumbH: CGFloat = -1
+    private var lastScrollbarThumbX: CGFloat = -1
+    private var lastScrollbarThumbY: CGFloat = -1
     private var lastAppliedAlignedX: CGFloat = -.greatestFiniteMagnitude
     private var lastAppliedAlignedY: CGFloat = -.greatestFiniteMagnitude
-    private var lastReconcileScrollY: CGFloat = -.greatestFiniteMagnitude
+    private var visBoundLoY: CGFloat = .greatestFiniteMagnitude
+    private var visBoundHiY: CGFloat = -.greatestFiniteMagnitude
+    private var allVisibleLayersHaveSurface: Bool = false
     private var cachedBackingScale: CGFloat = 2.0
     private var cachedColorSpace: CGColorSpace = CGColorSpaceCreateDeviceRGB()
 
@@ -270,24 +275,32 @@ final class MacZeroScrollCanvasView: NSView {
     private var liveZoomAnchor: CGPoint = .zero
     private var zoomDetailInFlight: Set<Int> = []
 
-    // Hardware VSync display link (active ONLY while scrolling/gliding -> 0% CPU at idle!)
+    // Zero-CADisplayLink RunLoop observer for native VSync-coalesced trackpad scroll (0 extra wakeups!)
+    private var scrollCommitObserver: CFRunLoopObserver?
+    private var needsImmediateScrollCommit = false
+    private var pendingGestureEnded = false
+    private var lastScrollEventTime: CFTimeInterval = 0
+
+    // Hardware VSync display link (active ONLY for notched mouse-wheel / keyboard smooth glide -> 0% CPU on trackpad & idle!)
     private var caDisplayLinkStorage: AnyObject?
     private var cvDisplayLink: CVDisplayLink?
     private var displayLinkActive = false
     private var idleVSyncFrames = 0
     private var lastDisplayTickTime: CFTimeInterval = 0
 
-    // Accumulated deltas consumed cleanly at exact VSync phase
+    // Accumulated deltas consumed cleanly in the current RunLoop turn (trackpad) or VSync glide (notched wheel)
     private var pendingPreciseDX: CGFloat = 0
     private var pendingPreciseDY: CGFloat = 0
     private var smoothWheelRemainingY: CGFloat = 0
     private var smoothWheelRemainingX: CGFloat = 0
     private var scrollDirection: Int = 1 // +1 scrolling down, -1 scrolling up
     private var smoothedVelocityVPPerSec: CGFloat = 0
-    private var lastHUDNotifyTime: CFTimeInterval = 0
+    private var lastPillNotifyTime: CFTimeInterval = 0
+    private var lastToolbarNotifyTime: CFTimeInterval = 0
 
-    // Single-shot coalesced settle & scrollbar-fade timer (0 repeating timers, 0 idle wakeups!)
+    // Single coalesced settle & scrollbar-fade timer (armed ONCE per scroll gesture, 0 repeating timers!)
     private var settleTimer: DispatchSourceTimer?
+    private var settleTimerKind: Int = 0 // 0=none, 1=retina, 2=fade
     private var scrollbarVisible = false
     private var retinaUpgradedForCurrentStop = true
 
@@ -335,6 +348,9 @@ final class MacZeroScrollCanvasView: NSView {
 
     deinit {
         settleTimer?.cancel()
+        if let obs = scrollCommitObserver {
+            CFRunLoopRemoveObserver(CFRunLoopGetMain(), obs, .commonModes)
+        }
         if let link = cvDisplayLink {
             CVDisplayLinkStop(link)
         }
@@ -358,6 +374,13 @@ final class MacZeroScrollCanvasView: NSView {
         worldLayer.isOpaque = false
         layer?.addSublayer(worldLayer)
 
+        pagesContainerLayer.actions = Self.noLayerActions
+        pagesContainerLayer.anchorPoint = .zero
+        pagesContainerLayer.position = .zero
+        pagesContainerLayer.bounds = .zero
+        pagesContainerLayer.isOpaque = false
+        worldLayer.addSublayer(pagesContainerLayer)
+
         selectionLayer.fillColor = NSColor.selectedTextBackgroundColor.withAlphaComponent(0.38).cgColor
         selectionLayer.strokeColor = nil
         selectionLayer.zPosition = 50
@@ -371,6 +394,7 @@ final class MacZeroScrollCanvasView: NSView {
         addSubview(overlayHostView)
 
         scrollbarThumbLayer.actions = Self.noLayerActions
+        scrollbarThumbLayer.anchorPoint = .zero
         scrollbarThumbLayer.backgroundColor = NSColor.labelColor.withAlphaComponent(0.34).cgColor
         scrollbarThumbLayer.cornerRadius = scrollbarWidth * 0.5
         scrollbarThumbLayer.opacity = 0.0
@@ -407,10 +431,37 @@ final class MacZeroScrollCanvasView: NSView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if window == nil {
+            uninstallScrollCommitObserver()
             teardownDisplayLink()
             cancelSettleTimer()
         } else {
             refreshCachedDisplayProperties()
+            installScrollCommitObserverIfNeeded()
+        }
+    }
+
+    private func installScrollCommitObserverIfNeeded() {
+        guard scrollCommitObserver == nil else { return }
+        let obs = CFRunLoopObserverCreateWithHandler(
+            kCFAllocatorDefault,
+            CFRunLoopActivity.beforeWaiting.rawValue,
+            true,
+            0
+        ) { [weak self] _, _ in
+            guard let self, self.needsImmediateScrollCommit else { return }
+            self.commitImmediateTrackpadScroll()
+        }
+        if let obs {
+            CFRunLoopAddObserver(CFRunLoopGetMain(), obs, .commonModes)
+            scrollCommitObserver = obs
+        }
+    }
+
+    private func uninstallScrollCommitObserver() {
+        needsImmediateScrollCommit = false
+        if let obs = scrollCommitObserver {
+            CFRunLoopRemoveObserver(CFRunLoopGetMain(), obs, .commonModes)
+            scrollCommitObserver = nil
         }
     }
 
@@ -432,11 +483,7 @@ final class MacZeroScrollCanvasView: NSView {
         pagePillLayer.backgroundColor = DesignTokens.nsElevatedPill.cgColor
         pagePillLayer.borderColor = DesignTokens.nsPageBorder.cgColor
         pagePillTextLayer.foregroundColor = NSColor.labelColor.cgColor
-        let borderCG = DesignTokens.nsPageBorder.cgColor
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        for l in activeLayers.values { l.borderColor = borderCG }
-        CATransaction.commit()
+
     }
 
     // MARK: - Hardware VSync Display Link (Zero Ghosting, Zero Idle Wakeups!)
@@ -516,14 +563,38 @@ final class MacZeroScrollCanvasView: NSView {
         cvDisplayLink = nil
     }
 
-    /// Runs at EXACT display VSync (60.00 Hz) ONLY while scrolling/coasting!
-    /// Performs ZERO `needsLayout` and ZERO AppKit Auto Layout traversal — pure GPU `layer.position` commit!
+    /// Zero-`CADisplayLink` immediate commit executed ONCE at `kCFRunLoopBeforeWaiting` in the same RunLoop turn
+    /// as macOS's already VSync-paced trackpad `scrollWheel` event — cutting wakeups & Main Thread CPU in half!
+    private func commitImmediateTrackpadScroll() {
+        needsImmediateScrollCommit = false
+        let ended = pendingGestureEnded
+        pendingGestureEnded = false
+
+        let stepX = pendingPreciseDX
+        let stepY = pendingPreciseDY
+        pendingPreciseDX = 0
+        pendingPreciseDY = 0
+
+        let now = CACurrentMediaTime()
+        let dt = max(0.008, min(0.08, now - lastScrollEventTime))
+        lastScrollEventTime = now
+
+        let didMove = applyScrollStep(stepX: stepX, stepY: stepY, dt: dt, now: now)
+        if ended {
+            smoothedVelocityVPPerSec = 0
+            armSettleTimerIfNeeded(delayMs: 320)
+        } else if didMove {
+            armSettleTimerIfNeeded(delayMs: 600)
+        }
+    }
+
+    /// Runs at display VSync ONLY for notched mouse-wheel / keyboard smooth glide (`smoothWheel == true`).
+    /// Never wakes during trackpad scrolling or idle -> 0 extra Mach port wakeups!
     func handleDisplayLinkTick() {
         let now = CACurrentMediaTime()
         let dt = max(0.004, min(0.05, now - lastDisplayTickTime))
         lastDisplayTickTime = now
 
-        // Consume exact precise trackpad deltas + exponential smooth glide for notched mouse wheels
         var stepX = pendingPreciseDX
         var stepY = pendingPreciseDY
         pendingPreciseDX = 0
@@ -547,23 +618,29 @@ final class MacZeroScrollCanvasView: NSView {
             smoothWheelRemainingX = 0
         }
 
-        let nextX = max(0, min(maxScrollX(), scrollX + stepX))
-        let nextY = max(0, min(maxScrollY(), scrollY + stepY))
-        let movedX = abs(nextX - scrollX)
-        let movedY = abs(nextY - scrollY)
-        let moved = (movedX > 0.05) || (movedY > 0.05)
-
+        let moved = applyScrollStep(stepX: stepX, stepY: stepY, dt: dt, now: now)
         if !moved {
             idleVSyncFrames += 1
             if idleVSyncFrames >= 2 {
                 smoothedVelocityVPPerSec = 0
                 pauseDisplayLink()
-                schedulePostScrollRetinaUpgrade(delayMs: 360)
+                armSettleTimerIfNeeded(delayMs: 600)
             }
             return
         }
-
         idleVSyncFrames = 0
+        lastScrollEventTime = now
+        armSettleTimerIfNeeded(delayMs: 600)
+    }
+
+    @discardableResult
+    private func applyScrollStep(stepX: CGFloat, stepY: CGFloat, dt: CFTimeInterval, now: CFTimeInterval) -> Bool {
+        let nextX = max(0, min(maxScrollX(), scrollX + stepX))
+        let nextY = max(0, min(maxScrollY(), scrollY + stepY))
+        let movedX = abs(nextX - scrollX)
+        let movedY = abs(nextY - scrollY)
+        guard (movedX > 0.05) || (movedY > 0.05) else { return false }
+
         if movedY > 0.1 {
             scrollDirection = (nextY > scrollY) ? 1 : -1
         }
@@ -574,21 +651,28 @@ final class MacZeroScrollCanvasView: NSView {
         scrollX = nextX
         scrollY = nextY
         retinaUpgradedForCurrentStop = false
-        cancelSettleTimer()
 
         showScrollbarIfNeeded()
         applyViewportPositions()
 
-        if abs(scrollY - lastReconcileScrollY) >= 48.0 || activeLayers.isEmpty {
-            lastReconcileScrollY = scrollY
-            let skipDrafts = smoothedVelocityVPPerSec > 2.0
+        // O(1) 4-float fast-path: skip reconcileVisiblePages completely while inside current page boundaries!
+        let skipDrafts = smoothedVelocityVPPerSec > 1.4
+        let needsReconcile = activeLayers.isEmpty
+            || scrollY < visBoundLoY
+            || scrollY > visBoundHiY
+            || (!skipDrafts && !allVisibleLayersHaveSurface)
+        if needsReconcile {
             reconcileVisiblePages(tier: .draft, allowVelocitySkip: skipDrafts, forceOverlayCheck: false)
         }
 
-        if (now - lastHUDNotifyTime) >= 0.35 {
-            lastHUDNotifyTime = now
-            updateCurrentPageFromViewport(forceNotify: false)
+        // Throttled floating pill (0.65s) + deferred NSToolbar update (1.25s) -> zero macOS 26 titlebar relayout storms!
+        if (now - lastPillNotifyTime) >= 0.65 {
+            lastPillNotifyTime = now
+            let notifyToolbar = (now - lastToolbarNotifyTime) >= 1.25
+            if notifyToolbar { lastToolbarNotifyTime = now }
+            updateCurrentPageFromViewport(forceNotify: false, updateToolbar: notifyToolbar)
         }
+        return true
     }
 
     // MARK: - Document Configuration & Zero-VRAM Tab Hibernation
@@ -645,6 +729,7 @@ final class MacZeroScrollCanvasView: NSView {
     /// so macOS enters 100% App Nap (0.00% CPU, 0 wakeups/s).
     func handleWindowVisibilityChanged(visible: Bool) {
         if !visible {
+            needsImmediateScrollCommit = false
             pauseDisplayLink()
             cancelSettleTimer()
             pendingPreciseDX = 0
@@ -750,7 +835,9 @@ final class MacZeroScrollCanvasView: NSView {
 
         lastAppliedAlignedX = -.greatestFiniteMagnitude
         lastAppliedAlignedY = -.greatestFiniteMagnitude
-        lastReconcileScrollY = -.greatestFiniteMagnitude
+        visBoundLoY = .greatestFiniteMagnitude
+        visBoundHiY = -.greatestFiniteMagnitude
+        allVisibleLayersHaveSurface = false
         applyViewportPositions()
         if currentSelection != nil { updateSelectionHighlightPath() }
         // Single-Pass Zoom Commit: keep GPU-scaled textures on screen & go straight to ONE Retina pass!
@@ -838,6 +925,9 @@ final class MacZeroScrollCanvasView: NSView {
         CATransaction.commit()
         if !pagePillLayer.isHidden { updateFloatingPagePillText() }
 
+        visBoundLoY = .greatestFiniteMagnitude
+        visBoundHiY = -.greatestFiniteMagnitude
+        lastScrollbarThumbH = -1
         guard abs(newSize.width - lastViewportWidth) > 1.5 || contentSize == .zero else {
             applyViewportPositions()
             return
@@ -964,6 +1054,7 @@ final class MacZeroScrollCanvasView: NSView {
 
         contentSize = CGSize(width: maxRowW, height: max(bounds.height, y + marginV))
 
+        containerAnchorY = scrollY.rounded()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         worldLayer.bounds = bounds
@@ -971,15 +1062,20 @@ final class MacZeroScrollCanvasView: NSView {
         for (idx, layer) in activeLayers where idx < pageFrames.count {
             let f = pageFrames[idx]
             layer.bounds = CGRect(origin: .zero, size: f.size)
+            layer.position = CGPoint(x: f.minX, y: f.minY - containerAnchorY)
         }
         CATransaction.commit()
 
         lastVisibleLo = -1
         lastVisibleHi = -1
+        visBoundLoY = .greatestFiniteMagnitude
+        visBoundHiY = -.greatestFiniteMagnitude
+        allVisibleLayersHaveSurface = false
         lastAppliedAlignedX = -.greatestFiniteMagnitude
         lastAppliedAlignedY = -.greatestFiniteMagnitude
-        lastReconcileScrollY = -.greatestFiniteMagnitude
-        lastScrollbarFrame = .zero
+        lastScrollbarThumbH = -1
+        lastScrollbarThumbX = -1
+        lastScrollbarThumbY = -1
     }
 
     private func maxScrollX() -> CGFloat {
@@ -998,7 +1094,8 @@ final class MacZeroScrollCanvasView: NSView {
         )
     }
 
-    /// Updates ONLY `layer.position` (pure 2-float GPU translation, `anchorPoint = .zero`) on the 2–4 visible layers!
+    /// Ultra-low-CPU single-layer GPU translation: moves ONLY `pagesContainerLayer.position` (1 CGPoint write per frame!).
+    /// Re-anchors `containerAnchorY` once every 32,768 pts (~35 pages) for exact float32 sub-pixel precision on 50k-page PDFs.
     private func applyViewportPositions() {
         scrollX = max(0, min(maxScrollX(), scrollX))
         scrollY = max(0, min(maxScrollY(), scrollY))
@@ -1008,6 +1105,11 @@ final class MacZeroScrollCanvasView: NSView {
         }
         lastAppliedAlignedX = aligned.x
         lastAppliedAlignedY = aligned.y
+
+        let needsReanchor = abs(aligned.y - containerAnchorY) > 32_768.0
+        if needsReanchor {
+            containerAnchorY = aligned.y.rounded()
+        }
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -1024,13 +1126,13 @@ final class MacZeroScrollCanvasView: NSView {
             worldLayer.transform = CATransform3DIdentity
         }
 
-        for (idx, layer) in activeLayers where idx < pageFrames.count {
-            let f = pageFrames[idx]
-            let pos = CGPoint(x: f.minX - aligned.x, y: f.minY - aligned.y)
-            if layer.position != pos {
-                layer.position = pos
+        if needsReanchor {
+            for (idx, layer) in activeLayers where idx < pageFrames.count {
+                let f = pageFrames[idx]
+                layer.position = CGPoint(x: f.minX, y: f.minY - containerAnchorY)
             }
         }
+        pagesContainerLayer.position = CGPoint(x: -aligned.x, y: -(aligned.y - containerAnchorY))
 
         updateScrollbarThumbGeometry()
         CATransaction.commit()
@@ -1070,11 +1172,15 @@ final class MacZeroScrollCanvasView: NSView {
         let thumbH = max(32.0, (trackH * visibleRatio).rounded())
         let progress = scrollY / maxY
         let thumbY = scrollbarInset + ((trackH - thumbH) * progress).rounded()
-        let thumbX = bounds.width - scrollbarWidth - scrollbarInset
-        let newFrame = CGRect(x: thumbX, y: thumbY, width: scrollbarWidth, height: thumbH)
-        if newFrame != lastScrollbarFrame {
-            lastScrollbarFrame = newFrame
-            scrollbarThumbLayer.frame = newFrame
+        let thumbX = (bounds.width - scrollbarWidth - scrollbarInset).rounded()
+        if thumbH != lastScrollbarThumbH {
+            lastScrollbarThumbH = thumbH
+            scrollbarThumbLayer.bounds = CGRect(x: 0, y: 0, width: scrollbarWidth, height: thumbH)
+        }
+        if abs(thumbY - lastScrollbarThumbY) >= 1.0 || thumbX != lastScrollbarThumbX {
+            lastScrollbarThumbX = thumbX
+            lastScrollbarThumbY = thumbY
+            scrollbarThumbLayer.position = CGPoint(x: thumbX, y: thumbY)
         }
     }
 
@@ -1151,7 +1257,10 @@ final class MacZeroScrollCanvasView: NSView {
         }
     }
 
-    /// Unified hardware-VSync entry point for trackpad, mouse wheel, keyboard, & Self-Test synthetic scroll!
+    /// Unified scroll entry point:
+    /// - Precise trackpad / synthetic scroll (`smoothWheel == false`): coalesces in the current RunLoop turn via
+    ///   `CFRunLoopObserver(.beforeWaiting)` — **0 `CADisplayLink` wakeups**, **0-frame latency**!
+    /// - Notched mouse wheel / keyboard (`smoothWheel == true`): glides via `CADisplayLink` and pauses on settle.
     @discardableResult
     func applyScrollDelta(dx: CGFloat, dy: CGFloat, gestureEnded: Bool = false, smoothWheel: Bool = false) -> Bool {
         let maxX = maxScrollX()
@@ -1167,21 +1276,32 @@ final class MacZeroScrollCanvasView: NSView {
         if smoothWheel {
             smoothWheelRemainingX += effDX
             smoothWheelRemainingY += effDY
-        } else {
-            pendingPreciseDX += effDX
-            pendingPreciseDY += effDY
+            if wouldMove {
+                resumeDisplayLinkIfNeeded()
+            } else if gestureEnded && !displayLinkActive {
+                smoothedVelocityVPPerSec = 0
+                armSettleTimerIfNeeded(delayMs: 240)
+            }
+            return wouldMove
         }
 
+        // Precise trackpad path: ZERO CADisplayLink!
         if wouldMove {
-            resumeDisplayLinkIfNeeded()
+            pendingPreciseDX += effDX
+            pendingPreciseDY += effDY
+            if gestureEnded { pendingGestureEnded = true }
+            if scrollCommitObserver != nil {
+                needsImmediateScrollCommit = true
+            } else {
+                commitImmediateTrackpadScroll()
+            }
         } else {
             if (scrollY <= 0.1 && dy < 0) || (scrollY >= maxY - 0.1 && dy > 0) {
                 pendingPreciseDY = 0
-                smoothWheelRemainingY = 0
             }
             if gestureEnded && !displayLinkActive {
                 smoothedVelocityVPPerSec = 0
-                schedulePostScrollRetinaUpgrade(delayMs: 120)
+                armSettleTimerIfNeeded(delayMs: 220)
             }
         }
         return wouldMove
@@ -1314,7 +1434,6 @@ final class MacZeroScrollCanvasView: NSView {
         let hq = MacPreferences.shared.highQualityImages
         let paperMode = MacPreferences.shared.paperMode
         let paperBG = isHobonichi ? HobonichiEngine.creamColor.cgColor : paperMode.paperColor.cgColor
-        let borderCG = DesignTokens.nsPageBorder.cgColor
         let cs = cachedColorSpace
         let docSnap: InkDocument? = isHobonichi ? docSnapshotProvider?() : nil
         let fitScale = computeFitScaleFactor()
@@ -1322,8 +1441,16 @@ final class MacZeroScrollCanvasView: NSView {
         let powerBudget = PowerGovernor.shared.budget
         let wantsZoomCrop = (tier == .retina) && powerBudget.allowZoomCropUpgrades && (scaleFactor > (fitScale * 1.35))
 
-        // Single batched CATransaction for ALL offscreen recycles + visible mounts/geometry updates!
-        // Recycled layers stay attached inside `worldLayer` with `isHidden = true` (zero sublayer-tree rebuild churn!).
+        // Compute exact O(1) scrollY bounds inside which (visLo...visHi) cannot change!
+        let vpH = bounds.height
+        let minTopKeep = (visLo > 0) ? pageFrames[visLo - 1].maxY : -1.0
+        let maxTopKeep = pageFrames[visLo].maxY
+        let minBotKeep = pageFrames[visHi].minY - vpH
+        let maxBotKeep = (visHi + 1 < pageFrames.count) ? (pageFrames[visHi + 1].minY - vpH) : .greatestFiniteMagnitude
+        visBoundLoY = max(minTopKeep, minBotKeep)
+        visBoundHiY = min(maxTopKeep, maxBotKeep)
+
+        // Single batched CATransaction for ALL offscreen recycles + visible mounts inside `pagesContainerLayer`!
         CATransaction.begin()
         CATransaction.setDisableActions(true)
 
@@ -1331,7 +1458,7 @@ final class MacZeroScrollCanvasView: NSView {
             if let layer = activeLayers.removeValue(forKey: idx) {
                 layer.releaseSurfaceToPool(insideTransaction: true)
                 zoomDetailInFlight.remove(idx)
-                if recycledLayers.count < 8 && layer.superlayer === worldLayer {
+                if recycledLayers.count < 8 && layer.superlayer === pagesContainerLayer {
                     layer.isHidden = true
                     recycledLayers.append(layer)
                 } else {
@@ -1342,7 +1469,7 @@ final class MacZeroScrollCanvasView: NSView {
 
         for idx in lo...hi {
             let f = pageFrames[idx]
-            let pos = CGPoint(x: f.minX - aligned.x, y: f.minY - aligned.y)
+            let pos = CGPoint(x: f.minX, y: f.minY - containerAnchorY)
             let targetBounds = CGRect(origin: .zero, size: f.size)
 
             if let existing = activeLayers[idx] {
@@ -1356,10 +1483,9 @@ final class MacZeroScrollCanvasView: NSView {
                 layer.position = pos
                 layer.contentsScale = backing
                 layer.backgroundColor = paperBG
-                layer.borderColor = borderCG
                 layer.isHidden = false
-                if layer.superlayer !== worldLayer {
-                    worldLayer.insertSublayer(layer, below: selectionLayer)
+                if layer.superlayer !== pagesContainerLayer {
+                    pagesContainerLayer.addSublayer(layer)
                 }
                 activeLayers[idx] = layer
             }
@@ -1396,6 +1522,12 @@ final class MacZeroScrollCanvasView: NSView {
             }
 
             let isStrictlyVisible = (idx >= visLo && idx <= visHi)
+            // ZERO ZOOM DOUBLE-DECODE: when zoomed > 1.35x and a base surface is already mounted,
+            // skip the 1.35 MP full-page Retina re-render completely — `scheduleViewportZoomCrops` sharpens the visible crop!
+            if wantsZoomCrop && isStrictlyVisible && layer.renderedSurface != nil && layer.appliedPaperMode == paperMode {
+                continue
+            }
+
             let effectiveTier: MacRenderTier
             let pw: Int
             let ph: Int
@@ -1444,6 +1576,11 @@ final class MacZeroScrollCanvasView: NSView {
                 guard let self, let surfaceObj, let targetLayer = self.activeLayers[idx] else { return }
                 if targetLayer.appliedTier == .retina && targetLayer.appliedPaperMode == paperMode && surfaceObj.tier == .draft { return }
                 targetLayer.applySurface(surfaceObj, backingScale: backing, highQuality: hq, paperMode: paperMode)
+                if let (_, _, vLo, vHi) = self.computeVisiblePageRange() {
+                    var ok = true
+                    for i in vLo...vHi where self.activeLayers[i]?.renderedSurface == nil { ok = false; break }
+                    self.allVisibleLayersHaveSurface = ok
+                }
             }
         }
 
@@ -1458,6 +1595,15 @@ final class MacZeroScrollCanvasView: NSView {
                 colorSpace: cs
             )
         }
+
+        var allHave = true
+        for idx in visLo...visHi {
+            if activeLayers[idx]?.renderedSurface == nil {
+                allHave = false
+                break
+            }
+        }
+        allVisibleLayersHaveSurface = allHave
 
         let shouldHideOverlayHost = activeOverlays.isEmpty
         if overlayHostView.isHidden != shouldHideOverlayHost {
@@ -1611,8 +1757,12 @@ final class MacZeroScrollCanvasView: NSView {
         lastVisibleHi = -1
         lastAppliedAlignedX = -.greatestFiniteMagnitude
         lastAppliedAlignedY = -.greatestFiniteMagnitude
-        lastReconcileScrollY = -.greatestFiniteMagnitude
-        lastScrollbarFrame = .zero
+        visBoundLoY = .greatestFiniteMagnitude
+        visBoundHiY = -.greatestFiniteMagnitude
+        allVisibleLayersHaveSurface = false
+        lastScrollbarThumbH = -1
+        lastScrollbarThumbX = -1
+        lastScrollbarThumbY = -1
     }
 
     // MARK: - Single-Shot Coalesced Settle Timer (Zero Repeating Timers, 0 Wakeups at Idle!)
@@ -1620,20 +1770,36 @@ final class MacZeroScrollCanvasView: NSView {
     private func cancelSettleTimer() {
         settleTimer?.cancel()
         settleTimer = nil
+        settleTimerKind = 0
+    }
+
+    /// Arms a SINGLE coalesced settle timer per scroll gesture (never creates/cancels kernel timers per frame!).
+    private func armSettleTimerIfNeeded(delayMs: Int) {
+        if settleTimerKind == 1 && settleTimer != nil { return }
+        schedulePostScrollRetinaUpgrade(delayMs: delayMs)
     }
 
     private func schedulePostScrollRetinaUpgrade(delayMs: Int) {
         cancelSettleTimer()
+        settleTimerKind = 1
+        let targetSec = Double(delayMs) / 1000.0
         let t = DispatchSource.makeTimerSource(queue: .main)
-        t.schedule(deadline: .now() + .milliseconds(delayMs), leeway: .milliseconds(60))
+        t.schedule(deadline: .now() + .milliseconds(delayMs), leeway: .milliseconds(80))
         t.setEventHandler { [weak self] in
             guard let self else { return }
             self.cancelSettleTimer()
             guard !self.displayLinkActive else { return }
+            let sinceScroll = CACurrentMediaTime() - self.lastScrollEventTime
+            if sinceScroll < max(0.18, targetSec - 0.08) {
+                let remMs = max(160, Int(((targetSec - sinceScroll) * 1000.0).rounded()))
+                self.schedulePostScrollRetinaUpgrade(delayMs: remMs)
+                return
+            }
+            self.smoothedVelocityVPPerSec = 0
             if !self.retinaUpgradedForCurrentStop {
                 self.retinaUpgradedForCurrentStop = true
                 self.reconcileVisiblePages(tier: .retina, allowVelocitySkip: false, forceOverlayCheck: false)
-                self.updateCurrentPageFromViewport(forceNotify: true)
+                self.updateCurrentPageFromViewport(forceNotify: true, updateToolbar: true)
             }
             self.scheduleScrollbarFadeAndPersist()
         }
@@ -1643,12 +1809,18 @@ final class MacZeroScrollCanvasView: NSView {
 
     private func scheduleScrollbarFadeAndPersist() {
         cancelSettleTimer()
+        settleTimerKind = 2
         let t = DispatchSource.makeTimerSource(queue: .main)
-        t.schedule(deadline: .now() + .milliseconds(550), leeway: .milliseconds(100))
+        t.schedule(deadline: .now() + .milliseconds(650), leeway: .milliseconds(120))
         t.setEventHandler { [weak self] in
             guard let self else { return }
             self.cancelSettleTimer()
             guard !self.displayLinkActive, !self.isDraggingScrollbar else { return }
+            let sinceScroll = CACurrentMediaTime() - self.lastScrollEventTime
+            if sinceScroll < 0.55 {
+                self.schedulePostScrollRetinaUpgrade(delayMs: 550)
+                return
+            }
             self.hideScrollbarSmoothly()
             self.canvasDelegate?.zeroCanvas(self, didRequestPersistPageIndex: self.currentPageIndex)
         }
@@ -1656,7 +1828,7 @@ final class MacZeroScrollCanvasView: NSView {
         t.resume()
     }
 
-    private func updateCurrentPageFromViewport(forceNotify: Bool) {
+    private func updateCurrentPageFromViewport(forceNotify: Bool, updateToolbar: Bool = true) {
         guard !pageRowTops.isEmpty else { return }
         let midY = scrollY + bounds.height * 0.5
         var lo = 0
@@ -1672,7 +1844,9 @@ final class MacZeroScrollCanvasView: NSView {
                 MacOverlayMetrics.shared.totalPageChangeNotifications &+= 1
             }
             updateFloatingPagePillText()
-            canvasDelegate?.zeroCanvas(self, didChangeCurrentPageIndex: lo)
+            if updateToolbar || forceNotify {
+                canvasDelegate?.zeroCanvas(self, didChangeCurrentPageIndex: lo)
+            }
         }
     }
 

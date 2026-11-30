@@ -253,7 +253,7 @@ struct SettingsSheet: View {
                         Text("Pencil Ink Native")
                             .fontWeight(.medium)
                         Spacer()
-                        Text("v5.2.0")
+                        Text("v5.2.1")
                             .font(.caption.monospaced())
                             .foregroundColor(.secondary)
                     }

@@ -1,8 +1,8 @@
-# Pencil Ink Native v5.2.0 (iPadOS + Native Intel macOS)
+# Pencil Ink Native v5.2.1 (iPadOS + Native Intel macOS)
 
 Ultra-low-overhead native PDF reader, annotator, Hobonichi planner, and Obsidian-compatible `.ink.json` companion built with pure UIKit (iPadOS) and pure AppKit (Intel x86_64 macOS).
 
-## Architecture Highlights (v5.2.0)
+## Architecture Highlights (v5.2.1)
 
 - **Zero-Copy Kernel-Purgeable `IOSurface` Rendering (iPadOS & macOS):** Both platforms recycle 64-byte-aligned `32BGRA` `IOSurface` textures through FIFO pools with 150 ms WindowServer anti-ghosting cool-down and `kIOSurfacePurgeableVolatile` kernel marking, backed by Two-Tier LZ4 RAM + zero-copy SSD slice caching (`PageRasterCache` / `MacProgressivePDFRenderer`) and viewport-clipped zoom crops.
 - **Zero Live-Blur, Zero-Shadow Studio Craft UI:** Strictly opaque high-contrast dark & light palettes (`DesignTokens`), 1-tap iPad Focus/Zen Mode, Quick Library Filters (*All · Favorites · Annotated*), live cover/paper previews, and card-grouped macOS windows — zero `NSVisualEffectView`, `UIBlurEffect`, `CoreImage`, or offscreen `.shadow()` compositing passes.
