@@ -1,6 +1,5 @@
 import UIKit
 import PDFKit
-import CoreImage
 import QuartzCore
 import IOSurface
 
@@ -63,6 +62,7 @@ final class PageCanvasView: UIView {
         "backgroundColor": NSNull(),
         "path": NSNull(),
         "strokeColor": NSNull(),
+        "fillColor": NSNull(),
         "lineWidth": NSNull()
     ]
 
@@ -71,22 +71,6 @@ final class PageCanvasView: UIView {
         p.lineBreakMode = .byWordWrapping
         return p.copy() as! NSParagraphStyle
     }()
-
-    /// Lazily created ONLY if the user switches to Dark Paper mode (0 GPU/Metal cost in Original & Sepia modes!).
-    private static var lazyCIContext: CIContext?
-    private static let ciContextLock = NSLock()
-    private static func getCIContext() -> CIContext {
-        ciContextLock.lock()
-        defer { ciContextLock.unlock() }
-        if let ctx = lazyCIContext { return ctx }
-        let ctx = CIContext(options: [
-            .useSoftwareRenderer: false,
-            .priorityRequestLow: true,
-            .cacheIntermediates: false
-        ])
-        lazyCIContext = ctx
-        return ctx
-    }
 
     init(
         slot: PageSlot,
@@ -150,6 +134,7 @@ final class PageCanvasView: UIView {
 
         liveShapeLayer.frame = bounds
         liveShapeLayer.fillColor = nil
+        liveShapeLayer.fillRule = .nonZero
         liveShapeLayer.lineCap = .round
         liveShapeLayer.lineJoin = .round
         liveShapeLayer.isHidden = true
@@ -161,6 +146,29 @@ final class PageCanvasView: UIView {
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    deinit {
+        if let surf = renderedSurface {
+            PageRasterCache.shared.recycleSurface(surf)
+        }
+        if let zSurf = zoomDetailSurface {
+            PageRasterCache.shared.recycleSurface(zSurf)
+        }
+    }
+
+    private func recycleOwnedBaseSurface() {
+        if let old = renderedSurface {
+            renderedSurface = nil
+            PageRasterCache.shared.recycleSurface(old)
+        }
+    }
+
+    private func recycleOwnedZoomSurface() {
+        if let old = zoomDetailSurface {
+            zoomDetailSurface = nil
+            PageRasterCache.shared.recycleSurface(old)
+        }
     }
 
     override func layoutSubviews() {
@@ -185,9 +193,9 @@ final class PageCanvasView: UIView {
         liveShapeLayer.isHidden = true
         CATransaction.commit()
 
-        renderedSurface = nil
+        recycleOwnedBaseSurface()
         renderedCGImage = nil
-        zoomDetailSurface = nil
+        recycleOwnedZoomSurface()
         zoomDetailCropRect = .zero
         zoomDetailScale = 0
         renderedZoomScale = 0
@@ -232,19 +240,17 @@ final class PageCanvasView: UIView {
         zoomDetailLayer.contents = nil
         zoomDetailLayer.isHidden = true
         zoomDetailLayer.frame = .zero
-        zoomDetailSurface = nil
+        recycleOwnedZoomSurface()
         zoomDetailCropRect = .zero
         zoomDetailScale = 0
 
         staticInkView.pageSize = slot.size
-        staticInkView.smartDarkInk = (!isHobonichiSlot && readingMode == .dark)
-        liveOverlayView.smartDarkInk = (!isHobonichiSlot && readingMode == .dark)
 
         if hoboKind != nil {
             backgroundColor = HobonichiEngine.creamColor
             pdfContentLayer.isHidden = true
             pdfContentLayer.contents = nil
-            renderedSurface = nil
+            recycleOwnedBaseSurface()
             renderedCGImage = nil
             let hv = HobonichiPaperView(slot: slot, doc: hoboDoc ?? InkDocument.empty(name: ""), allSlots: hoboAllSlots, isHobo: isHobo)
             hv.frame = bounds
@@ -257,7 +263,7 @@ final class PageCanvasView: UIView {
             backgroundColor = Self.paperBackdropColor(for: readingMode)
             pdfContentLayer.isHidden = true
             pdfContentLayer.contents = nil
-            renderedSurface = nil
+            recycleOwnedBaseSurface()
             renderedCGImage = nil
             let tv = TemplatePaperView(template: slot.template, readingMode: readingMode)
             tv.frame = bounds
@@ -270,7 +276,7 @@ final class PageCanvasView: UIView {
             backgroundColor = Self.paperBackdropColor(for: readingMode)
             pdfContentLayer.isHidden = false
             pdfContentLayer.contents = nil
-            renderedSurface = nil
+            recycleOwnedBaseSurface()
             renderedCGImage = nil
             isRendered = false
             renderedZoomScale = 0
@@ -288,6 +294,17 @@ final class PageCanvasView: UIView {
         lastLiveDirtyRect = .null
     }
 
+    private func safeMaxVectorScale() -> CGFloat {
+        #if targetEnvironment(macCatalyst)
+        return 2.0
+        #else
+        let area = max(1.0, pageSize.width * pageSize.height)
+        // Hard 12 MP ceiling per visible annotated page so RAM stays safe while A4 gets up to 3.5x razor-sharp ink!
+        let memBounded = sqrt(12_000_000.0 / area)
+        return max(2.0, min(3.5, memBounded))
+        #endif
+    }
+
     private func syncStaticInkVisibility(dirtyRect: CGRect? = nil) {
         let hasContent = !staticInkView.strokes.isEmpty || !staticInkView.textBoxes.isEmpty
         if hasContent {
@@ -295,12 +312,7 @@ final class PageCanvasView: UIView {
             if wasHidden {
                 staticInkView.isHidden = false
                 let screenScale = max(1.0, traitCollection.displayScale > 0 ? traitCollection.displayScale : 2.0)
-                #if targetEnvironment(macCatalyst)
-                let maxVec: CGFloat = 2.0
-                #else
-                let maxVec: CGFloat = 2.5
-                #endif
-                let targetScale = min(screenScale * max(1.0, renderedZoomScale > 0 ? renderedZoomScale : 1.0), maxVec)
+                let targetScale = min(screenScale * max(1.0, renderedZoomScale > 0 ? renderedZoomScale : 1.0), safeMaxVectorScale())
                 if abs(staticInkView.contentScaleFactor - targetScale) > 0.25 {
                     staticInkView.contentScaleFactor = targetScale
                 }
@@ -380,8 +392,9 @@ final class PageCanvasView: UIView {
         liveOverlayView.setNeedsDisplay()
     }
 
-    /// GPU `CAShapeLayer` live stroke fast-path for ballpoint/highlighter/shapes + dirty-rect CoreGraphics for fountain/brush.
-    /// Supports Apple Pencil `predictedPoints` drawn ephemerally at the tip for -16 to -24 ms lower visual latency!
+    /// 100% GPU `CAShapeLayer` live stroke engine for ALL tools (Ballpoint, Highlighter, Smart Shapes,
+    /// AND variable-width Filled Ribbon Fountain/Brush!). Zero CPU bitmap redraws during 120/240 Hz writing,
+    /// with ephemeral Apple Pencil `predictedPoints` for ultra-low visual latency and 1:1 visual match on commit!
     func updateLiveStroke(
         points: [InkPoint],
         predictedPoints: [InkPoint] = [],
@@ -392,57 +405,42 @@ final class PageCanvasView: UIView {
         straight: Bool,
         isSmartShape: Bool
     ) {
-        let smartDark = (!isHobonichiSlot && readingMode == .dark)
-        let effectiveColor: UIColor = (tool == "highlighter")
-            ? UIColor.cached(hex: colorHex)
-            : Self.displayColor(for: colorHex, smartDark: smartDark)
+        if !liveOverlayView.isHidden {
+            liveOverlayView.mode = .none
+            liveOverlayView.isHidden = true
+            lastLiveDirtyRect = .null
+        }
+        let effectiveColor = UIColor.cached(hex: colorHex)
         let isUniform = (tool == "highlighter" || style == "ball" || straight || isSmartShape)
+
         if isUniform {
-            if !liveOverlayView.isHidden {
-                liveOverlayView.mode = .none
-                liveOverlayView.isHidden = true
-                lastLiveDirtyRect = .null
-            }
             let path = StrokeGeometry.buildLiveUniformPath(committed: points, predicted: predictedPoints, straight: straight)
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             liveShapeLayer.isHidden = false
+            liveShapeLayer.fillColor = nil
             liveShapeLayer.strokeColor = effectiveColor.cgColor
             liveShapeLayer.lineWidth = size
-            liveShapeLayer.opacity = (tool == "highlighter") ? ((!isHobonichiSlot && readingMode == .dark) ? 0.34 : 0.38) : 1.0
+            liveShapeLayer.opacity = (tool == "highlighter") ? 0.38 : 1.0
             liveShapeLayer.path = path
             CATransaction.commit()
-            return
-        }
-
-        // Variable-width fountain / brush stroke -> dirty-rect LiveInkOverlayView
-        if !liveShapeLayer.isHidden {
+        } else {
+            let ribbon = StrokeGeometry.buildLiveVariableRibbonPath(
+                committed: points,
+                predicted: predictedPoints,
+                baseSize: size,
+                style: style
+            )
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            liveShapeLayer.path = nil
-            liveShapeLayer.isHidden = true
+            liveShapeLayer.isHidden = false
+            liveShapeLayer.strokeColor = nil
+            liveShapeLayer.lineWidth = 0
+            liveShapeLayer.fillColor = effectiveColor.cgColor
+            liveShapeLayer.opacity = 1.0
+            liveShapeLayer.path = ribbon
             CATransaction.commit()
         }
-        let combined: [InkPoint]
-        if predictedPoints.isEmpty {
-            combined = points
-        } else {
-            var tmp = points
-            tmp.reserveCapacity(points.count + predictedPoints.count)
-            tmp.append(contentsOf: predictedPoints)
-            combined = tmp
-        }
-        liveOverlayView.mode = .stroke(
-            points: combined,
-            color: effectiveColor,
-            size: size,
-            tool: tool,
-            style: style,
-            straight: straight,
-            isSmartShape: isSmartShape
-        )
-        let dirty = StrokeGeometry.dirtyRect(for: combined, baseSize: size, extraPad: 8.0)
-        showLiveOverlay(dirtyRect: dirty)
     }
 
     func updateEraserRing(center: CGPoint?, radius: CGFloat, zoomScale: CGFloat) {
@@ -505,12 +503,18 @@ final class PageCanvasView: UIView {
     /// Zero-copy `IOSurface` assignment onto `pdfContentLayer.contents` (< 5 µs, zero Mach IPC pixel copy!).
     func applyRenderedSurface(_ surface: IOSurfaceRef, zoomScale: CGFloat) {
         if !isTemplateOnly {
+            let previous = renderedSurface
             renderedSurface = surface
             renderedCGImage = nil
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             pdfContentLayer.contents = surface
             CATransaction.commit()
+            if let old = previous, old !== surface {
+                PageRasterCache.shared.recycleSurface(old)
+            }
+        } else {
+            PageRasterCache.shared.recycleSurface(surface)
         }
         renderedZoomScale = zoomScale
         isRendered = true
@@ -538,7 +542,11 @@ final class PageCanvasView: UIView {
 
     /// Positions a crisp viewport-clipped `IOSurface` crop directly over the zoomed region of the page.
     func applyZoomDetail(_ surface: IOSurfaceRef, cropRect: CGRect, zoomScale: CGFloat) {
-        guard !isTemplateOnly else { return }
+        guard !isTemplateOnly else {
+            PageRasterCache.shared.recycleSurface(surface)
+            return
+        }
+        let previous = zoomDetailSurface
         zoomDetailSurface = surface
         zoomDetailCropRect = cropRect
         zoomDetailScale = zoomScale
@@ -548,29 +556,27 @@ final class PageCanvasView: UIView {
         zoomDetailLayer.contents = surface
         zoomDetailLayer.isHidden = false
         CATransaction.commit()
+        if let old = previous, old !== surface {
+            PageRasterCache.shared.recycleSurface(old)
+        }
     }
 
     func clearZoomDetail() {
         guard zoomDetailSurface != nil || !zoomDetailLayer.isHidden else { return }
-        zoomDetailSurface = nil
-        zoomDetailCropRect = .zero
-        zoomDetailScale = 0
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         zoomDetailLayer.contents = nil
         zoomDetailLayer.isHidden = true
         zoomDetailLayer.frame = .zero
         CATransaction.commit()
+        recycleOwnedZoomSurface()
+        zoomDetailCropRect = .zero
+        zoomDetailScale = 0
     }
 
     func refreshVectorScale(for zoomScale: CGFloat) {
         let screenScale = max(1.0, traitCollection.displayScale > 0 ? traitCollection.displayScale : 2.0)
-        #if targetEnvironment(macCatalyst)
-        let maxVecScale: CGFloat = 2.0
-        #else
-        let maxVecScale: CGFloat = 2.75
-        #endif
-        let targetScale = min(screenScale * max(1.0, zoomScale), maxVecScale)
+        let targetScale = min(screenScale * max(1.0, zoomScale), safeMaxVectorScale())
 
         if !staticInkView.isHidden && abs(staticInkView.contentScaleFactor - targetScale) > 0.25 {
             staticInkView.contentScaleFactor = targetScale
@@ -602,11 +608,6 @@ final class PageCanvasView: UIView {
         readingMode = mode
         if !isHobonichiSlot {
             backgroundColor = Self.paperBackdropColor(for: mode)
-            staticInkView.smartDarkInk = (mode == .dark)
-            if !staticInkView.isHidden {
-                staticInkView.setNeedsDisplay()
-            }
-            liveOverlayView.smartDarkInk = (mode == .dark)
             if let tv = templateView {
                 tv.readingMode = mode
                 tv.setNeedsDisplay()
@@ -619,70 +620,10 @@ final class PageCanvasView: UIView {
     static func paperBackdropColor(for mode: PDFReadingMode) -> UIColor {
         switch mode {
         case .original: return .white
-        case .dark: return UIColor(red: 0.11, green: 0.115, blue: 0.13, alpha: 1.0)
         case .sepia: return UIColor(red: 0.965, green: 0.935, blue: 0.87, alpha: 1.0)
         }
     }
 
-    static func displayColor(for hex: String, smartDark: Bool) -> UIColor {
-        smartDark ? UIColor.cachedDarkLifted(hex: hex) : UIColor.cached(hex: hex)
-    }
-
-    /// Dark Paper CoreImage filter rendering GPU-to-GPU into a zero-copy `IOSurfaceRef`.
-    private static func applyDarkPaperFilter(toSurface src: IOSurfaceRef) -> IOSurfaceRef {
-        let w = IOSurfaceGetWidth(src)
-        let h = IOSurfaceGetHeight(src)
-        guard let dst = PageRasterCache.allocateSurface(width: w, height: h) else { return src }
-        let input = CIImage(ioSurface: src)
-        guard let invert = CIFilter(name: "CIColorInvert") else { return src }
-        invert.setValue(input, forKey: kCIInputImageKey)
-        guard let inverted = invert.outputImage else { return src }
-        let finalCI: CIImage
-        if let hue = CIFilter(name: "CIHueAdjust") {
-            hue.setValue(inverted, forKey: kCIInputImageKey)
-            hue.setValue(Float.pi, forKey: kCIInputAngleKey)
-            finalCI = hue.outputImage ?? inverted
-        } else {
-            finalCI = inverted
-        }
-        let lifted: CIImage
-        if let tone = CIFilter(name: "CIColorControls") {
-            tone.setValue(finalCI, forKey: kCIInputImageKey)
-            tone.setValue(0.06, forKey: kCIInputBrightnessKey)
-            tone.setValue(0.92, forKey: kCIInputContrastKey)
-            lifted = tone.outputImage ?? finalCI
-        } else {
-            lifted = finalCI
-        }
-        getCIContext().render(lifted, to: dst, bounds: input.extent, colorSpace: sharedSRGB)
-        return dst
-    }
-
-    /// Dark Paper CoreImage filter operating on `CGImage` (fallback & thumbnail helper).
-    static func applyDarkPaperFilter(to cgImg: CGImage) -> CGImage {
-        let input = CIImage(cgImage: cgImg)
-        guard let invert = CIFilter(name: "CIColorInvert") else { return cgImg }
-        invert.setValue(input, forKey: kCIInputImageKey)
-        guard let inverted = invert.outputImage else { return cgImg }
-        let finalCI: CIImage
-        if let hue = CIFilter(name: "CIHueAdjust") {
-            hue.setValue(inverted, forKey: kCIInputImageKey)
-            hue.setValue(Float.pi, forKey: kCIInputAngleKey)
-            finalCI = hue.outputImage ?? inverted
-        } else {
-            finalCI = inverted
-        }
-        let lifted: CIImage
-        if let tone = CIFilter(name: "CIColorControls") {
-            tone.setValue(finalCI, forKey: kCIInputImageKey)
-            tone.setValue(0.06, forKey: kCIInputBrightnessKey)
-            tone.setValue(0.92, forKey: kCIInputContrastKey)
-            lifted = tone.outputImage ?? finalCI
-        } else {
-            lifted = finalCI
-        }
-        return getCIContext().createCGImage(lifted, from: input.extent) ?? cgImg
-    }
 
     func evictBitmap() {
         guard !isTemplateOnly else { return }
@@ -693,9 +634,9 @@ final class PageCanvasView: UIView {
         zoomDetailLayer.isHidden = true
         zoomDetailLayer.frame = .zero
         CATransaction.commit()
-        renderedSurface = nil
+        recycleOwnedBaseSurface()
         renderedCGImage = nil
-        zoomDetailSurface = nil
+        recycleOwnedZoomSurface()
         zoomDetailCropRect = .zero
         zoomDetailScale = 0
         renderedZoomScale = 0
@@ -783,10 +724,8 @@ final class PageCanvasView: UIView {
                 ctx.restoreGState()
             }
 
+            ctx.flush()
             IOSurfaceUnlock(surface, [], nil)
-            if readingMode == .dark {
-                return applyDarkPaperFilter(toSurface: surface)
-            }
             return surface
         }
     }
@@ -852,10 +791,8 @@ final class PageCanvasView: UIView {
                 ctx.restoreGState()
             }
 
+            ctx.flush()
             IOSurfaceUnlock(surface, [], nil)
-            if readingMode == .dark {
-                return applyDarkPaperFilter(toSurface: surface)
-            }
             return surface
         }
     }
@@ -915,11 +852,7 @@ final class PageCanvasView: UIView {
                 ctx.restoreGState()
             }
 
-            guard let cgImg = ctx.makeImage() else { return nil }
-            if readingMode == .dark {
-                return applyDarkPaperFilter(to: cgImg)
-            }
-            return cgImg
+            return ctx.makeImage()
         }
     }
 
@@ -996,8 +929,7 @@ final class PageCanvasView: UIView {
         _ strokes: [InkStroke],
         in ctx: CGContext,
         clipRect: CGRect? = nil,
-        hiddenIDs: Set<String> = [],
-        smartDarkInk: Bool = false
+        hiddenIDs: Set<String> = []
     ) {
         guard !strokes.isEmpty else { return }
         ctx.saveGState()
@@ -1005,8 +937,8 @@ final class PageCanvasView: UIView {
         ctx.setLineJoin(.round)
 
         ctx.saveGState()
-        ctx.setBlendMode(smartDarkInk ? .screen : .multiply)
-        ctx.setAlpha(smartDarkInk ? 0.34 : 0.42)
+        ctx.setBlendMode(.multiply)
+        ctx.setAlpha(0.42)
         for s in strokes where s.tool == "highlighter" {
             if hiddenIDs.contains(s.id) { continue }
             if let rect = clipRect {
@@ -1025,8 +957,7 @@ final class PageCanvasView: UIView {
                 let pad = CGFloat(s.size) * 1.8 + 4
                 guard s.boundingBox().insetBy(dx: -pad, dy: -pad).intersects(rect) else { continue }
             }
-            let overrideCol: UIColor? = smartDarkInk ? UIColor.cachedDarkLifted(hex: s.color) : nil
-            StrokeGeometry.drawCommittedStroke(s, in: ctx, overrideColor: overrideCol)
+            StrokeGeometry.drawCommittedStroke(s, in: ctx)
         }
         ctx.restoreGState()
     }
@@ -1035,8 +966,7 @@ final class PageCanvasView: UIView {
         _ boxes: [InkTextBox],
         in ctx: CGContext,
         clipRect: CGRect? = nil,
-        hiddenID: String? = nil,
-        smartDarkInk: Bool = false
+        hiddenID: String? = nil
     ) {
         guard !boxes.isEmpty else { return }
         ctx.saveGState()
@@ -1056,13 +986,13 @@ final class PageCanvasView: UIView {
             }
 
             if let bgHex = box.bgColor, !bgHex.isEmpty {
-                let bgCol = UIColor.cached(hex: bgHex).withAlphaComponent(smartDarkInk ? 0.24 : 0.85)
+                let bgCol = UIColor.cached(hex: bgHex).withAlphaComponent(0.85)
                 let path = UIBezierPath(roundedRect: rect, cornerRadius: 5)
                 bgCol.setFill()
                 path.fill()
             }
 
-            let textColor = displayColor(for: box.color, smartDark: smartDarkInk)
+            let textColor = UIColor.cached(hex: box.color)
             let font = box.resolvedUIFont()
             let attrs: [NSAttributedString.Key: Any] = [
                 .font: font,
@@ -1107,15 +1037,14 @@ private final class StaticInkView: UIView {
     var hiddenStrokeIDs: Set<String> = []
     var textBoxes: [InkTextBox] = []
     var hiddenTextBoxID: String? = nil
-    var smartDarkInk: Bool = false
 
     override func draw(_ rect: CGRect) {
         guard (!strokes.isEmpty || !textBoxes.isEmpty), let ctx = UIGraphicsGetCurrentContext() else { return }
         if !strokes.isEmpty {
-            PageCanvasView.drawStrokes(strokes, in: ctx, clipRect: rect, hiddenIDs: hiddenStrokeIDs, smartDarkInk: smartDarkInk)
+            PageCanvasView.drawStrokes(strokes, in: ctx, clipRect: rect, hiddenIDs: hiddenStrokeIDs)
         }
         if !textBoxes.isEmpty {
-            PageCanvasView.drawTextBoxes(textBoxes, in: ctx, clipRect: rect, hiddenID: hiddenTextBoxID, smartDarkInk: smartDarkInk)
+            PageCanvasView.drawTextBoxes(textBoxes, in: ctx, clipRect: rect, hiddenID: hiddenTextBoxID)
         }
     }
 }
@@ -1131,7 +1060,6 @@ private final class LiveInkOverlayView: UIView {
     }
 
     var mode: Mode = .none
-    var smartDarkInk: Bool = false
 
     private static let eraserFillCG = UIColor(white: 0.45, alpha: 0.14).cgColor
     private static let eraserStrokeCG = UIColor(white: 0.35, alpha: 0.90).cgColor
@@ -1147,8 +1075,8 @@ private final class LiveInkOverlayView: UIView {
         case let .stroke(points, color, size, tool, style, straight, isSmartShape):
             ctx.saveGState()
             if tool == "highlighter" {
-                ctx.setBlendMode(smartDarkInk ? .screen : .multiply)
-                ctx.setAlpha(smartDarkInk ? 0.34 : 0.42)
+                ctx.setBlendMode(.multiply)
+                ctx.setAlpha(0.42)
             }
             StrokeGeometry.drawStroke(
                 in: ctx,
@@ -1304,56 +1232,6 @@ private final class TemplatePaperView: UIView {
             ctx.setBlendMode(.multiply)
             UIColor(red: 0.965, green: 0.935, blue: 0.865, alpha: 1.0).setFill()
             ctx.fill(bounds)
-            ctx.restoreGState()
-        } else if readingMode == .dark {
-            ctx.saveGState()
-            ctx.setFillColor(red: 0.115, green: 0.12, blue: 0.135, alpha: 1.0)
-            ctx.fill(bounds)
-            let w = bounds.width, h = bounds.height
-            switch template {
-            case .blank:
-                break
-            case .lined:
-                ctx.setStrokeColor(red: 0.30, green: 0.36, blue: 0.45, alpha: 0.7)
-                ctx.setLineWidth(0.8)
-                var y: CGFloat = 68
-                while y <= h - 42 {
-                    ctx.move(to: CGPoint(x: 36, y: y)); ctx.addLine(to: CGPoint(x: w - 36, y: y))
-                    y += 28
-                }
-                ctx.strokePath()
-            case .grid:
-                ctx.setStrokeColor(red: 0.25, green: 0.28, blue: 0.34, alpha: 0.8)
-                ctx.setLineWidth(0.6)
-                var x: CGFloat = 36
-                while x <= w - 36 { ctx.move(to: CGPoint(x: x, y: 36)); ctx.addLine(to: CGPoint(x: x, y: h - 36)); x += 18 }
-                var y: CGFloat = 36
-                while y <= h - 36 { ctx.move(to: CGPoint(x: 36, y: y)); ctx.addLine(to: CGPoint(x: w - 36, y: y)); y += 18 }
-                ctx.strokePath()
-            case .dot:
-                ctx.setFillColor(red: 0.44, green: 0.47, blue: 0.54, alpha: 0.85)
-                var x: CGFloat = 36
-                while x <= w - 36 {
-                    var y: CGFloat = 36
-                    while y <= h - 36 {
-                        ctx.fillEllipse(in: CGRect(x: x - 1.25, y: y - 1.25, width: 2.5, height: 2.5))
-                        y += 18
-                    }
-                    x += 18
-                }
-            case .cornell:
-                ctx.setStrokeColor(red: 0.30, green: 0.36, blue: 0.45, alpha: 0.7)
-                ctx.setLineWidth(0.75)
-                var y: CGFloat = 112
-                while y <= h - 155 { ctx.move(to: CGPoint(x: 175, y: y)); ctx.addLine(to: CGPoint(x: w - 36, y: y)); y += 26 }
-                ctx.strokePath()
-                ctx.setStrokeColor(red: 0.72, green: 0.36, blue: 0.36, alpha: 0.85)
-                ctx.setLineWidth(1.0)
-                ctx.move(to: CGPoint(x: 36, y: 84)); ctx.addLine(to: CGPoint(x: w - 36, y: 84))
-                ctx.move(to: CGPoint(x: 175, y: 84)); ctx.addLine(to: CGPoint(x: 175, y: h - 140))
-                ctx.move(to: CGPoint(x: 36, y: h - 140)); ctx.addLine(to: CGPoint(x: w - 36, y: h - 140))
-                ctx.strokePath()
-            }
             ctx.restoreGState()
         }
     }

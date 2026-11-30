@@ -42,6 +42,12 @@ private final class MacPageSlotLayer: CALayer {
     var appliedHQ: Bool = false
     var appliedPaperMode: MacPaperMode = .original
 
+    let zoomDetailLayer = CALayer()
+    var zoomDetailSurface: MacRenderedPageSurface?
+    var zoomDetailCropRectPts: CGRect = .zero
+    var zoomDetailScale: CGFloat = 0
+    var zoomDetailPaperMode: MacPaperMode = .original
+
     private static let disabledActions: [String: CAAction] = [
         "contents": NSNull(),
         "contentsScale": NSNull(),
@@ -67,6 +73,17 @@ private final class MacPageSlotLayer: CALayer {
         contentsGravity = .resize
         magnificationFilter = .linear
         minificationFilter = .linear
+
+        zoomDetailLayer.actions = Self.disabledActions
+        zoomDetailLayer.anchorPoint = .zero
+        zoomDetailLayer.isOpaque = true
+        zoomDetailLayer.allowsEdgeAntialiasing = false
+        zoomDetailLayer.allowsGroupOpacity = false
+        zoomDetailLayer.contentsGravity = .resize
+        zoomDetailLayer.magnificationFilter = .linear
+        zoomDetailLayer.minificationFilter = .linear
+        zoomDetailLayer.isHidden = true
+        addSublayer(zoomDetailLayer)
     }
 
     override init(layer: Any) {
@@ -95,11 +112,52 @@ private final class MacPageSlotLayer: CALayer {
         CATransaction.commit()
     }
 
-    func releaseSurfaceToPool() {
+    func applyZoomDetail(_ surfaceObj: MacRenderedPageSurface, cropRectInPagePts: CGRect, pageScale: CGFloat, backingScale: CGFloat, paperMode: MacPaperMode) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        self.contents = nil
+        self.zoomDetailSurface = surfaceObj
+        self.zoomDetailCropRectPts = cropRectInPagePts
+        self.zoomDetailScale = pageScale
+        self.zoomDetailPaperMode = paperMode
+        self.zoomDetailLayer.frame = CGRect(
+            x: (cropRectInPagePts.minX * pageScale).rounded(),
+            y: (cropRectInPagePts.minY * pageScale).rounded(),
+            width: (cropRectInPagePts.width * pageScale).rounded(),
+            height: (cropRectInPagePts.height * pageScale).rounded()
+        )
+        self.zoomDetailLayer.contents = surfaceObj.surface
+        self.zoomDetailLayer.contentsScale = backingScale
+        self.zoomDetailLayer.isHidden = false
         CATransaction.commit()
+    }
+
+    func clearZoomDetail(insideTransaction: Bool = false) {
+        guard zoomDetailSurface != nil || !zoomDetailLayer.isHidden else { return }
+        if !insideTransaction {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+        }
+        zoomDetailLayer.contents = nil
+        zoomDetailLayer.isHidden = true
+        zoomDetailLayer.frame = .zero
+        if !insideTransaction {
+            CATransaction.commit()
+        }
+        zoomDetailSurface = nil
+        zoomDetailCropRectPts = .zero
+        zoomDetailScale = 0
+    }
+
+    func releaseSurfaceToPool(insideTransaction: Bool = false) {
+        if !insideTransaction {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+        }
+        self.contents = nil
+        clearZoomDetail(insideTransaction: true)
+        if !insideTransaction {
+            CATransaction.commit()
+        }
         self.renderedSurface = nil
         self.appliedTier = nil
         self.appliedPixelW = 0
@@ -209,6 +267,8 @@ final class MacZeroScrollCanvasView: NSView {
     private var isLiveZooming = false
     private var liveZoomBaseScale: CGFloat = 1.0
     private var liveZoomRatio: CGFloat = 1.0
+    private var liveZoomAnchor: CGPoint = .zero
+    private var zoomDetailInFlight: Set<Int> = []
 
     // Hardware VSync display link (active ONLY while scrolling/gliding -> 0% CPU at idle!)
     private var caDisplayLinkStorage: AnyObject?
@@ -392,12 +452,18 @@ final class MacZeroScrollCanvasView: NSView {
 
         if #available(macOS 14.0, *) {
             if let existing = caDisplayLinkStorage as? CADisplayLink {
+                let screenMaxFPS = Float(window?.screen?.maximumFramesPerSecond ?? 60)
+                let capFPS = min(max(60, screenMaxFPS), PowerGovernor.shared.budget.maxScrollFPS)
+                existing.preferredFrameRateRange = CAFrameRateRange(minimum: min(24, capFPS), maximum: capFPS, preferred: capFPS)
                 existing.isPaused = false
                 displayLinkActive = true
                 lastDisplayTickTime = CACurrentMediaTime()
                 return
             }
             let link = self.displayLink(target: MacDisplayLinkProxy(self), selector: #selector(MacDisplayLinkProxy.onDisplayLinkFrame))
+            let screenMaxFPS = Float(window?.screen?.maximumFramesPerSecond ?? 60)
+            let capFPS = min(max(60, screenMaxFPS), PowerGovernor.shared.budget.maxScrollFPS)
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: min(24, capFPS), maximum: capFPS, preferred: capFPS)
             link.add(to: .main, forMode: .common)
             caDisplayLinkStorage = link
             displayLinkActive = true
@@ -575,6 +641,25 @@ final class MacZeroScrollCanvasView: NSView {
         schedulePostScrollRetinaUpgrade(delayMs: 80)
     }
 
+    /// Immediately halts all display links, timers, and idle scratch memory when the macOS window is hidden/occluded
+    /// so macOS enters 100% App Nap (0.00% CPU, 0 wakeups/s).
+    func handleWindowVisibilityChanged(visible: Bool) {
+        if !visible {
+            pauseDisplayLink()
+            cancelSettleTimer()
+            pendingPreciseDX = 0
+            pendingPreciseDY = 0
+            smoothWheelRemainingX = 0
+            smoothWheelRemainingY = 0
+            flushPendingPagePersistence()
+            renderer.cancelInFlight()
+            renderer.trimIdleScratchBuffers()
+            zoomDetailInFlight.removeAll()
+        } else if !slots.isEmpty && !retinaUpgradedForCurrentStop {
+            schedulePostScrollRetinaUpgrade(delayMs: 120)
+        }
+    }
+
     /// Cancels all pending work and returns 100% of mounted & cached `IOSurface`s to `MacIOSurfacePool`.
     func hibernate() {
         teardownDisplayLink()
@@ -620,38 +705,48 @@ final class MacZeroScrollCanvasView: NSView {
 
     func applyPaperMode(_ mode: MacPaperMode) {
         let paperCG = isHobonichi ? HobonichiEngine.creamColor.cgColor : mode.paperColor.cgColor
-        let smartDark = (!isHobonichi && mode == .dark)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for layer in activeLayers.values {
             layer.backgroundColor = paperCG
             layer.appliedTier = nil
+            layer.clearZoomDetail(insideTransaction: true)
         }
         CATransaction.commit()
-        for ov in activeOverlays.values {
-            ov.smartDarkInk = smartDark
-        }
         reconcileVisiblePages(tier: .retina, allowVelocitySkip: false, forceOverlayCheck: false)
     }
 
-    func setScaleFactor(_ newScale: CGFloat) {
+    func setScaleFactor(_ newScale: CGFloat, anchorInViewport: CGPoint? = nil) {
         let clamped = max(0.30, min(5.0, newScale))
         guard abs(clamped - scaleFactor) > 0.005 else { return }
         autoScales = false
 
+        let anchor = anchorInViewport ?? CGPoint(x: bounds.width * 0.5, y: bounds.height * 0.5)
+        let oldDocW = max(1.0, contentSize.width)
         let oldDocH = max(1.0, contentSize.height)
-        let centerFrac = (scrollY + bounds.height * 0.5) / oldDocH
+        let fracX = (scrollX + anchor.x) / oldDocW
+        let fracY = (scrollY + anchor.y) / oldDocH
 
         scaleFactor = clamped
         renderer.cancelInFlight()
+        zoomDetailInFlight.removeAll()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         for layer in activeLayers.values {
             layer.appliedTier = nil
+            layer.clearZoomDetail(insideTransaction: true)
         }
+        CATransaction.commit()
         rebuildLayoutGeometry()
 
+        let newDocW = max(1.0, contentSize.width)
         let newDocH = max(1.0, contentSize.height)
-        scrollY = max(0, min(maxScrollY(), centerFrac * newDocH - bounds.height * 0.5))
-        scrollX = max(0, min(maxScrollX(), (contentSize.width - bounds.width) * 0.5))
+        scrollY = max(0, min(maxScrollY(), fracY * newDocH - anchor.y))
+        if contentSize.width <= bounds.width {
+            scrollX = 0
+        } else {
+            scrollX = max(0, min(maxScrollX(), fracX * newDocW - anchor.x))
+        }
 
         lastAppliedAlignedX = -.greatestFiniteMagnitude
         lastAppliedAlignedY = -.greatestFiniteMagnitude
@@ -918,8 +1013,8 @@ final class MacZeroScrollCanvasView: NSView {
         CATransaction.setDisableActions(true)
 
         if isLiveZooming {
-            let cx = bounds.width * 0.5
-            let cy = bounds.height * 0.5
+            let cx = liveZoomAnchor.x
+            let cy = liveZoomAnchor.y
             var t = CATransform3DIdentity
             t = CATransform3DTranslate(t, cx, cy, 0)
             t = CATransform3DScale(t, liveZoomRatio, liveZoomRatio, 1.0)
@@ -1095,9 +1190,14 @@ final class MacZeroScrollCanvasView: NSView {
     override func magnify(with event: NSEvent) {
         let phase = event.phase
         if phase.contains(.began) || phase.contains(.changed) {
-            beginLiveZoomIfNeeded()
+            let local = convert(event.locationInWindow, from: nil)
+            let anchor = CGPoint(
+                x: max(0, min(bounds.width, local.x)),
+                y: max(0, min(bounds.height, local.y))
+            )
+            beginLiveZoomIfNeeded(anchor: anchor)
             let target = (liveZoomBaseScale * liveZoomRatio) * (1.0 + event.magnification)
-            previewLiveZoom(to: target)
+            previewLiveZoom(to: target, anchor: anchor)
         } else if phase.contains(.ended) || phase.contains(.cancelled) {
             if isLiveZooming {
                 commitLiveZoom()
@@ -1105,20 +1205,21 @@ final class MacZeroScrollCanvasView: NSView {
         }
     }
 
-    func beginLiveZoomIfNeeded() {
+    func beginLiveZoomIfNeeded(anchor: CGPoint? = nil) {
         guard !isLiveZooming else { return }
         pauseDisplayLink()
         isLiveZooming = true
         liveZoomBaseScale = max(0.25, scaleFactor)
         liveZoomRatio = 1.0
+        liveZoomAnchor = anchor ?? CGPoint(x: bounds.width * 0.5, y: bounds.height * 0.5)
     }
 
-    func previewLiveZoom(to targetScale: CGFloat) {
-        beginLiveZoomIfNeeded()
+    func previewLiveZoom(to targetScale: CGFloat, anchor: CGPoint? = nil) {
+        beginLiveZoomIfNeeded(anchor: anchor)
         let clamped = max(0.30, min(5.0, targetScale))
         liveZoomRatio = clamped / max(0.01, liveZoomBaseScale)
-        let cx = bounds.width * 0.5
-        let cy = bounds.height * 0.5
+        let cx = liveZoomAnchor.x
+        let cy = liveZoomAnchor.y
         var t = CATransform3DIdentity
         t = CATransform3DTranslate(t, cx, cy, 0)
         t = CATransform3DScale(t, liveZoomRatio, liveZoomRatio, 1.0)
@@ -1132,9 +1233,10 @@ final class MacZeroScrollCanvasView: NSView {
     func commitLiveZoom() {
         guard isLiveZooming else { return }
         let finalScale = max(0.30, min(5.0, liveZoomBaseScale * liveZoomRatio))
+        let anchor = liveZoomAnchor
         isLiveZooming = false
         liveZoomRatio = 1.0
-        setScaleFactor(finalScale)
+        setScaleFactor(finalScale, anchorInViewport: anchor)
     }
 
     override func keyDown(with event: NSEvent) {
@@ -1207,30 +1309,6 @@ final class MacZeroScrollCanvasView: NSView {
         lastVisibleHi = hi
         renderer.updateActiveRange(lo...hi)
 
-        // 1. Recycle offscreen page layers -> returns IOSurfaces to FIFO pool!
-        let offscreenLayerKeys = activeLayers.keys.filter { $0 < lo || $0 > hi }
-        if !offscreenLayerKeys.isEmpty {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            for idx in offscreenLayerKeys {
-                if let layer = activeLayers.removeValue(forKey: idx) {
-                    layer.releaseSurfaceToPool()
-                    layer.removeFromSuperlayer()
-                    if recycledLayers.count < 8 { recycledLayers.append(layer) }
-                }
-            }
-            CATransaction.commit()
-        }
-
-        let offscreenOverlayKeys = activeOverlays.keys.filter { $0 < lo || $0 > hi }
-        for idx in offscreenOverlayKeys {
-            if let ov = activeOverlays.removeValue(forKey: idx) {
-                canvasDelegate?.zeroCanvas(self, willUnmountOverlay: ov)
-                ov.removeFromSuperview()
-            }
-        }
-
-        // 2. Mount & directionally render visible pages
         let backing = cachedBackingScale
         let aligned = alignedScrollOrigin()
         let hq = MacPreferences.shared.highQualityImages
@@ -1241,6 +1319,59 @@ final class MacZeroScrollCanvasView: NSView {
         let docSnap: InkDocument? = isHobonichi ? docSnapshotProvider?() : nil
         let fitScale = computeFitScaleFactor()
         let isZoomedIn = scaleFactor > (fitScale * 1.15)
+        let powerBudget = PowerGovernor.shared.budget
+        let wantsZoomCrop = (tier == .retina) && powerBudget.allowZoomCropUpgrades && (scaleFactor > (fitScale * 1.35))
+
+        // Single batched CATransaction for ALL offscreen recycles + visible mounts/geometry updates!
+        // Recycled layers stay attached inside `worldLayer` with `isHidden = true` (zero sublayer-tree rebuild churn!).
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+
+        for idx in Array(activeLayers.keys) where idx < lo || idx > hi {
+            if let layer = activeLayers.removeValue(forKey: idx) {
+                layer.releaseSurfaceToPool(insideTransaction: true)
+                zoomDetailInFlight.remove(idx)
+                if recycledLayers.count < 8 && layer.superlayer === worldLayer {
+                    layer.isHidden = true
+                    recycledLayers.append(layer)
+                } else {
+                    layer.removeFromSuperlayer()
+                }
+            }
+        }
+
+        for idx in lo...hi {
+            let f = pageFrames[idx]
+            let pos = CGPoint(x: f.minX - aligned.x, y: f.minY - aligned.y)
+            let targetBounds = CGRect(origin: .zero, size: f.size)
+
+            if let existing = activeLayers[idx] {
+                if existing.bounds != targetBounds { existing.bounds = targetBounds }
+                if existing.position != pos { existing.position = pos }
+                if existing.isHidden { existing.isHidden = false }
+                if !isZoomedIn { existing.clearZoomDetail(insideTransaction: true) }
+            } else {
+                let layer = recycledLayers.popLast() ?? MacPageSlotLayer()
+                layer.bounds = targetBounds
+                layer.position = pos
+                layer.contentsScale = backing
+                layer.backgroundColor = paperBG
+                layer.borderColor = borderCG
+                layer.isHidden = false
+                if layer.superlayer !== worldLayer {
+                    worldLayer.insertSublayer(layer, below: selectionLayer)
+                }
+                activeLayers[idx] = layer
+            }
+        }
+        CATransaction.commit()
+
+        for idx in Array(activeOverlays.keys) where idx < lo || idx > hi {
+            if let ov = activeOverlays.removeValue(forKey: idx) {
+                canvasDelegate?.zeroCanvas(self, willUnmountOverlay: ov)
+                ov.removeFromSuperview()
+            }
+        }
 
         // Directional prefetch: during scroll, render strictly visible pages + 1 page AHEAD (never waste CPU behind!)
         let renderLo = (tier == .retina || scrollDirection < 0) ? lo : visLo
@@ -1249,32 +1380,7 @@ final class MacZeroScrollCanvasView: NSView {
         for idx in lo...hi {
             let slot = slots[idx]
             let f = pageFrames[idx]
-            let pos = CGPoint(x: f.minX - aligned.x, y: f.minY - aligned.y)
-
-            let layer: MacPageSlotLayer
-            if let existing = activeLayers[idx] {
-                layer = existing
-                let targetBounds = CGRect(origin: .zero, size: f.size)
-                if layer.bounds != targetBounds || layer.position != pos {
-                    CATransaction.begin()
-                    CATransaction.setDisableActions(true)
-                    layer.bounds = targetBounds
-                    layer.position = pos
-                    CATransaction.commit()
-                }
-            } else {
-                layer = recycledLayers.popLast() ?? MacPageSlotLayer()
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                layer.bounds = CGRect(origin: .zero, size: f.size)
-                layer.position = pos
-                layer.contentsScale = backing
-                layer.backgroundColor = paperBG
-                layer.borderColor = borderCG
-                CATransaction.commit()
-                activeLayers[idx] = layer
-                worldLayer.insertSublayer(layer, below: selectionLayer)
-            }
+            guard let layer = activeLayers[idx] else { continue }
 
             mountOverlayIfNeeded(for: idx, alignedX: aligned.x, alignedY: aligned.y)
 
@@ -1320,7 +1426,7 @@ final class MacZeroScrollCanvasView: NSView {
             // Only spend Worker CPU on strictly visible pages + directional lookahead!
             guard idx >= renderLo && idx <= renderHi else { continue }
             // Skip prefetching offscreen lookahead page during brisk scrolling (> 1.4 vp/s)
-            if !isStrictlyVisible && (displayLinkActive || smoothedVelocityVPPerSec > 0.6) { continue }
+            if !isStrictlyVisible && (!powerBudget.allowOffscreenPrefetch || displayLinkActive || smoothedVelocityVPPerSec > 0.6) { continue }
 
             renderer.requestRender(
                 tier: effectiveTier,
@@ -1341,9 +1447,92 @@ final class MacZeroScrollCanvasView: NSView {
             }
         }
 
+        if wantsZoomCrop {
+            scheduleViewportZoomCrops(
+                visLo: visLo,
+                visHi: visHi,
+                backing: backing,
+                hq: hq,
+                paperMode: paperMode,
+                docSnap: docSnap,
+                colorSpace: cs
+            )
+        }
+
         let shouldHideOverlayHost = activeOverlays.isEmpty
         if overlayHostView.isHidden != shouldHideOverlayHost {
             overlayHostView.isHidden = shouldHideOverlayHost
+        }
+    }
+
+    private func scheduleViewportZoomCrops(
+        visLo: Int,
+        visHi: Int,
+        backing: CGFloat,
+        hq: Bool,
+        paperMode: MacPaperMode,
+        docSnap: InkDocument?,
+        colorSpace: CGColorSpace
+    ) {
+        let vpRect = CGRect(x: scrollX, y: scrollY, width: bounds.width, height: bounds.height)
+        let curScale = max(0.1, scaleFactor)
+
+        for idx in visLo...visHi {
+            guard idx >= 0 && idx < slots.count && idx < pageFrames.count else { continue }
+            guard !zoomDetailInFlight.contains(idx), let layer = activeLayers[idx] else { continue }
+            let slot = slots[idx]
+            let pFrame = pageFrames[idx]
+            let visInFrame = vpRect.intersection(pFrame)
+            guard !visInFrame.isNull, visInFrame.width > 20, visInFrame.height > 20 else { continue }
+
+            let visPagePts = CGRect(
+                x: (visInFrame.minX - pFrame.minX) / curScale,
+                y: (visInFrame.minY - pFrame.minY) / curScale,
+                width: visInFrame.width / curScale,
+                height: visInFrame.height / curScale
+            )
+
+            // Skip if existing zoom crop already covers this visible rect at matching zoom & paperMode
+            if layer.zoomDetailSurface != nil,
+               layer.zoomDetailPaperMode == paperMode,
+               layer.zoomDetailScale > 0,
+               abs(layer.zoomDetailScale - curScale) / layer.zoomDetailScale < 0.08,
+               layer.zoomDetailCropRectPts.contains(visPagePts.insetBy(dx: 4, dy: 4)) {
+                continue
+            }
+
+            let padPts = 42.0 / curScale
+            let paddedCrop = visPagePts
+                .insetBy(dx: -padPts, dy: -padPts)
+                .intersection(CGRect(origin: .zero, size: slot.size))
+            guard !paddedCrop.isNull, paddedCrop.width > 12, paddedCrop.height > 12 else { continue }
+
+            zoomDetailInFlight.insert(idx)
+            renderer.requestZoomCropRender(
+                pageIndex: idx,
+                slot: slot,
+                cropRectInPagePts: paddedCrop,
+                zoomScale: curScale,
+                backingScale: backing,
+                highQuality: hq,
+                paperMode: paperMode,
+                isHobonichi: isHobonichi,
+                docSnapshot: docSnap,
+                allSlots: slots,
+                colorSpace: colorSpace
+            ) { [weak self] cropSurf in
+                guard let self else { return }
+                self.zoomDetailInFlight.remove(idx)
+                guard let cropSurf, let targetLayer = self.activeLayers[idx] else { return }
+                guard abs(self.scaleFactor - curScale) < 0.05 else { return }
+                targetLayer.applyZoomDetail(
+                    cropSurf,
+                    cropRectInPagePts: paddedCrop,
+                    pageScale: curScale,
+                    backingScale: backing,
+                    paperMode: paperMode
+                )
+            }
         }
     }
 
@@ -1389,7 +1578,6 @@ final class MacZeroScrollCanvasView: NSView {
             existing.setContent(strokes: strokes, textBoxes: texts, hiddenTextBoxID: hiddenID)
         } else {
             let ov = MacPageOverlayView(slot: slot)
-            ov.smartDarkInk = (!isHobonichi && MacPreferences.shared.paperMode == .dark)
             ov.frame = viewFrame
             ov.setContent(strokes: strokes, textBoxes: texts, hiddenTextBoxID: hiddenID)
             overlayHostView.addSubview(ov)
@@ -1402,11 +1590,17 @@ final class MacZeroScrollCanvasView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for layer in activeLayers.values {
-            layer.releaseSurfaceToPool()
+            layer.releaseSurfaceToPool(insideTransaction: true)
+            layer.removeFromSuperlayer()
+        }
+        for layer in recycledLayers {
+            layer.releaseSurfaceToPool(insideTransaction: true)
             layer.removeFromSuperlayer()
         }
         CATransaction.commit()
         activeLayers.removeAll()
+        recycledLayers.removeAll()
+        zoomDetailInFlight.removeAll()
         for ov in activeOverlays.values {
             canvasDelegate?.zeroCanvas(self, willUnmountOverlay: ov)
             ov.removeFromSuperview()

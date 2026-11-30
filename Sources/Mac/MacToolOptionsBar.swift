@@ -3,10 +3,30 @@ import AppKit
 /// Pure AppKit circular color swatch button with crisp macOS selection ring.
 private final class MacColorSwatchButton: NSButton {
     let hexColor: String
+    private var isHovered = false
+    private var hoverArea: NSTrackingArea?
     var isSwatchSelected: Bool = false {
         didSet {
             if isSwatchSelected != oldValue { needsDisplay = true }
         }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let a = hoverArea { removeTrackingArea(a) }
+        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self, userInfo: nil)
+        addTrackingArea(area)
+        hoverArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        needsDisplay = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        needsDisplay = true
     }
 
     init(hex: String, target: AnyObject?, action: Selector?) {
@@ -40,6 +60,11 @@ private final class MacColorSwatchButton: NSButton {
             let ring = bounds.insetBy(dx: 1.5, dy: 1.5)
             ctx.setStrokeColor(DesignTokens.nsAccent.cgColor)
             ctx.setLineWidth(2.0)
+            ctx.strokeEllipse(in: ring)
+        } else if isHovered {
+            let ring = bounds.insetBy(dx: 2.0, dy: 2.0)
+            ctx.setStrokeColor(NSColor.labelColor.withAlphaComponent(0.28).cgColor)
+            ctx.setLineWidth(1.2)
             ctx.strokeEllipse(in: ring)
         }
     }
@@ -275,6 +300,7 @@ final class MacToolOptionsBar: NSView {
         textStack.addArrangedSubview(delBoxBtn)
 
         doneBoxBtn.bezelStyle = .rounded
+        doneBoxBtn.bezelColor = DesignTokens.nsAccent
         doneBoxBtn.controlSize = .small
         doneBoxBtn.target = self
         doneBoxBtn.action = #selector(doneClicked)

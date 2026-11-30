@@ -31,6 +31,13 @@ protocol MacSidebarDelegate: AnyObject {
     func sidebarDidSelectSearchResult(_ item: MacSearchResultItem)
 }
 
+private final class MacSidebarRootView: NSView {
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        layer?.backgroundColor = DesignTokens.nsSidebarBg.cgColor
+    }
+}
+
 /// Pure AppKit collapsible Sidebar (Outline | Bookmarks | Search) — 0% CPU when collapsed!
 final class MacSidebarViewController: NSViewController,
     NSOutlineViewDataSource, NSOutlineViewDelegate,
@@ -42,6 +49,7 @@ final class MacSidebarViewController: NSViewController,
     private weak var pdfDocument: PDFDocument?
     private var outlineRoots: [MacOutlineNode] = []
     private var outlineLoaded = false
+    private var outlineGeneration: Int = 0
     private var isSidebarExpanded = false
     private var bookmarks: [MacBookmarkItem] = []
     private var searchResults: [MacSearchResultItem] = []
@@ -60,9 +68,12 @@ final class MacSidebarViewController: NSViewController,
 
     private let tableScroll = NSScrollView()
     private let tableView = NSTableView()
+    private var tableTopSearchConstraint: NSLayoutConstraint?
+    private var tableTopBookmarksConstraint: NSLayoutConstraint?
 
     private let emptyLabel = NSTextField(labelWithString: "")
     private var searchDebounce: DispatchWorkItem?
+    private let searchGenLock = NSLock()
     private var searchGeneration: Int = 0
     private let searchQueue = DispatchQueue(label: "com.pencilink.mac.search", qos: .userInitiated)
 
@@ -70,7 +81,7 @@ final class MacSidebarViewController: NSViewController,
     private var mode: Mode = .outline
 
     override func loadView() {
-        let root = NSView(frame: NSRect(x: 0, y: 0, width: 250, height: 600))
+        let root = MacSidebarRootView(frame: NSRect(x: 0, y: 0, width: 250, height: 600))
         root.wantsLayer = true
         root.layer?.backgroundColor = DesignTokens.nsSidebarBg.cgColor
         self.view = root
@@ -138,6 +149,11 @@ final class MacSidebarViewController: NSViewController,
         emptyLabel.isHidden = true
         view.addSubview(emptyLabel)
 
+        let topForSearch = tableScroll.topAnchor.constraint(equalTo: searchStatusLabel.bottomAnchor, constant: 4)
+        let topForBookmarks = tableScroll.topAnchor.constraint(equalTo: tabControl.bottomAnchor, constant: 8)
+        tableTopSearchConstraint = topForSearch
+        tableTopBookmarksConstraint = topForBookmarks
+
         NSLayoutConstraint.activate([
             tabControl.topAnchor.constraint(equalTo: view.topAnchor, constant: 10),
             tabControl.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 10),
@@ -156,7 +172,7 @@ final class MacSidebarViewController: NSViewController,
             outlineScroll.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             outlineScroll.bottomAnchor.constraint(equalTo: view.bottomAnchor),
 
-            tableScroll.topAnchor.constraint(equalTo: searchStatusLabel.bottomAnchor, constant: 4),
+            topForBookmarks,
             tableScroll.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             tableScroll.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             tableScroll.bottomAnchor.constraint(equalTo: view.bottomAnchor),
@@ -168,14 +184,33 @@ final class MacSidebarViewController: NSViewController,
         ])
     }
 
+    private func bumpSearchGeneration() -> Int {
+        searchGenLock.lock()
+        searchGeneration &+= 1
+        let g = searchGeneration
+        searchGenLock.unlock()
+        return g
+    }
+
+    private nonisolated func isSearchGenerationCurrent(_ gen: Int) -> Bool {
+        searchGenLock.lock()
+        let ok = (searchGeneration == gen)
+        searchGenLock.unlock()
+        return ok
+    }
+
     func configure(document: PDFDocument?, bookmarks: [MacBookmarkItem]) {
         self.pdfDocument = document
         self.bookmarks = bookmarks
         self.outlineRoots = []
         self.outlineLoaded = false
+        self.outlineGeneration &+= 1
         self.searchResults = []
+        self.searchField.stringValue = ""
+        self.searchStatusLabel.stringValue = ""
         searchDebounce?.cancel()
-        searchGeneration &+= 1
+        searchDebounce = nil
+        _ = bumpSearchGeneration()
         if isSidebarExpanded {
             ensureOutlineLoadedIfNeeded()
             tableView.reloadData()
@@ -193,7 +228,7 @@ final class MacSidebarViewController: NSViewController,
             // Cancel any active search & release PDFSelection memory when sidebar collapses!
             searchDebounce?.cancel()
             searchDebounce = nil
-            searchGeneration &+= 1
+            _ = bumpSearchGeneration()
             if !searchResults.isEmpty {
                 searchResults.removeAll()
                 tableView.reloadData()
@@ -204,8 +239,23 @@ final class MacSidebarViewController: NSViewController,
     private func ensureOutlineLoadedIfNeeded() {
         guard !outlineLoaded else { return }
         outlineLoaded = true
-        outlineRoots = Self.extractOutline(from: pdfDocument)
-        outlineView.reloadData()
+        outlineGeneration &+= 1
+        let gen = outlineGeneration
+        guard let doc = pdfDocument else {
+            outlineRoots = []
+            outlineView.reloadData()
+            updateVisibility()
+            return
+        }
+        searchQueue.async { [weak self] in
+            let nodes = Self.extractOutline(from: doc)
+            DispatchQueue.main.async {
+                guard let self, self.outlineGeneration == gen else { return }
+                self.outlineRoots = nodes
+                self.outlineView.reloadData()
+                self.updateVisibility()
+            }
+        }
     }
 
     func updateBookmarks(_ items: [MacBookmarkItem]) {
@@ -242,13 +292,16 @@ final class MacSidebarViewController: NSViewController,
         outlineScroll.isHidden = !isOutline
         tableScroll.isHidden = isOutline
 
+        tableTopSearchConstraint?.isActive = isSearch
+        tableTopBookmarksConstraint?.isActive = !isSearch
+
         if isOutline {
             emptyLabel.stringValue = "No Table of Contents in this PDF."
             emptyLabel.isHidden = !outlineRoots.isEmpty
         } else if mode == .bookmarks {
             emptyLabel.stringValue = "No bookmarked pages yet.\nClick the bookmark button in the toolbar."
             emptyLabel.isHidden = !bookmarks.isEmpty
-            tableView.rowHeight = 32
+            tableView.rowHeight = 36
         } else {
             emptyLabel.stringValue = searchField.stringValue.count < 2
                 ? "Type at least 2 characters to search."
@@ -258,7 +311,7 @@ final class MacSidebarViewController: NSViewController,
         }
     }
 
-    private static func extractOutline(from doc: PDFDocument?) -> [MacOutlineNode] {
+    private nonisolated static func extractOutline(from doc: PDFDocument?) -> [MacOutlineNode] {
         guard let doc, let root = doc.outlineRoot else { return [] }
         var totalNodes = 0
         func walk(_ node: PDFOutline) -> [MacOutlineNode] {
@@ -280,31 +333,42 @@ final class MacSidebarViewController: NSViewController,
         return walk(root)
     }
 
-    // MARK: - Debounced Background Search
+    // MARK: - Cancellable Per-Page Background Search (Early Exit at 120 Matches!)
 
     func controlTextDidChange(_ obj: Notification) {
         guard mode == .search else { return }
         searchDebounce?.cancel()
         let query = searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard query.count >= 2, let doc = pdfDocument else {
+            _ = bumpSearchGeneration()
             searchResults = []
             searchStatusLabel.stringValue = ""
             tableView.reloadData()
             updateVisibility()
             return
         }
-        searchGeneration &+= 1
-        let gen = searchGeneration
+        let gen = bumpSearchGeneration()
         searchStatusLabel.stringValue = "Searching…"
         let work = DispatchWorkItem { [weak self] in
-            self?.searchQueue.async {
-                let matches = doc.findString(query, withOptions: [.caseInsensitive])
+            guard let self else { return }
+            self.searchQueue.async { [weak self] in
+                guard let self else { return }
+                let maxHits = 120
                 var items: [MacSearchResultItem] = []
-                items.reserveCapacity(min(matches.count, 120))
-                for sel in matches.prefix(120) {
+                items.reserveCapacity(maxHits)
+                var hasMore = false
+                let totalPages = doc.pageCount
+
+                var cursor: PDFSelection? = nil
+                while items.count < maxHits {
+                    if !self.isSearchGenerationCurrent(gen) { return }
+                    guard let sel = doc.findString(query, fromSelection: cursor, withOptions: [.caseInsensitive]) else {
+                        break
+                    }
+                    cursor = sel
                     guard let page = sel.pages.first else { continue }
                     let idx = doc.index(for: page)
-                    guard idx != NSNotFound else { continue }
+                    guard idx != NSNotFound && idx < totalPages else { continue }
                     let snippet: String
                     if let ext = sel.copy() as? PDFSelection {
                         ext.extend(atStart: 24)
@@ -315,17 +379,23 @@ final class MacSidebarViewController: NSViewController,
                     }
                     items.append(MacSearchResultItem(pageIndex: idx, snippet: snippet, selection: sel))
                 }
+                if items.count >= maxHits && self.isSearchGenerationCurrent(gen) {
+                    if doc.findString(query, fromSelection: cursor, withOptions: [.caseInsensitive]) != nil {
+                        hasMore = true
+                    }
+                }
+
                 DispatchQueue.main.async {
-                    guard let self, self.searchGeneration == gen else { return }
+                    guard self.isSearchGenerationCurrent(gen) else { return }
                     self.searchResults = items
-                    self.searchStatusLabel.stringValue = items.isEmpty ? "0 matches" : "\(items.count)\(matches.count > 120 ? "+" : "") matches"
+                    self.searchStatusLabel.stringValue = items.isEmpty ? "0 matches" : "\(items.count)\(hasMore ? "+" : "") matches"
                     self.tableView.reloadData()
                     self.updateVisibility()
                 }
             }
         }
         searchDebounce = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: work)
     }
 
     // MARK: - NSOutlineViewDataSource & Delegate

@@ -49,6 +49,7 @@ struct NotebookScreen: View {
     @State private var showRenameAlert = false
     @State private var renameDraft: String = ""
     @State private var addColorDraft: Color = Color(red: 0.0, green: 0.48, blue: 1.0)
+    @State private var isFocusMode: Bool = false
 
     init(
         tab: OpenDocumentTab,
@@ -107,38 +108,40 @@ struct NotebookScreen: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Row 1: Goodnotes Primary Document Bar
-            goodnotesPrimaryBar
+            if !isFocusMode {
+                // Row 1: Modern Studio Document Bar
+                goodnotesPrimaryBar
 
-            InlineSyncProgressStrip(syncManager: syncManager, compact: true)
+                InlineSyncProgressStrip(syncManager: syncManager, compact: true)
 
-            Rectangle()
-                .fill(hairlineColor)
-                .frame(height: 0.5)
-
-            // Optional Top Drawing Tool Bar (Goodnotes mode)
-            if settings.toolbarPosition == .top {
-                goodnotesTopToolBar
                 Rectangle()
                     .fill(hairlineColor)
                     .frame(height: 0.5)
+
+                // Optional Top Drawing Tool Bar
+                if settings.toolbarPosition == .top {
+                    goodnotesTopToolBar
+                    Rectangle()
+                        .fill(hairlineColor)
+                        .frame(height: 0.5)
+                }
+
+                // Optional Hobonichi Ribbon Strip (observes isolated HUD state)
+                if toolState.isHobonichi {
+                    HobonichiRibbonBar(
+                        hud: toolState.hud,
+                        secondaryBarBg: secondaryBarBg,
+                        controllerBox: controllerBox
+                    )
+                    Rectangle()
+                        .fill(hairlineColor)
+                        .frame(height: 0.5)
+                }
             }
 
-            // Optional Hobonichi Ribbon Strip (observes isolated HUD state)
-            if toolState.isHobonichi {
-                HobonichiRibbonBar(
-                    hud: toolState.hud,
-                    secondaryBarBg: secondaryBarBg,
-                    controllerBox: controllerBox
-                )
-                Rectangle()
-                    .fill(hairlineColor)
-                    .frame(height: 0.5)
-            }
-
-            // Main Workspace: Optional Left/Right Noteshelf-style Vertical Toolbar + PDF Canvas
+            // Main Workspace: Optional Left/Right Vertical Toolbar + Edge-to-Edge PDF Canvas
             HStack(spacing: 0) {
-                if settings.toolbarPosition == .left {
+                if !isFocusMode && settings.toolbarPosition == .left {
                     verticalSideToolBar
                     Rectangle()
                         .fill(hairlineColor)
@@ -147,7 +150,7 @@ struct NotebookScreen: View {
 
                 canvasWorkspace
 
-                if settings.toolbarPosition == .right {
+                if !isFocusMode && settings.toolbarPosition == .right {
                     Rectangle()
                         .fill(hairlineColor)
                         .frame(width: 0.5)
@@ -261,6 +264,38 @@ struct NotebookScreen: View {
             }
             .animation(.easeOut(duration: 0.18), value: toolState.hasLassoSelection)
             .animation(.easeOut(duration: 0.18), value: toolState.hasActiveTextBox)
+
+            if isFocusMode {
+                VStack {
+                    HStack {
+                        Spacer()
+                        Button {
+                            withAnimation(.easeOut(duration: 0.18)) {
+                                isFocusMode = false
+                            }
+                            Haptics.light()
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "arrow.down.right.and.arrow.up.left")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                Text("Show Toolbar")
+                                    .font(.system(size: 12, weight: .semibold))
+                            }
+                            .foregroundColor(.primary)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(DesignTokens.elevatedPill(colorScheme))
+                            .clipShape(Capsule())
+                            .overlay(Capsule().stroke(DesignTokens.elevatedBorder(colorScheme), lineWidth: 0.9))
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.top, 12)
+                        .padding(.trailing, 14)
+                    }
+                    Spacer()
+                }
+                .transition(.opacity)
+            }
         }
     }
 
@@ -346,19 +381,25 @@ struct NotebookScreen: View {
                     Label("Go to Page…", systemImage: "number.square")
                 }
             } label: {
-                HStack(spacing: 4) {
+                HStack(spacing: 5) {
                     Text(tab.title)
                         .font(.system(size: docTitleFont, weight: .semibold))
                         .foregroundColor(.primary)
                         .lineLimit(1)
                     Image(systemName: "chevron.down")
-                        .font(.system(size: docTitleFont * 0.68, weight: .semibold))
+                        .font(.system(size: docTitleFont * 0.64, weight: .semibold))
                         .foregroundColor(.secondary)
                 }
-                .frame(maxWidth: 280)
-                .padding(.horizontal, 8)
+                .frame(maxWidth: 290)
+                .padding(.horizontal, 11)
                 .padding(.vertical, 5)
-                .contentShape(Rectangle())
+                .background(
+                    Capsule().fill(DesignTokens.subtleFill(colorScheme))
+                )
+                .overlay(
+                    Capsule().stroke(hairlineColor, lineWidth: 0.7)
+                )
+                .contentShape(Capsule())
             }
             .buttonStyle(.plain)
 
@@ -463,6 +504,15 @@ struct NotebookScreen: View {
                         controllerBox.vc?.presentJumpToPageAlert()
                     } label: {
                         Label("Go to Page…", systemImage: "number.square")
+                    }
+
+                    Button {
+                        withAnimation(.easeOut(duration: 0.18)) {
+                            isFocusMode.toggle()
+                        }
+                        Haptics.selection()
+                    } label: {
+                        Label(isFocusMode ? "Exit Focus Mode" : "Focus Mode (Hide Toolbars)", systemImage: "arrow.up.left.and.arrow.down.right.circle")
                     }
 
                     Button {
@@ -1373,7 +1423,7 @@ struct NotebookScreen: View {
         .padding(.vertical, 6)
         .background(floatingPillBg)
         .clipShape(Capsule())
-        .overlay(Capsule().stroke(hairlineColor, lineWidth: 0.9))
+        .overlay(Capsule().stroke(DesignTokens.elevatedBorder(colorScheme), lineWidth: 0.9))
             }
 
     private func lassoPillButton(_ title: String, danger: Bool = false, action: @escaping () -> Void) -> some View {
@@ -1416,7 +1466,7 @@ struct NotebookScreen: View {
         .padding(.vertical, 6)
         .background(floatingPillBg)
         .clipShape(Capsule())
-        .overlay(Capsule().stroke(hairlineColor, lineWidth: 0.9))
+        .overlay(Capsule().stroke(DesignTokens.elevatedBorder(colorScheme), lineWidth: 0.9))
             }
 
     // MARK: - Tool Settings Popovers
@@ -1599,23 +1649,24 @@ struct NotebookScreen: View {
         @ViewBuilder icon: () -> Content,
         action: @escaping () -> Void
     ) -> some View {
-        Button(action: action) {
+        let resolvedAccent = (accent == .blue) ? DesignTokens.accent(colorScheme) : accent
+        return Button(action: action) {
             icon()
                 .frame(width: toolSlotFrame, height: toolSlotFrame)
                 .background(
-                    Circle()
+                    RoundedRectangle(cornerRadius: DesignTokens.radiusMedium, style: .continuous)
                         .fill(
                             active
-                                ? (colorScheme == .dark ? accent : accent.opacity(0.15))
+                                ? (colorScheme == .dark ? resolvedAccent : resolvedAccent.opacity(0.14))
                                 : Color.clear
                         )
                 )
                 .overlay(
-                    Circle()
-                        .stroke(active && colorScheme != .dark ? accent.opacity(0.35) : Color.clear, lineWidth: 1)
+                    RoundedRectangle(cornerRadius: DesignTokens.radiusMedium, style: .continuous)
+                        .stroke(active && colorScheme != .dark ? resolvedAccent.opacity(0.38) : Color.clear, lineWidth: 1.0)
                 )
-                .scaleEffect(active ? 1.06 : 1.0)
-                .animation(.spring(response: 0.22, dampingFraction: 0.78), value: active)
+                .scaleEffect(active ? 1.04 : 1.0)
+                .animation(.easeOut(duration: DesignTokens.motionQuick), value: active)
         }
         .buttonStyle(.plain)
     }

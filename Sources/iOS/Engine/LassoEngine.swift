@@ -118,16 +118,32 @@ enum LassoMath {
             guard b.intersects(polyBounds) else { continue }
             var hits = 0
             var total = 0
-            let step = max(1, n / 24)
-            var i = 0
-            while i < n {
-                total += 1
-                let pt = CGPoint(x: CGFloat(s.pts[i * 3]), y: CGFloat(s.pts[i * 3 + 1]))
-                if pointInPolygon(pt, polygon: polygon) { hits += 1 }
-                i += step
+            var anySegmentHit = false
+            if n == 2 {
+                // Straight lines & straight highlights only store 2 endpoints: sample 7 points along the segment!
+                let ax = CGFloat(s.pts[0]), ay = CGFloat(s.pts[1])
+                let bx = CGFloat(s.pts[3]), by = CGFloat(s.pts[4])
+                for k in 0...6 {
+                    let u = CGFloat(k) / 6.0
+                    let pt = CGPoint(x: ax + (bx - ax) * u, y: ay + (by - ay) * u)
+                    total += 1
+                    if pointInPolygon(pt, polygon: polygon) {
+                        hits += 1
+                        anySegmentHit = true
+                    }
+                }
+            } else {
+                let step = max(1, n / 24)
+                var i = 0
+                while i < n {
+                    total += 1
+                    let pt = CGPoint(x: CGFloat(s.pts[i * 3]), y: CGFloat(s.pts[i * 3 + 1]))
+                    if pointInPolygon(pt, polygon: polygon) { hits += 1 }
+                    i += step
+                }
             }
             let centerInside = pointInPolygon(CGPoint(x: b.midX, y: b.midY), polygon: polygon)
-            if (total > 0 && Double(hits) / Double(total) >= 0.25) || centerInside {
+            if (total > 0 && Double(hits) / Double(total) >= 0.25) || centerInside || anySegmentHit {
                 selected.append(s)
                 if b.minX < minX { minX = b.minX }
                 if b.minY < minY { minY = b.minY }

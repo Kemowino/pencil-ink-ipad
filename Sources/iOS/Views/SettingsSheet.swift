@@ -10,6 +10,7 @@ struct SettingsSheet: View {
     var onChooseVaultFolder: (() -> Void)? = nil
 
     @State private var showSyncSheet = false
+    @State private var showDiagnosticsSheet = false
     @State private var toastNote: String = ""
     @State private var cacheSizeLabel: String = ""
 
@@ -226,12 +227,33 @@ struct SettingsSheet: View {
                     }
                 }
 
+                Section("Diagnostics & Efficiency") {
+                    Button {
+                        showDiagnosticsSheet = true
+                    } label: {
+                        HStack(spacing: 12) {
+                            settingsIconBadge("gauge.with.dots.needle.67percent", color: .teal)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Performance & Efficiency Self-Test")
+                                    .foregroundColor(.primary)
+                                Text("CPU, RAM, 120Hz pacing, IOSurface pool, LZ4 & 2,500p suite")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                }
+
                 Section {
                     HStack {
                         Text("Pencil Ink Native")
                             .fontWeight(.medium)
                         Spacer()
-                        Text("v5.1.0")
+                        Text("v5.2.0")
                             .font(.caption.monospaced())
                             .foregroundColor(.secondary)
                     }
@@ -247,6 +269,10 @@ struct SettingsSheet: View {
             }
             .sheet(isPresented: $showSyncSheet) {
                 DriveSyncSettingsSheet(syncManager: syncManager, vault: vault)
+                    .preferredColorScheme(settings.appTheme.preferredColorScheme)
+            }
+            .sheet(isPresented: $showDiagnosticsSheet) {
+                IOSDiagnosticsSheet()
                     .preferredColorScheme(settings.appTheme.preferredColorScheme)
             }
         }

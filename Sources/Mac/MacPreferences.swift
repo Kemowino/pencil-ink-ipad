@@ -30,13 +30,11 @@ enum MacToolMode: Int, CaseIterable {
 enum MacPaperMode: String, CaseIterable {
     case original = "original"
     case sepia = "sepia"
-    case dark = "dark"
 
     var title: String {
         switch self {
         case .original: return "Original Paper"
         case .sepia: return "Warm Sepia"
-        case .dark: return "Dark Paper"
         }
     }
 
@@ -44,7 +42,6 @@ enum MacPaperMode: String, CaseIterable {
         switch self {
         case .original: return "sun.max"
         case .sepia: return "book.fill"
-        case .dark: return "moon.fill"
         }
     }
 
@@ -52,7 +49,6 @@ enum MacPaperMode: String, CaseIterable {
         switch self {
         case .original: return .white
         case .sepia: return NSColor(red: 0.965, green: 0.935, blue: 0.870, alpha: 1.0)
-        case .dark: return NSColor(red: 0.110, green: 0.115, blue: 0.130, alpha: 1.0)
         }
     }
 }
@@ -195,6 +191,10 @@ final class MacPreferences {
 
     private init() {
         load()
+    }
+
+    deinit {
+        persistTimer?.cancel()
     }
 
     private func notifyTools() {

@@ -132,7 +132,9 @@ struct PageOverviewSheet: View {
                 runSearch(for: newQuery)
             }
             .onAppear {
-                outlineEntries = controllerBox.vc?.extractPDFOutline() ?? []
+                controllerBox.vc?.extractPDFOutlineAsync { entries in
+                    self.outlineEntries = entries
+                }
             }
             .onDisappear {
                 searchDebounceWork?.cancel()
@@ -207,9 +209,7 @@ struct PageOverviewSheet: View {
                                         lineWidth: isCurrent ? 2.6 : 0.7
                                     )
                             )
-                            #if !targetEnvironment(macCatalyst)
-                    .shadow(color: .black.opacity(0.20), radius: 5, y: 2)
-                    #endif
+
                         }
                         .buttonStyle(.plain)
 

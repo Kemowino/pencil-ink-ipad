@@ -64,11 +64,17 @@ struct WorkspaceRootView: View {
                     tabManager.handleDeletedDocument(relativePath: relPath)
                 }
             }
+            syncManagerRef.onNetworkRestored = {
+                guard settings.syncMode == .smart else { return }
+                if let active = tabManager.activeTab {
+                    active.controllerBox.vc?.syncNowWithDrive(silent: true, forceFolderScan: false)
+                } else if vault.vaultURL != nil {
+                    Task { _ = await syncManagerRef.syncVault(vault: vault, force: false) }
+                }
+            }
         }
         .sheet(item: $incomingFiles.pendingFile, onDismiss: {
-            if incomingFiles.pendingFile != nil {
-                incomingFiles.finishPending(deleteStagedFile: true)
-            }
+            incomingFiles.handleSheetDismissed()
         }) { incoming in
             IncomingImportSheet(incoming: incoming)
                 .preferredColorScheme(settings.appTheme.preferredColorScheme)
@@ -297,8 +303,14 @@ private struct GoodnotesCurvedTab: View {
             .frame(height: tabHeight)
             .background {
                 if isActive {
-                    GoodnotesFolderTabShape(topRadius: topRadius, flare: flare)
-                        .fill(activeFill)
+                    ZStack(alignment: .top) {
+                        GoodnotesFolderTabShape(topRadius: topRadius, flare: flare)
+                            .fill(activeFill)
+                        Capsule()
+                            .fill(DesignTokens.accent(colorScheme))
+                            .frame(width: 34, height: 2.2)
+                            .padding(.top, 2)
+                    }
                 }
             }
 

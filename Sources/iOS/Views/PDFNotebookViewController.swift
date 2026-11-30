@@ -270,7 +270,6 @@ private final class InlineTextBoxEditorView: UIView, UITextViewDelegate {
     var pageFrame: CGRect
     var box: InkTextBox
     var originalBox: InkTextBox?
-    var smartDarkInk: Bool
 
     var onChanged: ((InkTextBox) -> Void)?
     var onCommitRequested: (() -> Void)?
@@ -285,12 +284,11 @@ private final class InlineTextBoxEditorView: UIView, UITextViewDelegate {
     private var dragStartOrigin: CGPoint = .zero
     private var resizeStartWidth: CGFloat = 220
 
-    init(pageKey: String, pageFrame: CGRect, box: InkTextBox, originalBox: InkTextBox?, smartDarkInk: Bool) {
+    init(pageKey: String, pageFrame: CGRect, box: InkTextBox, originalBox: InkTextBox?) {
         self.pageKey = pageKey
         self.pageFrame = pageFrame
         self.box = box
         self.originalBox = originalBox
-        self.smartDarkInk = smartDarkInk
         super.init(frame: .zero)
         setupUI()
         applyStyling()
@@ -356,13 +354,13 @@ private final class InlineTextBoxEditorView: UIView, UITextViewDelegate {
 
     func applyStyling() {
         textView.font = box.resolvedUIFont()
-        textView.textColor = PageCanvasView.displayColor(for: box.color, smartDark: smartDarkInk)
+        textView.textColor = UIColor.cached(hex: box.color)
         textView.tintColor = UIColor.systemBlue
         if let bgHex = box.bgColor, !bgHex.isEmpty {
-            textView.backgroundColor = UIColor.cached(hex: bgHex).withAlphaComponent(smartDarkInk ? 0.24 : 0.88)
+            textView.backgroundColor = UIColor.cached(hex: bgHex).withAlphaComponent(0.88)
             textView.layer.cornerRadius = 5
         } else {
-            textView.backgroundColor = UIColor.systemBlue.withAlphaComponent(smartDarkInk ? 0.08 : 0.04)
+            textView.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.04)
             textView.layer.cornerRadius = 5
         }
         updateFrameFromBox()
@@ -470,15 +468,15 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
     private let pencilRecognizer = PencilDrawingGestureRecognizer()
 
     /// Race-to-Sleep serial queue: owns its own recycled `renderQueueCGDoc` (flushed every 50 cold decodes!).
-    private let renderQueue = DispatchQueue(label: "com.pencilink.pdfrender", qos: .userInitiated)
+    private let renderQueue = DispatchQueue(label: "com.pencilink.pdfrender", qos: .userInitiated, autoreleaseFrequency: .workItem)
     private var renderQueueCGDoc: CGPDFDocument?
     private var coldDecodeCount: Int = 0
     private let coldDecodeRecycleInterval: Int = 50
 
     /// Dedicated `.utility` queue for PageOverviewSheet thumbnails (zero contention with active reading!).
-    private let overviewThumbQueue = DispatchQueue(label: "com.pencilink.overviewthumbs", qos: .utility)
+    private let overviewThumbQueue = DispatchQueue(label: "com.pencilink.overviewthumbs", qos: .background, autoreleaseFrequency: .workItem)
     /// Dedicated queue for full-text PDF search so searching a 2,000-page textbook NEVER stalls page rendering!
-    private let searchQueue = DispatchQueue(label: "com.pencilink.pdfsearch", qos: .userInitiated)
+    private let searchQueue = DispatchQueue(label: "com.pencilink.pdfsearch", qos: .userInitiated, autoreleaseFrequency: .workItem)
     private var overviewThumbCGDoc: CGPDFDocument?
     private var overviewThumbColdCount: Int = 0
     private let overviewGenLock = NSLock()
@@ -523,6 +521,8 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
     private var activePoints: [InkPoint] = []
     private var activeSmoother: OneEuroSmoother?
     private var activeStartPoint: CGPoint?
+    private var activeStrokeStartTime: CFTimeInterval = 0
+    private var activeLastRawPoint: InkPoint?
     private var activeVelPressure: CGFloat = 0.55
     private var lastPencilUpTime: CFTimeInterval = 0
 
@@ -557,13 +557,14 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
     private var redoStack: [UndoAction] = []
     private var saveWorkItem: DispatchWorkItem?
     private var isDirty = false
-    private var idleCheckWorkItem: DispatchWorkItem?
+    private var idleCheckTimer: DispatchSourceTimer?
     private var lastBackgroundedAt: Date?
     private var lastDriveSyncCheckAt: Date?
     private var pendingRemoteDoc: InkDocument?
     private var foregroundObserver: NSObjectProtocol?
     private var activeObserver: NSObjectProtocol?
     private var resignActiveObserver: NSObjectProtocol?
+    private var backgroundObserver: NSObjectProtocol?
     private var memoryWarningObserver: NSObjectProtocol?
     private var settingsCancellables = Set<AnyCancellable>()
     fileprivate var isTabActive: Bool = true
@@ -598,7 +599,8 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
 
     deinit {
         stopLaserLoop()
-        idleCheckWorkItem?.cancel()
+        idleCheckTimer?.cancel()
+        idleCheckTimer = nil
         zoomSettleWorkItem?.cancel()
         scrollSettleTimer?.cancel()
         scrollSettleTimer = nil
@@ -607,6 +609,7 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         if let obs = foregroundObserver { NotificationCenter.default.removeObserver(obs) }
         if let obs = activeObserver { NotificationCenter.default.removeObserver(obs) }
         if let obs = resignActiveObserver { NotificationCenter.default.removeObserver(obs) }
+        if let obs = backgroundObserver { NotificationCenter.default.removeObserver(obs) }
         if let obs = memoryWarningObserver { NotificationCenter.default.removeObserver(obs) }
     }
 
@@ -656,12 +659,19 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         ) { [weak self] _ in
             guard let self else { return }
             self.lastBackgroundedAt = Date()
-            self.idleCheckWorkItem?.cancel()
-            self.idleCheckWorkItem = nil
+            self.idleCheckTimer?.cancel()
+            self.idleCheckTimer = nil
             // Flush any finished work when leaving the app without interrupting open text mid-typing
             if self.isDirty && self.activeTextEditor == nil {
                 self.saveNow(flushDriveImmediately: true)
             }
+        }
+        backgroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleEnteredBackground()
         }
         memoryWarningObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.didReceiveMemoryWarningNotification,
@@ -767,8 +777,8 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
                 if mode == .smart {
                     self.startLiveDriveSync()
                 } else {
-                    self.idleCheckWorkItem?.cancel()
-                    self.idleCheckWorkItem = nil
+                    self.idleCheckTimer?.cancel()
+                    self.idleCheckTimer = nil
                     self.syncManager?.cancelScheduledSync(for: self.relativePath)
                 }
             }
@@ -825,8 +835,8 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
                 becomeFirstResponder()
             }
         } else {
-            idleCheckWorkItem?.cancel()
-            idleCheckWorkItem = nil
+            idleCheckTimer?.cancel()
+            idleCheckTimer = nil
             cancelScrollSettleTimer()
             deferredDueToVelocity = false
             layoutGeneration += 1
@@ -967,8 +977,8 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
     func cancelAllPendingIO() {
         saveWorkItem?.cancel()
         saveWorkItem = nil
-        idleCheckWorkItem?.cancel()
-        idleCheckWorkItem = nil
+        idleCheckTimer?.cancel()
+        idleCheckTimer = nil
         isDirty = false
         syncManager?.cancelScheduledSync(for: relativePath)
     }
@@ -979,8 +989,8 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         clearLassoSelection(commitFirst: true)
         saveWorkItem?.cancel()
         saveWorkItem = nil
-        idleCheckWorkItem?.cancel()
-        idleCheckWorkItem = nil
+        idleCheckTimer?.cancel()
+        idleCheckTimer = nil
         syncManager?.cancelScheduledSync(for: relativePath)
         guard isInitialInkLoaded, isDirty else { return }
         isDirty = false
@@ -992,8 +1002,8 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
-        idleCheckWorkItem?.cancel()
-        idleCheckWorkItem = nil
+        idleCheckTimer?.cancel()
+        idleCheckTimer = nil
         cancelHoldTimer()
         commitActiveTextBox()
         clearLassoSelection(commitFirst: true)
@@ -1016,7 +1026,7 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         scrollView.contentInsetAdjustmentBehavior = .never
         scrollView.isPencilWriting = { [weak self] in
             guard let self else { return false }
-            return self.activePageView != nil || self.laserDown
+            return self.pencilRecognizer.isActivelyDrawing || self.activePageView != nil || self.laserDown
         }
 
         // Scroll pan touch types adapt automatically: Hand Mode lets stylus/mouse/finger pan smoothly!
@@ -1065,7 +1075,7 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
             self?.handlePencilEnded(touch, event: event)
         }
         pencilRecognizer.onPencilCancelled = { [weak self] touch, event in
-            self?.handlePencilEnded(touch, event: event)
+            self?.handlePencilCancelled(touch, event: event)
         }
         pencilRecognizer.onPencilReset = { [weak self] in
             self?.handlePencilResetFallback()
@@ -1117,15 +1127,11 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
 
     private func applyNativeHUDTheme() {
         let isDark = (traitCollection.userInterfaceStyle == .dark)
-        let pillBg = isDark
-            ? UIColor(red: 0.145, green: 0.150, blue: 0.168, alpha: 0.96)
-            : UIColor(white: 1.0, alpha: 0.96)
-        let borderCol = isDark
-            ? UIColor(white: 1.0, alpha: 0.12).cgColor
-            : UIColor(white: 0.0, alpha: 0.12).cgColor
+        let pillBg = DesignTokens.uiElevatedPill.resolvedColor(with: traitCollection).withAlphaComponent(0.96)
+        let borderCol = DesignTokens.uiElevatedBorder.resolvedColor(with: traitCollection).cgColor
         let textCol = isDark
-            ? UIColor(white: 0.94, alpha: 0.92)
-            : UIColor(white: 0.10, alpha: 0.88)
+            ? UIColor(white: 0.95, alpha: 0.94)
+            : UIColor(white: 0.12, alpha: 0.90)
 
         pagePillButton.backgroundColor = pillBg
         pagePillButton.layer.borderColor = borderCol
@@ -1133,7 +1139,7 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
 
         toastPillLabel.backgroundColor = pillBg
         toastPillLabel.layer.borderColor = borderCol
-        toastPillLabel.textColor = isDark ? .white : .label
+        toastPillLabel.textColor = textCol
     }
 
     private func updateNativePagePill() {
@@ -1297,7 +1303,7 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
     }
 
     @objc private func handleTwoFingerTap() {
-        guard AppSettings.shared.fingerTapUndoRedo, activePageView == nil, CACurrentMediaTime() - lastPencilUpTime > 0.16 else { return }
+        guard AppSettings.shared.fingerTapUndoRedo, activePageView == nil, CACurrentMediaTime() - lastPencilUpTime > 0.22 else { return }
         if !undoStack.isEmpty {
             performUndo()
             Haptics.light()
@@ -1306,7 +1312,7 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
     }
 
     @objc private func handleThreeFingerTap() {
-        guard AppSettings.shared.fingerTapUndoRedo, activePageView == nil, CACurrentMediaTime() - lastPencilUpTime > 0.16 else { return }
+        guard AppSettings.shared.fingerTapUndoRedo, activePageView == nil, CACurrentMediaTime() - lastPencilUpTime > 0.22 else { return }
         if !redoStack.isEmpty {
             performRedo()
             Haptics.light()
@@ -2067,8 +2073,9 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
             }
         }
 
+        let powerBudget = PowerGovernor.shared.budget
         let baseZoomForCache = max(0.5, baseFitScale > 0 ? baseFitScale : zoom)
-        let targetMaxPx: CGFloat = quality.baseMaxPixels
+        let targetMaxPx: CGFloat = quality.baseMaxPixels * powerBudget.pixelAreaMultiplier
         let dScale: CGFloat = min(cachedDisplayScale, quality.displayScaleCap)
         let interp = quality.interpolationQuality
 
@@ -2076,8 +2083,8 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         let maxConcurrentRenders = 1
         let renderRange = visRange
         #else
-        let maxConcurrentRenders = 2
-        let renderRange: Range<Int> = isSettled
+        let maxConcurrentRenders = powerBudget.allowOffscreenPrefetch ? 2 : 1
+        let renderRange: Range<Int> = (isSettled && powerBudget.allowOffscreenPrefetch)
             ? max(0, visRange.lowerBound - 1)..<min(pageSlots.count, visRange.upperBound + 1)
             : visRange
         #endif
@@ -2207,7 +2214,7 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         }
 
         // All visible base pages are rendered — if settled & zoomed in (>1.32x), sharpen ONLY the visible crop!
-        if isSettled && isZoomedIn {
+        if isSettled && isZoomedIn && powerBudget.allowZoomCropUpgrades {
             pumpZoomDetailIfNeeded(visRange: visRange, visibleInDoc: visibleInDoc, zoom: zoom)
         }
     }
@@ -2273,7 +2280,7 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
                 cgPDFDoc: cgDoc,
                 pdfDoc: fallbackPDFDoc,
                 zoomScale: zoom,
-                maxPixels: 1_400_000,
+                maxPixels: 1_400_000 * PowerGovernor.shared.budget.pixelAreaMultiplier,
                 readingMode: mode,
                 displayScale: dScale
             )
@@ -2551,6 +2558,52 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
 
 
     // MARK: - PDF Outline (Table of Contents) & Text Search
+
+    func extractPDFOutlineAsync(completion: @escaping ([PDFOutlineEntry]) -> Void) {
+        let keyIndexMap = slotIndexByKey
+        let totalSlots = pageSlots.count
+        let url = pdfURL
+        let existingDoc = lazyPDFDoc
+        searchQueue.async {
+            let doc = existingDoc ?? PDFDocument(url: url)
+            guard let doc, let root = doc.outlineRoot else {
+                DispatchQueue.main.async { completion([]) }
+                return
+            }
+            var out: [PDFOutlineEntry] = []
+            var counter = 0
+            func walk(_ node: PDFOutline, depth: Int) {
+                let count = node.numberOfChildren
+                for i in 0..<count {
+                    guard let child = node.child(at: i) else { continue }
+                    let label = (child.label ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let destPage = child.destination?.page ?? (child.action as? PDFActionGoTo)?.destination.page
+                    if !label.isEmpty, let page = destPage {
+                        let pdfIdx = doc.index(for: page)
+                        if pdfIdx != NSNotFound {
+                            let pdfN = pdfIdx + 1
+                            let slotIdx = keyIndexMap[String(pdfN)] ?? min(max(0, pdfIdx), max(0, totalSlots - 1))
+                            counter += 1
+                            out.append(PDFOutlineEntry(
+                                id: "\(counter)-\(pdfN)",
+                                title: label,
+                                pageNumber: slotIdx + 1,
+                                depth: min(depth, 3)
+                            ))
+                        }
+                    }
+                    if child.numberOfChildren > 0 && out.count < 800 {
+                        walk(child, depth: depth + 1)
+                    }
+                }
+            }
+            walk(root, depth: 0)
+            DispatchQueue.main.async { [weak self] in
+                if self?.lazyPDFDoc == nil { self?.lazyPDFDoc = doc }
+                completion(out)
+            }
+        }
+    }
 
     func extractPDFOutline() -> [PDFOutlineEntry] {
         guard let doc = ensurePDFKitDocument(), let root = doc.outlineRoot else { return [] }
@@ -2843,19 +2896,19 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
             pageKey: pv.pageKey,
             pageFrame: pageFrame,
             box: box,
-            originalBox: original,
-            smartDarkInk: (!pv.isHobonichiSlot && currentReadingMode == .dark)
+            originalBox: original
         )
         editor.onChanged = { [weak self] _ in
             // User is actively typing/moving text box -> never sync mid-typing!
             guard let self else { return }
-            self.idleCheckWorkItem?.cancel()
+            self.idleCheckTimer?.cancel()
             self.syncManager?.cancelScheduledSync(for: self.relativePath)
         }
         editor.onCommitRequested = { [weak self] in
             self?.commitActiveTextBox()
         }
-        idleCheckWorkItem?.cancel()
+        idleCheckTimer?.cancel()
+        idleCheckTimer = nil
         syncManager?.cancelScheduledSync(for: relativePath)
         documentContainer.addSubview(editor)
         activeTextEditor = editor
@@ -3198,25 +3251,49 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         mountedPageViews[key]
     }
 
-    private func localPoint(of touch: UITouch, in pageView: PageCanvasView, prev: InkPoint?) -> InkPoint {
+    private func localPoint(
+        of touch: UITouch,
+        in pageView: PageCanvasView,
+        prev: InkPoint?,
+        mutateState: Bool = true
+    ) -> InkPoint {
         let p = touch.preciseLocation(in: pageView)
         let x = max(0, min(pageView.pageSize.width, p.x))
         let y = max(0, min(pageView.pageSize.height, p.y))
         let t = touch.timestamp
 
         let pressure: CGFloat
-        if touch.maximumPossibleForce > 0 && touch.force > 0 {
-            pressure = max(0.08, min(1.0, touch.force / touch.maximumPossibleForce))
-        } else if toolState.tool == .pen && toolState.penStyle != .ball {
+        if touch.maximumPossibleForce > 0 && touch.force > 0.0001 {
+            // Hardware Apple Pencil pressure with fast 12ms anti-stairstep smoothing
+            let rawP = max(0.08, min(1.0, touch.force / touch.maximumPossibleForce))
             if let prev = prev {
-                let dt = max(0.002, t - prev.t)
-                let speed = hypot(x - prev.x, y - prev.y) / CGFloat(dt)
-                let targetP = max(0.26, min(0.82, 0.80 - (speed / 950.0) * 0.52))
-                activeVelPressure = activeVelPressure * 0.72 + targetP * 0.28
-                pressure = activeVelPressure
+                let dt = max(1.0 / 240.0, min(0.05, t - prev.t))
+                let alpha = CGFloat(1.0 - exp(-dt / 0.012))
+                let smoothed = activeVelPressure + (rawP - activeVelPressure) * alpha
+                if mutateState { activeVelPressure = smoothed }
+                pressure = smoothed
             } else {
-                activeVelPressure = 0.58
-                pressure = 0.58
+                if mutateState { activeVelPressure = rawP }
+                pressure = rawP
+            }
+        } else if toolState.tool == .pen && toolState.penStyle != .ball {
+            // Zoom-invariant Noteful-style velocity dynamics for 3rd-party styluses (consistent at 50% or 400% zoom!)
+            if let prev = prev {
+                let dt = max(1.0 / 240.0, min(0.05, t - prev.t))
+                let zoom = max(0.5, scrollView.zoomScale)
+                let screenSpeed = (hypot(x - prev.x, y - prev.y) * zoom) / CGFloat(dt)
+                // Smoothstep curve: slow deliberate strokes (~40 pt/s) -> full nib (0.86); brisk flicks (~1150 pt/s) -> crisp taper (0.22)
+                let u = max(0.0, min(1.0, (screenSpeed - 40.0) / 1110.0))
+                let eased = u * u * (3.0 - 2.0 * u)
+                let targetP = 0.86 - eased * 0.64
+                // Time-constant exponential filter (tau = 28ms -> identical feel at 60Hz, 120Hz, & 240Hz!)
+                let alpha = CGFloat(1.0 - exp(-dt / 0.028))
+                let nextP = activeVelPressure + (targetP - activeVelPressure) * alpha
+                if mutateState { activeVelPressure = nextP }
+                pressure = nextP
+            } else {
+                if mutateState { activeVelPressure = 0.62 }
+                pressure = 0.62
             }
         } else {
             pressure = 0.5
@@ -3236,6 +3313,8 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         let zoom = scrollView.zoomScale
         let item = DispatchWorkItem { [weak self, weak pv] in
             guard let self, let pv, self.activePageView === pv, self.snappedShape == nil else { return }
+            // Ignore accidental pauses on ultra-short quick letters (< 160ms)
+            guard (CACurrentMediaTime() - self.activeStrokeStartTime) >= 0.16 else { return }
             if let detected = ShapeDetector.detect(from: self.activePoints, zoomScale: zoom) {
                 self.rawPointsBeforeSnap = self.activePoints
                 self.snappedShape = detected
@@ -3249,7 +3328,7 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
             }
         }
         holdTimer = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.52, execute: item)
     }
 
     private func handlePencilBegan(_ touch: UITouch, event: UIEvent?) {
@@ -3258,11 +3337,26 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         rawPointsBeforeSnap = nil
         shapeSnapTipPoint = nil
 
+        // Immediately halt any residual scroll inertia or accidental palm-triggered pan on stylus touch-down!
+        if touch.type == .pencil {
+            if scrollView.isDecelerating {
+                scrollView.setContentOffset(scrollView.contentOffset, animated: false)
+            }
+            let panState = scrollView.panGestureRecognizer.state
+            if panState == .began || panState == .changed {
+                scrollView.panGestureRecognizer.isEnabled = false
+                scrollView.panGestureRecognizer.isEnabled = true
+            }
+        }
+
         let docPt = touch.preciseLocation(in: documentContainer)
         guard let pv = pageView(at: docPt) else { return }
         activePageView = pv
+        activeStrokeStartTime = CACurrentMediaTime()
+        activeLastRawPoint = nil
         // Pause pending Drive uploads/checks while stylus is actively on screen!
-        idleCheckWorkItem?.cancel()
+        idleCheckTimer?.cancel()
+        idleCheckTimer = nil
         syncManager?.cancelScheduledSync(for: relativePath)
         if !toolState.isWriting {
             toolState.isWriting = true
@@ -3306,7 +3400,8 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
 
         let coalesced = event?.coalescedTouches(for: touch) ?? [touch]
         for t in coalesced {
-            let raw = localPoint(of: t, in: pv, prev: activePoints.last)
+            let raw = localPoint(of: t, in: pv, prev: activeLastRawPoint)
+            activeLastRawPoint = raw
             let filtered = smoother.filter(raw)
             if activeStartPoint == nil {
                 activeStartPoint = CGPoint(x: filtered.x, y: filtered.y)
@@ -3434,20 +3529,36 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
 
         guard let smoother = activeSmoother else { return }
         for t in coalesced {
-            let raw = localPoint(of: t, in: pv, prev: activePoints.last)
+            let raw = localPoint(of: t, in: pv, prev: activeLastRawPoint)
+            activeLastRawPoint = raw
             let filtered = smoother.filter(raw)
             appendLivePoint(filtered, on: pv)
         }
-        // Apple Pencil Touch Prediction (-16 to -24 ms perceived writing latency on 60 Hz iPads!)
+        // Read-only, distance-clamped Touch Prediction (-16 to -24 ms visual latency, zero pressure state pollution!)
         var predictedPts: [InkPoint] = []
         if snappedShape == nil, !(toolState.tool == .highlighter && toolState.hlStraight),
+           let anchor = activePoints.last,
            let preds = event?.predictedTouches(for: touch), !preds.isEmpty {
-            predictedPts.reserveCapacity(preds.count)
-            var lastPt = activePoints.last
-            for ptTouch in preds {
-                let p = localPoint(of: ptTouch, in: pv, prev: lastPt)
-                predictedPts.append(p)
-                lastPt = p
+            predictedPts.reserveCapacity(min(2, preds.count))
+            let maxReach = 14.0 / max(0.5, scrollView.zoomScale)
+            var lastPt = anchor
+            for ptTouch in preds.prefix(2) {
+                let p = localPoint(of: ptTouch, in: pv, prev: lastPt, mutateState: false)
+                let dist = hypot(p.x - anchor.x, p.y - anchor.y)
+                if dist <= maxReach {
+                    predictedPts.append(p)
+                    lastPt = p
+                } else if dist > 0.01 {
+                    let scale = maxReach / dist
+                    let clamped = InkPoint(
+                        x: anchor.x + (p.x - anchor.x) * scale,
+                        y: anchor.y + (p.y - anchor.y) * scale,
+                        p: p.p,
+                        t: p.t
+                    )
+                    predictedPts.append(clamped)
+                    break
+                }
             }
         }
         paintLive(on: pv, predicted: predictedPts)
@@ -3591,14 +3702,27 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
                     activePoints = ShapeDetector.buildShapePoints(geom: g, tStart: tStart, tEnd: tEnd)
                 }
 
-            case .triangle:
-                break
+            case let .triangle(v0, v1, v2):
+                if let snapTip = shapeSnapTipPoint {
+                    let cx = (v0.x + v1.x + v2.x) / 3.0
+                    let cy = (v0.y + v1.y + v2.y) / 3.0
+                    let d0 = max(8.0, hypot(snapTip.x - cx, snapTip.y - cy))
+                    let dNow = max(8.0, hypot(pt.x - cx, pt.y - cy))
+                    let ratio = max(0.2, min(4.0, dNow / d0))
+                    let nv0 = CGPoint(x: cx + (v0.x - cx) * ratio, y: cy + (v0.y - cy) * ratio)
+                    let nv1 = CGPoint(x: cx + (v1.x - cx) * ratio, y: cy + (v1.y - cy) * ratio)
+                    let nv2 = CGPoint(x: cx + (v2.x - cx) * ratio, y: cy + (v2.y - cy) * ratio)
+                    let g = DetectedShapeGeom.triangle(v0: nv0, v1: nv1, v2: nv2)
+                    activePoints = ShapeDetector.buildShapePoints(geom: g, tStart: tStart, tEnd: tEnd)
+                }
             }
             return
         }
 
+        // Dynamic zoom-scaled spacing (eliminates 240Hz sub-pixel micro-kinks & halves .ink.json bloat!)
         if let last = activePoints.last {
-            if hypot(pt.x - last.x, pt.y - last.y) < 0.05 { return }
+            let minStep = max(0.32, 0.72 / max(0.5, scrollView.zoomScale))
+            if hypot(pt.x - last.x, pt.y - last.y) < minStep { return }
         }
         activePoints.append(pt)
 
@@ -3626,6 +3750,7 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
             flushPendingRemoteDoc()
             activeSmoother = nil
             activeStartPoint = nil
+            activeLastRawPoint = nil
             holdAnchor = nil
             snappedShape = nil
             rawPointsBeforeSnap = nil
@@ -3659,15 +3784,37 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
             return
         }
 
+        // Process final lift-off sample with 3rd-party stylus hook rejection & smooth tip catch-up!
+        if snappedShape == nil, let smoother = activeSmoother {
+            let finalTouches = event?.coalescedTouches(for: touch) ?? [touch]
+            for ft in finalTouches {
+                let rawEnd = localPoint(of: ft, in: pv, prev: activeLastRawPoint)
+                if !isAnomalousLiftOffHook(rawEnd, against: activePoints) {
+                    activeLastRawPoint = rawEnd
+                    let converged = smoother.convergeFinalPoint(rawEnd)
+                    if let last = activePoints.last {
+                        if hypot(converged.x - last.x, converged.y - last.y) >= 0.25 {
+                            appendLivePoint(converged, on: pv)
+                        }
+                    } else {
+                        appendLivePoint(converged, on: pv)
+                    }
+                }
+            }
+        }
+
         pv.clearLiveOverlay()
         guard !activePoints.isEmpty else { return }
 
         let isHL = toolState.tool == .highlighter
         let isStraight = (isHL && toolState.hlStraight) || (snappedShape?.straight == true)
+        let penStyleRaw = isHL ? "ball" : toolState.penStyle.rawValue
+        let isVariable = (!isHL && !isStraight && snappedShape == nil && penStyleRaw != "ball")
+        let polishedPoints = StrokeGeometry.smoothCommittedPoints(activePoints, isVariableWidth: isVariable)
         let stroke = makeCommittedStroke(
-            points: activePoints,
+            points: polishedPoints,
             tool: isHL ? "highlighter" : "pen",
-            style: isHL ? "ball" : toolState.penStyle.rawValue,
+            style: penStyleRaw,
             color: isHL ? toolState.activeHlColorHex : toolState.activePenColorHex,
             size: isHL ? toolState.activeHlSize : toolState.activePenSize,
             straight: isStraight,
@@ -3697,6 +3844,45 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         scheduleSave()
     }
 
+    /// Rejects sudden backward direction-reversal or teleport spikes emitted by 3rd-party styluses during physical lift-off.
+    private func isAnomalousLiftOffHook(_ candidate: InkPoint, against pts: [InkPoint]) -> Bool {
+        let n = pts.count
+        guard n >= 3 else { return false }
+        let pPrev = pts[n - 2]
+        let pLast = pts[n - 1]
+        let v1x = pLast.x - pPrev.x
+        let v1y = pLast.y - pPrev.y
+        let v2x = candidate.x - pLast.x
+        let v2y = candidate.y - pLast.y
+        let len1 = hypot(v1x, v1y)
+        let len2 = hypot(v2x, v2y)
+        guard len1 > 0.3, len2 > 0.3 else { return false }
+        // Reject sudden >4x teleport jump at lift-off
+        if len2 > max(12.0, len1 * 4.5) { return true }
+        // Reject sharp >115-degree backward hook flick right as tip leaves glass
+        let cosAngle = (v1x * v2x + v1y * v2y) / (len1 * len2)
+        if cosAngle < -0.42 && len2 < max(10.0, len1 * 2.5) { return true }
+        return false
+    }
+
+    private func handlePencilCancelled(_ touch: UITouch, event: UIEvent?) {
+        // If iPadOS cancelled an accidental palm/edge tap (< 6 points or < 10 pt travel), discard cleanly!
+        if toolState.tool == .pen || toolState.tool == .highlighter {
+            var travel: CGFloat = 0
+            if activePoints.count >= 2 {
+                for i in 1..<activePoints.count {
+                    travel += hypot(activePoints[i].x - activePoints[i - 1].x, activePoints[i].y - activePoints[i - 1].y)
+                }
+            }
+            if activePoints.count < 6 || travel < 10.0 {
+                handlePencilResetFallback()
+                flushPendingRemoteDoc()
+                return
+            }
+        }
+        handlePencilEnded(touch, event: event)
+    }
+
     private func handlePencilResetFallback() {
         cancelHoldTimer()
         if let pv = activePageView, toolState.tool != .lasso {
@@ -3708,6 +3894,7 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         }
         activeSmoother = nil
         activeStartPoint = nil
+        activeLastRawPoint = nil
         holdAnchor = nil
         snappedShape = nil
         rawPointsBeforeSnap = nil
@@ -3772,10 +3959,11 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
     // MARK: - Eraser Engine
 
     private func noteErased(_ s: InkStroke, nowMs: Int64) {
-        inkDoc.deleted[s.id] = nowMs
         if activeErasePieces[s.id] != nil {
+            // Transient split piece created earlier in this same eraser drag -> drop silently without tombstone bloat!
             activeErasePieces.removeValue(forKey: s.id)
         } else {
+            inkDoc.deleted[s.id] = nowMs
             activeEraseOriginals.append(s)
         }
     }
@@ -3986,7 +4174,8 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
     private func scheduleSave() {
         isDirty = true
         saveWorkItem?.cancel()
-        idleCheckWorkItem?.cancel()
+        idleCheckTimer?.cancel()
+        idleCheckTimer = nil
         syncManager?.cancelScheduledSync(for: relativePath)
         let item = DispatchWorkItem { [weak self] in
             self?.saveNow(flushDriveImmediately: false)
@@ -3994,6 +4183,27 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         saveWorkItem = item
         // Save locally after 0.50s pause; Drive upload batches cleanly after 1.6s of idle!
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.50, execute: item)
+    }
+
+    private func handleEnteredBackground() {
+        lastBackgroundedAt = Date()
+        idleCheckTimer?.cancel()
+        idleCheckTimer = nil
+        cancelScrollSettleTimer()
+        zoomSettleWorkItem?.cancel()
+        zoomSettleWorkItem = nil
+        if let p = pagePersistWorkItem {
+            p.cancel()
+            pagePersistWorkItem = nil
+            UserDefaults.standard.set(toolState.currentPage, forKey: lastPageStorageKey)
+        }
+        stopLaserLoop()
+        cancelHoldTimer()
+        if isDirty && activeTextEditor == nil {
+            saveNow(flushDriveImmediately: true)
+        }
+        // Shed all offscreen bitmaps, RAM LZ4 cache, volatile IOSurface pool, & CGPDF handles for jetsam immunity!
+        evictOffscreenBitmaps(keepOnlyVisible: true)
     }
 
     private func handleReturnedToApp() {
@@ -4014,7 +4224,7 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
                 }
                 self.scheduleNextIdleCheck(stage: 0)
             }
-        } else if idleCheckWorkItem == nil {
+        } else if idleCheckTimer == nil {
             scheduleNextIdleCheck(stage: 0)
         }
     }
@@ -4025,8 +4235,8 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
     /// - Idle (stages 9..12): every 45s
     /// - Deep idle (stage 13+): every 180s (pauses completely when inactive/backgrounded or while writing!)
     private func scheduleNextIdleCheck(stage: Int) {
-        idleCheckWorkItem?.cancel()
-        idleCheckWorkItem = nil
+        idleCheckTimer?.cancel()
+        idleCheckTimer = nil
         guard isTabActive,
               AppSettings.shared.syncMode == .smart,
               let sm = syncManager, sm.config.isConnected, sm.config.autoSync else { return }
@@ -4036,11 +4246,15 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         else if stage < 9 { baseDelay = 15.0 }
         else if stage < 13 { baseDelay = 45.0 }
         else { baseDelay = 180.0 }
-        let delay = ProcessInfo.processInfo.isLowPowerModeEnabled ? (baseDelay * 2.0) : baseDelay
+        let delaySec = max(6, Int((baseDelay * PowerGovernor.shared.budget.syncIntervalMultiplier).rounded()))
+        let leewaySec = max(1, min(15, delaySec / 3))
 
-        let item = DispatchWorkItem { [weak self] in
+        let t = DispatchSource.makeTimerSource(queue: .main)
+        t.schedule(deadline: .now() + .seconds(delaySec), leeway: .seconds(leewaySec))
+        t.setEventHandler { [weak self] in
             guard let self else { return }
-            self.idleCheckWorkItem = nil
+            self.idleCheckTimer?.cancel()
+            self.idleCheckTimer = nil
             Task { @MainActor in
                 guard self.isTabActive,
                       AppSettings.shared.syncMode == .smart,
@@ -4050,6 +4264,10 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
                 // Never interrupt active stylus writing, laser, text typing, or unsaved edits!
                 if self.activePageView != nil || self.activeTextEditor != nil || self.laserDown || self.isDirty {
                     self.scheduleNextIdleCheck(stage: 0)
+                    return
+                }
+                guard sm.isOnline else {
+                    self.scheduleNextIdleCheck(stage: min(stage + 1, 14))
                     return
                 }
                 let check = await sm.checkDriveChangesLightly(forBookRelativePath: self.relativePath)
@@ -4063,13 +4281,13 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
                 }
             }
         }
-        idleCheckWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+        idleCheckTimer = t
+        t.resume()
     }
 
     func startLiveDriveSync() {
-        idleCheckWorkItem?.cancel()
-        idleCheckWorkItem = nil
+        idleCheckTimer?.cancel()
+        idleCheckTimer = nil
         guard isTabActive,
               AppSettings.shared.syncMode == .smart,
               let sm = syncManager, sm.config.isConnected, sm.config.autoSync else { return }
@@ -4103,7 +4321,9 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
                 pdfURL: url,
                 relativePath: rel,
                 localDoc: snap,
-                forceFolderScan: forceFolderScan || !silent
+                forceFolderScan: forceFolderScan || !silent,
+                pushOnly: false,
+                silent: silent
             ) {
                 if changed {
                     self.applyRemoteMergedDocument(merged)

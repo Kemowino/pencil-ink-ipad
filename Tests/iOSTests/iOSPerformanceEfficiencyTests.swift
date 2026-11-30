@@ -1,0 +1,162 @@
+import XCTest
+import UIKit
+import CoreGraphics
+import IOSurface
+@testable import PencilInkNative
+
+/// iPadOS / iOS-specific XCTest + XCTMetric performance & efficiency suite:
+/// Tests PageRasterCache kernel-purgeable FIFO IOSurface pool, Tier-1 RAM & Tier-2 SSD zero-copy slice inflate,
+/// PageCanvasView.renderSlotSurface & viewport-clipped renderCropSurface, ShapeDetector, and LassoEngine.
+final class iOSPerformanceEfficiencyTests: XCTestCase {
+
+    override func tearDown() {
+        PageRasterCache.shared.removeAllRAM()
+        super.tearDown()
+    }
+
+    func testIOSurfaceFIFOPoolReuseAndVolatilePurge() {
+        PageRasterCache.shared.removeAllRAM()
+        PageRasterCache.shared.resetTelemetryCounters()
+
+        var batch: [IOSurfaceRef] = []
+        for _ in 0..<4 {
+            if let s = PageRasterCache.shared.acquireSurface(width: 640, height: 896) {
+                XCTAssertEqual(IOSurfaceGetBytesPerRow(s) % 64, 0, "IOSurface row stride must be 64-byte aligned")
+                batch.append(s)
+            }
+        }
+        XCTAssertEqual(batch.count, 4)
+        for s in batch { PageRasterCache.shared.recycleSurface(s) }
+        batch.removeAll()
+
+        // Wait past 150ms WindowServer anti-ghosting cool-down
+        Thread.sleep(forTimeInterval: 0.18)
+
+        for _ in 0..<12 {
+            guard let s = PageRasterCache.shared.acquireSurface(width: 640, height: 896) else {
+                XCTFail("Pool acquire failed")
+                return
+            }
+            PageRasterCache.shared.recycleSurface(s)
+            Thread.sleep(forTimeInterval: 0.045)
+        }
+
+        let stats = PageRasterCache.shared.snapshotTelemetry()
+        XCTAssertGreaterThanOrEqual(stats.poolHitRatePercent, 70.0, "Expected high FIFO IOSurface reuse rate")
+        PageRasterCache.shared.purgeSurfacePool()
+        XCTAssertEqual(PageRasterCache.shared.snapshotTelemetry().pooledSurfaceCount, 0)
+    }
+
+    func testTwoTierLZ4RAMAndSSDCacheInflatePerformance() {
+        let key = "xctest-lz4-\(UUID().uuidString)"
+        guard let surf = PageRasterCache.shared.acquireSurface(width: 768, height: 1024) else {
+            XCTFail("Could not allocate IOSurface")
+            return
+        }
+        if IOSurfaceLock(surf, [], nil) == KERN_SUCCESS {
+            let bpr = IOSurfaceGetBytesPerRow(surf)
+            memset(IOSurfaceGetBaseAddress(surf), 0xF0, bpr * 1024)
+            IOSurfaceUnlock(surf, [], nil)
+        }
+        PageRasterCache.shared.store(surface: surf, zoomScale: 1.0, key: key)
+        PageRasterCache.shared.recycleSurface(surf)
+        Thread.sleep(forTimeInterval: 0.25) // let async background disk write flush
+
+        let metrics: [XCTMetric] = [XCTClockMetric(), XCTCPUMetric(), XCTMemoryMetric()]
+        let opts = XCTMeasureOptions()
+        opts.iterationCount = 5
+        measure(metrics: metrics, options: opts) {
+            if let hit = PageRasterCache.shared.inflateFromRAM(key: key) {
+                PageRasterCache.shared.recycleSurface(hit.surface)
+            } else {
+                XCTFail("Expected Tier-1 RAM LZ4 hit")
+            }
+        }
+
+        // Verify Tier-2 SSD zero-copy slice hit after RAM eviction
+        PageRasterCache.shared.removeAllRAM()
+        let diskHit = PageRasterCache.shared.lookupAndInflate(key: key)
+        XCTAssertNotNil(diskHit, "Expected Tier-2 SSD LZ4 cache hit")
+        if let s = diskHit?.surface { PageRasterCache.shared.recycleSurface(s) }
+    }
+
+    func testPageCanvasRenderSlotAndZoomCropPerformance() {
+        let pageSize = CGSize(width: 595, height: 842)
+        let pdfData = PlatformGraphics.makePDFData(pageSizes: [pageSize]) { _, ctx, rect in
+            PaperTemplate.grid.draw(in: ctx, size: rect.size)
+            ctx.setFillColor(red: 0.1, green: 0.3, blue: 0.7, alpha: 1.0)
+            ctx.fill(CGRect(x: 80, y: 120, width: 420, height: 22))
+        }
+        guard let provider = CGDataProvider(data: pdfData as CFData),
+              let cgDoc = CGPDFDocument(provider) else {
+            XCTFail("Synthetic CGPDFDocument failed")
+            return
+        }
+        let slot = PageSlot(index: 0, key: "1", pdfN: 1, srcN: nil, blank: nil, size: pageSize)
+
+        let metrics: [XCTMetric] = [XCTClockMetric(), XCTCPUMetric(), XCTMemoryMetric()]
+        let opts = XCTMeasureOptions()
+        opts.iterationCount = 5
+        measure(metrics: metrics, options: opts) {
+            if let baseSurf = PageCanvasView.renderSlotSurface(
+                slot: slot,
+                cgPDFDoc: cgDoc,
+                zoomScale: 1.0,
+                maxPixels: 1_200_000,
+                readingMode: .original,
+                displayScale: 1.5,
+                interpolation: .none
+            ) {
+                PageRasterCache.shared.recycleSurface(baseSurf)
+            } else {
+                XCTFail("renderSlotSurface failed")
+            }
+
+            if let cropSurf = PageCanvasView.renderCropSurface(
+                slot: slot,
+                cropRect: CGRect(x: 60, y: 80, width: 260, height: 320),
+                cgPDFDoc: cgDoc,
+                zoomScale: 2.5,
+                maxPixels: 1_400_000,
+                readingMode: .original,
+                displayScale: 2.0
+            ) {
+                PageRasterCache.shared.recycleSurface(cropSurf)
+            } else {
+                XCTFail("renderCropSurface failed")
+            }
+        }
+    }
+
+    func testShapeDetectorAndLassoSelectionPerformance() {
+        // Circle gesture points
+        var circlePts: [InkPoint] = []
+        for i in 0...72 {
+            let ang = Double(i) * (2.0 * .pi / 72.0)
+            circlePts.append(InkPoint(x: CGFloat(200 + cos(ang) * 60), y: CGFloat(200 + sin(ang) * 60), p: 0.5, t: Double(i) / 120.0))
+        }
+        let detected = ShapeDetector.detect(from: circlePts, zoomScale: 1.0)
+        XCTAssertNotNil(detected, "ShapeDetector should snap clean circle")
+
+        let strokes = PerformanceBenchmarkSuite.makeSyntheticStrokes(count: 350, pointsPerStroke: 28)
+        let poly = [CGPoint(x: 20, y: 20), CGPoint(x: 340, y: 20), CGPoint(x: 340, y: 420), CGPoint(x: 20, y: 420)]
+        let metrics: [XCTMetric] = [XCTClockMetric(), XCTCPUMetric()]
+        let opts = XCTMeasureOptions()
+        opts.iterationCount = 5
+        measure(metrics: metrics, options: opts) {
+            let res = LassoMath.selectStrokes(in: strokes, polygon: poly)
+            XCTAssertGreaterThan(res.selected.count, 0)
+        }
+    }
+
+    func testDarwinDiagnosticsCollectorSnapshot() {
+        let s1 = IOSDiagnosticsCollector.captureSnapshot()
+        XCTAssertGreaterThan(s1.footprintMB, 1.0)
+        XCTAssertGreaterThan(s1.threadCount, 0)
+        Thread.sleep(forTimeInterval: 0.1)
+        let s2 = IOSDiagnosticsCollector.captureSnapshot()
+        let m = IOSDiagnosticsCollector.computeInterval(from: s1, to: s2, frameDurationsMs: [8.3, 8.4, 8.3, 8.5])
+        XCTAssertGreaterThan(m.fps, 60.0)
+        XCTAssertEqual(m.hitches, 0)
+    }
+}

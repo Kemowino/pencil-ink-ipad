@@ -97,26 +97,33 @@ final class MacIOSurfacePool {
         let key = SurfaceKey(width: width, height: height, colorSpaceName: csName)
         let now = CACurrentMediaTime()
 
+        func popUsableSurface(from list: inout [PooledEntry]) -> IOSurfaceRef? {
+            var i = 0
+            while i < list.count {
+                let cand = list[i]
+                if cand.key == key && (now - cand.recycledAt) >= reuseCooldownSec && !IOSurfaceIsInUse(cand.surface) {
+                    list.remove(at: i)
+                    var oldState: UInt32 = 0
+                    let kr = IOSurfaceSetPurgeable(cand.surface, UInt32(0) /* kIOSurfacePurgeableNonVolatile */, &oldState)
+                    if kr == KERN_SUCCESS && oldState != UInt32(2) /* kIOSurfacePurgeableEmpty */ {
+                        return cand.surface
+                    }
+                    // Kernel reclaimed idle backing pages under pressure -> discard & continue checking
+                    continue
+                }
+                i += 1
+            }
+            return nil
+        }
+
         lock.lock()
-        switch tier {
-        case .draft:
-            if let idx = draftPool.firstIndex(where: {
-                $0.key == key && (now - $0.recycledAt) >= reuseCooldownSec && !IOSurfaceIsInUse($0.surface)
-            }) {
-                let entry = draftPool.remove(at: idx)
-                poolHits &+= 1
-                lock.unlock()
-                return entry.surface
-            }
-        case .retina:
-            if let idx = retinaPool.firstIndex(where: {
-                $0.key == key && (now - $0.recycledAt) >= reuseCooldownSec && !IOSurfaceIsInUse($0.surface)
-            }) {
-                let entry = retinaPool.remove(at: idx)
-                poolHits &+= 1
-                lock.unlock()
-                return entry.surface
-            }
+        let reused: IOSurfaceRef? = (tier == .draft)
+            ? popUsableSurface(from: &draftPool)
+            : popUsableSurface(from: &retinaPool)
+        if let surf = reused {
+            poolHits &+= 1
+            lock.unlock()
+            return surf
         }
         poolMisses &+= 1
         lock.unlock()
@@ -151,6 +158,9 @@ final class MacIOSurfacePool {
 
     /// Returns a previously acquired `IOSurface` to the tail of the FIFO ring buffer with a cool-down timestamp.
     func recycle(_ surface: IOSurfaceRef, tier: MacRenderTier, colorSpaceName: String) {
+        // Mark idle pooled surface volatile so macOS can instantaneously reclaim unused VRAM/RAM under memory pressure!
+        var prevState: UInt32 = 0
+        IOSurfaceSetPurgeable(surface, UInt32(1) /* kIOSurfacePurgeableVolatile */, &prevState)
         let width = IOSurfaceGetWidth(surface)
         let height = IOSurfaceGetHeight(surface)
         let bpr = IOSurfaceGetBytesPerRow(surface)

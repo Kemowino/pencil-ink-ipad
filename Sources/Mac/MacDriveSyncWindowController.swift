@@ -1,13 +1,38 @@
 import AppKit
 import Combine
 
-/// Pure AppKit Google Drive Sync & Device Key Window (100% compatible with iPad & Obsidian `PENCIL-INK-DEVICE:` keys!).
+private final class MacStudioCardView: NSView {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = DesignTokens.radiusMedium
+        layer?.borderWidth = 0.8
+        applyColors()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyColors()
+    }
+
+    private func applyColors() {
+        layer?.backgroundColor = DesignTokens.nsCardSurface.cgColor
+        layer?.borderColor = DesignTokens.nsElevatedBorder.cgColor
+    }
+}
+
+/// Pure AppKit Studio Craft Google Drive Sync & Device Key Window (100% compatible with iPad & Obsidian `PENCIL-INK-DEVICE:` keys!).
 @MainActor
 final class MacDriveSyncWindowController: NSWindowController, NSWindowDelegate {
     let syncManager: DriveSyncManager
     let vault: VaultManager
     var onWindowClosed: (() -> Void)?
 
+    private let statusDot = NSView()
     private let statusLabel = NSTextField(labelWithString: "")
     private let detailsLabel = NSTextField(labelWithString: "")
     private let feedbackLabel = NSTextField(labelWithString: "")
@@ -22,7 +47,7 @@ final class MacDriveSyncWindowController: NSWindowController, NSWindowDelegate {
 
     private let redirectField = NSTextField()
     private let finishOAuthBtn = NSButton(title: "Finish Sign-In", target: nil, action: nil)
-    private let testBtn = NSButton(title: "Test Connection", target: nil, action: nil)
+    private let testBtn = NSButton(title: "Test", target: nil, action: nil)
     private let syncVaultBtn = NSButton(title: "Sync Vault Now", target: nil, action: nil)
     private let disconnectBtn = NSButton(title: "Disconnect", target: nil, action: nil)
     private let purgeTrashBtn = NSButton(title: "Purge >120d", target: nil, action: nil)
@@ -35,7 +60,7 @@ final class MacDriveSyncWindowController: NSWindowController, NSWindowDelegate {
         self.syncManager = syncManager
         self.vault = vault
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 540, height: 590),
+            contentRect: NSRect(x: 0, y: 0, width: 576, height: 650),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
@@ -54,60 +79,94 @@ final class MacDriveSyncWindowController: NSWindowController, NSWindowDelegate {
         fatalError("init(coder:) has not been implemented")
     }
 
+    private func makeCard(title: String, iconName: String, tint: NSColor) -> (card: MacStudioCardView, body: NSStackView) {
+        let card = MacStudioCardView()
+        card.translatesAutoresizingMaskIntoConstraints = false
+
+        let body = NSStackView()
+        body.orientation = .vertical
+        body.alignment = .leading
+        body.spacing = 8
+        body.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(body)
+
+        let hdrRow = NSStackView()
+        hdrRow.orientation = .horizontal
+        hdrRow.alignment = .centerY
+        hdrRow.spacing = 6
+        let iv = NSImageView()
+        iv.image = NSImage(systemSymbolName: iconName, accessibilityDescription: nil)
+        iv.contentTintColor = tint
+        iv.translatesAutoresizingMaskIntoConstraints = false
+        iv.widthAnchor.constraint(equalToConstant: 15).isActive = true
+        iv.heightAnchor.constraint(equalToConstant: 15).isActive = true
+        let tf = NSTextField(labelWithString: title)
+        tf.font = NSFont.systemFont(ofSize: 12.5, weight: .bold)
+        tf.textColor = .labelColor
+        hdrRow.addArrangedSubview(iv)
+        hdrRow.addArrangedSubview(tf)
+        body.addArrangedSubview(hdrRow)
+
+        NSLayoutConstraint.activate([
+            body.topAnchor.constraint(equalTo: card.topAnchor, constant: 12),
+            body.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -12),
+            body.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 14),
+            body.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -14)
+        ])
+        return (card, body)
+    }
+
     private func setupUI() {
         guard let root = window?.contentView else { return }
         let stack = NSStackView()
         stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 10
+        stack.alignment = .width
+        stack.spacing = 12
         stack.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(stack)
 
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: root.topAnchor, constant: 18),
-            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
-            stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
-            stack.bottomAnchor.constraint(lessThanOrEqualTo: root.bottomAnchor, constant: -18)
+            stack.topAnchor.constraint(equalTo: root.topAnchor, constant: 16),
+            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 18),
+            stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -18),
+            stack.bottomAnchor.constraint(lessThanOrEqualTo: root.bottomAnchor, constant: -16)
         ])
 
-        func header(_ title: String) -> NSTextField {
-            let tf = NSTextField(labelWithString: title)
-            tf.font = NSFont.systemFont(ofSize: 13, weight: .bold)
-            return tf
-        }
+        // 1. Status Card
+        let (statusCard, statusBody) = makeCard(title: "Connection & Sync Status", iconName: "icloud.fill", tint: DesignTokens.nsAccent)
+        let statusRow = NSStackView()
+        statusRow.orientation = .horizontal
+        statusRow.alignment = .centerY
+        statusRow.spacing = 7
 
-        func separator() -> NSBox {
-            let b = NSBox()
-            b.boxType = .separator
-            b.translatesAutoresizingMaskIntoConstraints = false
-            b.widthAnchor.constraint(equalToConstant: 500).isActive = true
-            return b
-        }
+        statusDot.translatesAutoresizingMaskIntoConstraints = false
+        statusDot.wantsLayer = true
+        statusDot.layer?.cornerRadius = 4.5
+        statusDot.layer?.backgroundColor = NSColor.systemGray.cgColor
+        statusDot.widthAnchor.constraint(equalToConstant: 9).isActive = true
+        statusDot.heightAnchor.constraint(equalToConstant: 9).isActive = true
 
-        // 1. Status Section
-        stack.addArrangedSubview(header("Connection Status"))
         statusLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
-        stack.addArrangedSubview(statusLabel)
+        statusRow.addArrangedSubview(statusDot)
+        statusRow.addArrangedSubview(statusLabel)
+        statusBody.addArrangedSubview(statusRow)
 
         detailsLabel.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
         detailsLabel.textColor = .secondaryLabelColor
         detailsLabel.maximumNumberOfLines = 3
-        detailsLabel.preferredMaxLayoutWidth = 500
-        stack.addArrangedSubview(detailsLabel)
+        detailsLabel.preferredMaxLayoutWidth = 508
+        statusBody.addArrangedSubview(detailsLabel)
 
         let actionRow = NSStackView()
         actionRow.orientation = .horizontal
-        actionRow.spacing = 8
+        actionRow.spacing = 7
+        syncVaultBtn.bezelStyle = .rounded
+        syncVaultBtn.bezelColor = DesignTokens.nsAccent
+        syncVaultBtn.target = self
+        syncVaultBtn.action = #selector(syncVaultNow)
         testBtn.bezelStyle = .rounded
         testBtn.target = self
         testBtn.action = #selector(testConnection)
-        syncVaultBtn.bezelStyle = .rounded
-        syncVaultBtn.target = self
-        syncVaultBtn.action = #selector(syncVaultNow)
-        disconnectBtn.bezelStyle = .rounded
-        disconnectBtn.contentTintColor = .systemRed
-        disconnectBtn.target = self
-        disconnectBtn.action = #selector(disconnectDrive)
         purgeTrashBtn.bezelStyle = .rounded
         purgeTrashBtn.target = self
         purgeTrashBtn.action = #selector(purgeExpiredTrashAction)
@@ -115,119 +174,120 @@ final class MacDriveSyncWindowController: NSWindowController, NSWindowDelegate {
         emptyTrashBtn.contentTintColor = .systemOrange
         emptyTrashBtn.target = self
         emptyTrashBtn.action = #selector(emptyTrashAction)
+        disconnectBtn.bezelStyle = .rounded
+        disconnectBtn.contentTintColor = DesignTokens.nsCoralRed
+        disconnectBtn.target = self
+        disconnectBtn.action = #selector(disconnectDrive)
 
-        actionRow.addArrangedSubview(testBtn)
         actionRow.addArrangedSubview(syncVaultBtn)
+        actionRow.addArrangedSubview(testBtn)
         actionRow.addArrangedSubview(purgeTrashBtn)
         actionRow.addArrangedSubview(emptyTrashBtn)
         actionRow.addArrangedSubview(disconnectBtn)
-        stack.addArrangedSubview(actionRow)
+        statusBody.addArrangedSubview(actionRow)
+        stack.addArrangedSubview(statusCard)
 
-        stack.addArrangedSubview(separator())
-
-        // 2. 1-Click Device Key Section
-        stack.addArrangedSubview(header("Link Device (Obsidian / iPad Device Key)"))
+        // 2. 1-Click Device Key Card
+        let (keyCard, keyBody) = makeCard(title: "Link Device (Obsidian / iPad Device Key)", iconName: "key.fill", tint: DesignTokens.nsWarmGold)
         let dkHint = NSTextField(labelWithString: "Copy your PENCIL-INK-DEVICE: key from Obsidian or your iPad and click Paste & Connect.")
         dkHint.font = NSFont.systemFont(ofSize: 11.5)
         dkHint.textColor = .secondaryLabelColor
-        stack.addArrangedSubview(dkHint)
+        keyBody.addArrangedSubview(dkHint)
 
         deviceKeyField.placeholderString = "PENCIL-INK-DEVICE:..."
         deviceKeyField.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
         deviceKeyField.translatesAutoresizingMaskIntoConstraints = false
-        deviceKeyField.widthAnchor.constraint(equalToConstant: 500).isActive = true
-        stack.addArrangedSubview(deviceKeyField)
+        deviceKeyField.widthAnchor.constraint(equalToConstant: 510).isActive = true
+        keyBody.addArrangedSubview(deviceKeyField)
 
         let dkButtons = NSStackView()
         dkButtons.orientation = .horizontal
         dkButtons.spacing = 8
-
-        let pasteBtn = NSButton(title: "Paste from Clipboard & Connect", target: self, action: #selector(pasteAndConnectKey))
+        let pasteBtn = NSButton(title: "Paste & Connect", target: self, action: #selector(pasteAndConnectKey))
         pasteBtn.bezelStyle = .rounded
+        pasteBtn.bezelColor = DesignTokens.nsAccent
         let applyBtn = NSButton(title: "Apply Key", target: self, action: #selector(applyManualKey))
         applyBtn.bezelStyle = .rounded
-        let copyBtn = NSButton(title: "Copy This Device Key", target: self, action: #selector(copyDeviceKey))
+        let copyBtn = NSButton(title: "Copy Device Key", target: self, action: #selector(copyDeviceKey))
         copyBtn.bezelStyle = .rounded
         dkButtons.addArrangedSubview(pasteBtn)
         dkButtons.addArrangedSubview(applyBtn)
         dkButtons.addArrangedSubview(copyBtn)
-        stack.addArrangedSubview(dkButtons)
+        keyBody.addArrangedSubview(dkButtons)
 
         feedbackLabel.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
         feedbackLabel.maximumNumberOfLines = 2
-        feedbackLabel.preferredMaxLayoutWidth = 500
-        stack.addArrangedSubview(feedbackLabel)
-
-        stack.addArrangedSubview(separator())
-
-        // 3. Configuration & Sync Behavior
-        stack.addArrangedSubview(header("Sync Behavior & Drive Folder"))
+        feedbackLabel.preferredMaxLayoutWidth = 508
+        keyBody.addArrangedSubview(feedbackLabel)
+        stack.addArrangedSubview(keyCard)
 
         func labeledRow(_ label: String, control: NSView) -> NSStackView {
             let r = NSStackView()
             r.orientation = .horizontal
             r.spacing = 8
             let lbl = NSTextField(labelWithString: label)
-            lbl.font = NSFont.systemFont(ofSize: 12)
+            lbl.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+            lbl.textColor = .secondaryLabelColor
             lbl.alignment = .right
             lbl.translatesAutoresizingMaskIntoConstraints = false
-            lbl.widthAnchor.constraint(equalToConstant: 125).isActive = true
+            lbl.widthAnchor.constraint(equalToConstant: 112).isActive = true
             control.translatesAutoresizingMaskIntoConstraints = false
-            control.widthAnchor.constraint(equalToConstant: 365).isActive = true
+            control.widthAnchor.constraint(equalToConstant: 388).isActive = true
             r.addArrangedSubview(lbl)
             r.addArrangedSubview(control)
             return r
         }
 
+        // 3. Behavior & Vault Folder Card
+        let (cfgCard, cfgBody) = makeCard(title: "Sync Behavior & Drive Folder", iconName: "folder.badge.gearshape", tint: DesignTokens.nsEmerald)
         for m in MacSyncMode.allCases { syncModePopup.addItem(withTitle: m.title) }
         syncModePopup.target = self
         syncModePopup.action = #selector(syncModeChanged)
-        stack.addArrangedSubview(labeledRow("Sync Mode:", control: syncModePopup))
+        cfgBody.addArrangedSubview(labeledRow("Sync Mode:", control: syncModePopup))
 
         driveFolderField.placeholderString = "Obsidian Vault"
-        stack.addArrangedSubview(labeledRow("Drive Folder:", control: driveFolderField))
+        cfgBody.addArrangedSubview(labeledRow("Drive Folder:", control: driveFolderField))
 
         let checksRow = NSStackView()
         checksRow.orientation = .horizontal
-        checksRow.spacing = 16
+        checksRow.spacing = 18
         checksRow.addArrangedSubview(autoSyncCheck)
         checksRow.addArrangedSubview(syncPDFsCheck)
-        stack.addArrangedSubview(checksRow)
+        cfgBody.addArrangedSubview(checksRow)
+        stack.addArrangedSubview(cfgCard)
 
-        stack.addArrangedSubview(separator())
-
-        // 4. Manual OAuth2 Fallback
-        stack.addArrangedSubview(header("Manual Google OAuth (Optional)"))
+        // 4. Manual OAuth2 Card
+        let (oauthCard, oauthBody) = makeCard(title: "Manual Google OAuth (Optional)", iconName: "lock.shield", tint: .secondaryLabelColor)
         clientIdField.placeholderString = "Google OAuth Client ID"
         clientSecretField.placeholderString = "Google OAuth Client Secret"
-        stack.addArrangedSubview(labeledRow("Client ID:", control: clientIdField))
-        stack.addArrangedSubview(labeledRow("Client Secret:", control: clientSecretField))
+        oauthBody.addArrangedSubview(labeledRow("Client ID:", control: clientIdField))
+        oauthBody.addArrangedSubview(labeledRow("Client Secret:", control: clientSecretField))
 
         let oauthRow = NSStackView()
         oauthRow.orientation = .horizontal
         oauthRow.spacing = 8
-        let openSignInBtn = NSButton(title: "Open Google Sign-In", target: self, action: #selector(openGoogleSignIn))
+        let openSignInBtn = NSButton(title: "Open Sign-In", target: self, action: #selector(openGoogleSignIn))
         openSignInBtn.bezelStyle = .rounded
         redirectField.placeholderString = "Paste http://127.0.0.1:8765/?code=... here"
         redirectField.translatesAutoresizingMaskIntoConstraints = false
-        redirectField.widthAnchor.constraint(equalToConstant: 245).isActive = true
+        redirectField.widthAnchor.constraint(equalToConstant: 274).isActive = true
         finishOAuthBtn.bezelStyle = .rounded
         finishOAuthBtn.target = self
         finishOAuthBtn.action = #selector(finishGoogleSignIn)
         oauthRow.addArrangedSubview(openSignInBtn)
         oauthRow.addArrangedSubview(redirectField)
         oauthRow.addArrangedSubview(finishOAuthBtn)
-        stack.addArrangedSubview(oauthRow)
+        oauthBody.addArrangedSubview(oauthRow)
+        stack.addArrangedSubview(oauthCard)
 
-        // Bottom Save & Close row
+        // Bottom Save & Close Row
         let bottomRow = NSStackView()
         bottomRow.orientation = .horizontal
-        bottomRow.spacing = 8
         let sp = NSView()
-        sp.translatesAutoresizingMaskIntoConstraints = false
-        sp.widthAnchor.constraint(equalToConstant: 370).isActive = true
+        sp.setContentHuggingPriority(.defaultLow, for: .horizontal)
         let saveCloseBtn = NSButton(title: "Save & Close", target: self, action: #selector(saveAndClose))
         saveCloseBtn.bezelStyle = .rounded
+        saveCloseBtn.bezelColor = DesignTokens.nsAccent
         saveCloseBtn.keyEquivalent = "\r"
         bottomRow.addArrangedSubview(sp)
         bottomRow.addArrangedSubview(saveCloseBtn)
@@ -261,7 +321,13 @@ final class MacDriveSyncWindowController: NSWindowController, NSWindowDelegate {
         statusLabel.stringValue = connected
             ? "Connected · \(syncManager.statusText) (Device: \(syncManager.config.deviceLabel))"
             : "Not Connected"
-        statusLabel.textColor = connected ? DesignTokens.nsEmerald : .secondaryLabelColor
+        statusLabel.textColor = connected ? .labelColor : .secondaryLabelColor
+        switch syncManager.visualState {
+        case .ok: statusDot.layer?.backgroundColor = DesignTokens.nsEmerald.cgColor
+        case .syncing: statusDot.layer?.backgroundColor = DesignTokens.nsAccent.cgColor
+        case .error: statusDot.layer?.backgroundColor = DesignTokens.nsCoralRed.cgColor
+        case .disconnected: statusDot.layer?.backgroundColor = NSColor.systemGray.cgColor
+        }
 
         var parts: [String] = []
         if let vName = vault.vaultURL?.lastPathComponent { parts.append("Vault: \(vName)") }

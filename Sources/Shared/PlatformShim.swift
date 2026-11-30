@@ -152,4 +152,5 @@ enum PlatformGraphics {
             #endif
         }
     }
+
 }

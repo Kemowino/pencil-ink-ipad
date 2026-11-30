@@ -22,11 +22,11 @@ enum MacWorkspaceUndoAction {
 /// Lightweight per-tab state retained in memory while a background tab's `IOSurface` buffers are hibernated (0 MB VRAM, 0% CPU).
 @MainActor
 final class MacTabSession: Identifiable {
-    let id: String
+    var id: String
     let isLibrary: Bool
     var title: String
-    let pdfURL: URL?
-    let relativePath: String
+    var pdfURL: URL?
+    var relativePath: String
 
     var inkDoc: InkDocument
     var virtualResult: MacVirtualPDFResult?
@@ -125,7 +125,7 @@ private final class MacTabStripContainerView: NSView {
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        layer?.backgroundColor = DesignTokens.nsChromeSecondary.cgColor
+        layer?.backgroundColor = DesignTokens.nsTabTrack.cgColor
         syncProgressLayer.backgroundColor = DesignTokens.nsAccent.cgColor
     }
 }
@@ -141,8 +141,8 @@ private final class MacTabPillView: NSView {
         self.isActiveTab = isActive
         super.init(frame: .zero)
         wantsLayer = true
-        layer?.cornerRadius = 7
-        layer?.borderWidth = isActive ? 0.9 : 0.5
+        layer?.cornerRadius = 8
+        layer?.borderWidth = isActive ? 0.9 : 0.6
 
         accentUnderline.translatesAutoresizingMaskIntoConstraints = false
         accentUnderline.wantsLayer = true
@@ -193,12 +193,12 @@ private final class MacTabPillView: NSView {
         let border: CGColor
         if isActiveTab {
             bg = DesignTokens.nsChromePrimary.cgColor
-            border = DesignTokens.nsAccent.withAlphaComponent(0.38).cgColor
+            border = DesignTokens.nsElevatedBorder.cgColor
         } else if isHovered {
-            bg = NSColor.labelColor.withAlphaComponent(0.08).cgColor
+            bg = DesignTokens.nsControlFill.cgColor
             border = DesignTokens.nsHairline.cgColor
         } else {
-            bg = NSColor.labelColor.withAlphaComponent(0.035).cgColor
+            bg = NSColor.clear.cgColor
             border = NSColor.clear.cgColor
         }
         let apply = {
@@ -217,6 +217,52 @@ private final class MacTabPillView: NSView {
     }
 }
 
+private final class MacTabCloseButton: NSButton {
+    private var hoverArea: NSTrackingArea?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        configureStyle()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        configureStyle()
+    }
+
+    convenience init(image: NSImage, target: AnyObject?, action: Selector?) {
+        self.init(frame: .zero)
+        self.image = image
+        self.target = target
+        self.action = action
+    }
+
+    private func configureStyle() {
+        isBordered = false
+        wantsLayer = true
+        layer?.cornerRadius = 7.5
+        layer?.backgroundColor = NSColor.clear.cgColor
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let a = hoverArea { removeTrackingArea(a) }
+        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self, userInfo: nil)
+        addTrackingArea(area)
+        hoverArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        layer?.backgroundColor = DesignTokens.nsControlFill.cgColor
+        contentTintColor = .labelColor
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        layer?.backgroundColor = NSColor.clear.cgColor
+        contentTintColor = .secondaryLabelColor
+    }
+}
+
 @MainActor
 final class MacWorkspaceWindowController: NSWindowController,
     NSWindowDelegate, NSToolbarDelegate,
@@ -228,6 +274,7 @@ final class MacWorkspaceWindowController: NSWindowController,
     var onRequestOpenDiagnostics: (() -> Void)?
 
     private var tabs: [MacTabSession] = []
+    private let maxOpenPDFTabs = 12
     private var activeTabID: String = "library"
 
     // Layout chrome
@@ -273,6 +320,7 @@ final class MacWorkspaceWindowController: NSWindowController,
 
     private var saveWorkItem: DispatchWorkItem?
     private var idleCheckTimer: DispatchSourceTimer?
+    private var occlusionTrimTimer: DispatchSourceTimer?
     private var lastResignedAt: Date?
     private var lastDisplayedPage: Int = -1
     private var lastDisplayedTotal: Int = -1
@@ -327,6 +375,7 @@ final class MacWorkspaceWindowController: NSWindowController,
     deinit {
         saveWorkItem?.cancel()
         idleCheckTimer?.cancel()
+        occlusionTrimTimer?.cancel()
         NotificationCenter.default.removeObserver(self)
     }
 
@@ -351,7 +400,7 @@ final class MacWorkspaceWindowController: NSWindowController,
         // In-app Tab Strip (Pinned Library + Open PDF Tabs)
         tabStripContainer.translatesAutoresizingMaskIntoConstraints = false
         tabStripContainer.wantsLayer = true
-        tabStripContainer.layer?.backgroundColor = DesignTokens.nsChromeSecondary.cgColor
+        tabStripContainer.layer?.backgroundColor = DesignTokens.nsTabTrack.cgColor
 
         let tabBottomLine = NSBox()
         tabBottomLine.boxType = .separator
@@ -459,8 +508,23 @@ final class MacWorkspaceWindowController: NSWindowController,
         libraryVC.onWillDeletePaths = { [weak self] relPaths in
             self?.closeTabsMatchingRelativePaths(relPaths)
         }
+        libraryVC.onWillRelocatePath = { [weak self] relPath in
+            self?.prepareForRelocate(relativePath: relPath)
+        }
+        libraryVC.onDidRelocateDocument = { [weak self] oldRel, newURL, newRel, newTitle in
+            self?.handleRelocatedDocument(oldRelativePath: oldRel, newURL: newURL, newRelativePath: newRel, newTitle: newTitle)
+        }
         syncManager.onRemoteDeletedPath = { [weak self] relPath, isFolder in
             self?.closeTabsForRemoteDelete(relativePath: relPath, isFolder: isFolder)
+        }
+        syncManager.onNetworkRestored = { [weak self] in
+            guard let self, MacPreferences.shared.syncMode == .smart else { return }
+            if let session = self.activeReaderSession {
+                self.triggerDriveSync(for: session, forceFolderScan: false, silent: true)
+            } else if self.vault.vaultURL != nil {
+                Task { _ = await self.syncManager.syncVault(vault: self.vault, force: false) }
+            }
+            self.scheduleNextIdleCheck(stage: 0)
         }
     }
 
@@ -583,6 +647,13 @@ final class MacWorkspaceWindowController: NSWindowController,
             return
         }
 
+        // Bound total open PDF tabs to 12 by cleanly saving & closing the oldest inactive PDF tab
+        let pdfTabCount = tabs.filter { !$0.isLibrary }.count
+        if pdfTabCount >= maxOpenPDFTabs,
+           let victim = tabs.first(where: { !$0.isLibrary && $0.id != activeTabID }) {
+            closeTab(id: victim.id)
+        }
+
         let title = url.deletingPathExtension().lastPathComponent
         let session = MacTabSession(
             id: tabID,
@@ -607,15 +678,25 @@ final class MacWorkspaceWindowController: NSWindowController,
         switchToTab(id: tabs[nextIdx].id)
     }
 
-    func closeTab(id: String) {
+    func closeTab(id: String, discardChanges: Bool = false) {
         guard id != "library", let idx = tabs.firstIndex(where: { $0.id == id }) else { return }
         let closing = tabs[idx]
         let wasActive = (closing.id == activeTabID)
 
-        if wasActive {
-            hibernateActiveReaderSession(flushDriveImmediately: true)
+        if discardChanges {
+            saveWorkItem?.cancel()
+            saveWorkItem = nil
+            syncManager.cancelScheduledSync(for: closing.relativePath)
+            closing.isDirty = false
+            if wasActive {
+                hibernateActiveReaderSession(flushDriveImmediately: false, discardChanges: true)
+            }
         } else {
-            saveSessionNow(closing, flushDriveImmediately: true)
+            if wasActive {
+                hibernateActiveReaderSession(flushDriveImmediately: true, discardChanges: false)
+            } else {
+                saveSessionNow(closing, flushDriveImmediately: true)
+            }
         }
 
         closing.virtualResult = nil
@@ -642,8 +723,7 @@ final class MacWorkspaceWindowController: NSWindowController,
         let lowerSet = Set(relativePaths.map { $0.lowercased() })
         let matchingIDs = tabs.filter { !$0.isLibrary && lowerSet.contains($0.relativePath.lowercased()) }.map { $0.id }
         for tid in matchingIDs {
-            if let s = tabs.first(where: { $0.id == tid }) { s.isDirty = false }
-            closeTab(id: tid)
+            closeTab(id: tid, discardChanges: true)
         }
     }
 
@@ -656,9 +736,45 @@ final class MacWorkspaceWindowController: NSWindowController,
             return isFolder ? (tl.hasPrefix(prefix) || tl == low) : (tl == low)
         }.map { $0.id }
         for tid in matchingIDs {
-            if let s = tabs.first(where: { $0.id == tid }) { s.isDirty = false }
-            closeTab(id: tid)
+            closeTab(id: tid, discardChanges: true)
         }
+    }
+
+    /// Flushes dirty strokes/text boxes synchronously to disk BEFORE moving or renaming an open PDF tab.
+    func prepareForRelocate(relativePath: String) {
+        let low = relativePath.lowercased()
+        guard let session = tabs.first(where: { !$0.isLibrary && $0.relativePath.lowercased() == low }) else { return }
+        if session.id == activeTabID {
+            commitActiveTextBox()
+        }
+        saveWorkItem?.cancel()
+        saveWorkItem = nil
+        syncManager.cancelScheduledSync(for: session.relativePath)
+        guard session.isInitialInkLoaded, session.isDirty, let url = session.pdfURL else { return }
+        session.isDirty = false
+        var snapshot = session.inkDoc
+        snapshot.name = session.relativePath
+        try? snapshot.save(for: url)
+    }
+
+    /// Keeps any open tab seamlessly synced when its file is renamed or moved into another folder.
+    func handleRelocatedDocument(oldRelativePath: String, newURL: URL, newRelativePath: String, newTitle: String) {
+        let low = oldRelativePath.lowercased()
+        guard let session = tabs.first(where: { !$0.isLibrary && $0.relativePath.lowercased() == low }) else { return }
+        let wasActive = (activeTabID == session.id)
+        let newID = newURL.standardizedFileURL.path
+        session.id = newID
+        session.pdfURL = newURL
+        session.relativePath = newRelativePath
+        session.title = newTitle
+        session.inkDoc.name = newRelativePath
+        session.virtualResult = nil
+        if wasActive {
+            activeTabID = newID
+            window?.title = newTitle
+            loadDocumentAndInk(for: session)
+        }
+        rebuildTabStrip()
     }
 
     func switchToTab(id: String) {
@@ -710,9 +826,20 @@ final class MacWorkspaceWindowController: NSWindowController,
         rebuildTabStrip()
     }
 
-    private func hibernateActiveReaderSession(flushDriveImmediately: Bool) {
+    private func hibernateActiveReaderSession(flushDriveImmediately: Bool, discardChanges: Bool = false) {
         guard let session = activeReaderSession else { return }
         cancelIdleCheckTimer()
+        if discardChanges {
+            if let ed = activeTextEditor {
+                activeTextEditor = nil
+                ed.hostOverlay?.activeTextEditor = nil
+                ed.removeFromSuperview()
+                updateOptionsBarVisibility()
+            }
+            session.isDirty = false
+            canvasView.hibernate()
+            return
+        }
         commitActiveTextBox()
 
         session.savedPageIndex = canvasView.currentPageIndex
@@ -801,12 +928,11 @@ final class MacWorkspaceWindowController: NSWindowController,
                 selectBtn.centerYAnchor.constraint(equalTo: container.centerYAnchor)
             ])
         } else {
-            let closeBtn = NSButton(
+            let closeBtn = MacTabCloseButton(
                 image: NSImage(systemSymbolName: "xmark", accessibilityDescription: "Close Tab") ?? NSImage(),
                 target: self,
                 action: #selector(didClickCloseTabPill(_:))
             )
-            closeBtn.isBordered = false
             closeBtn.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 8.5, weight: .bold)
             closeBtn.contentTintColor = .secondaryLabelColor
             closeBtn.tag = index
@@ -1608,7 +1734,7 @@ final class MacWorkspaceWindowController: NSWindowController,
         let textTotal = session.inkDoc.texts.values.reduce(0) { $0 + $1.count }
         let fileName = session.pdfURL?.lastPathComponent ?? session.title
         let cal = MacEnergyImpactCalibrator.shared.weights.sourceDescription
-        return "\(fileName) (\(count) pages, \(strokeTotal) strokes, \(textTotal) text boxes, Engine=IOSurface-LZ4-Sub5-v5.1, Cal=\(cal))"
+        return "\(fileName) (\(count) pages, \(strokeTotal) strokes, \(textTotal) text boxes, Engine=IOSurface-LZ4-Sub5-v5.2, Cal=\(cal))"
     }
 
     func diagnosticsPageCount() -> Int { activeReaderSession?.virtualResult?.slots.count ?? 0 }
@@ -1772,7 +1898,7 @@ final class MacWorkspaceWindowController: NSWindowController,
         }
         if let session = activeReaderSession {
             saveSessionNow(session, flushDriveImmediately: false)
-            triggerDriveSync(for: session, forceFolderScan: true)
+            triggerDriveSync(for: session, forceFolderScan: true, silent: false)
         } else if vault.vaultURL != nil {
             Task { _ = await syncManager.syncVault(vault: vault, force: true) }
         }
@@ -1908,8 +2034,8 @@ final class MacWorkspaceWindowController: NSWindowController,
         scheduleNextIdleCheck(stage: 0)
     }
 
-    private func triggerDriveSync(for session: MacTabSession, forceFolderScan: Bool, onComplete: ((Bool) -> Void)? = nil) {
-        guard session.isInitialInkLoaded, syncManager.config.isConnected, let url = session.pdfURL else {
+    private func triggerDriveSync(for session: MacTabSession, forceFolderScan: Bool, silent: Bool = true, onComplete: ((Bool) -> Void)? = nil) {
+        guard session.isInitialInkLoaded, syncManager.config.isConnected, syncManager.isOnline, let url = session.pdfURL else {
             onComplete?(false)
             return
         }
@@ -1922,7 +2048,9 @@ final class MacWorkspaceWindowController: NSWindowController,
                 pdfURL: url,
                 relativePath: rel,
                 localDoc: snap,
-                forceFolderScan: forceFolderScan
+                forceFolderScan: forceFolderScan,
+                pushOnly: false,
+                silent: silent
             ) {
                 if changed {
                     self.applyLoadedOrRemoteInkDoc(merged, to: session)
@@ -1956,7 +2084,7 @@ final class MacWorkspaceWindowController: NSWindowController,
         else if stage < 9 { baseDelay = 15 }
         else if stage < 13 { baseDelay = 45 }
         else { baseDelay = 180 }
-        let delaySec = ProcessInfo.processInfo.isLowPowerModeEnabled ? (baseDelay * 2) : baseDelay
+        let delaySec = max(6, Int((Double(baseDelay) * PowerGovernor.shared.budget.syncIntervalMultiplier).rounded()))
         let leewaySec = max(1, min(10, delaySec / 3))
 
         let t = DispatchSource.makeTimerSource(queue: .main)
@@ -2002,12 +2130,43 @@ final class MacWorkspaceWindowController: NSWindowController,
 
     // MARK: - NSWindowDelegate
 
+    func handleSystemSleepOrHide() {
+        cancelIdleCheckTimer()
+        occlusionTrimTimer?.cancel()
+        occlusionTrimTimer = nil
+        canvasView.handleWindowVisibilityChanged(visible: false)
+        for session in tabs where !session.isLibrary && session.isDirty {
+            saveSessionNow(session, flushDriveImmediately: false)
+        }
+        MacIOSurfacePool.shared.purgeAll()
+        syncManager.trimInMemoryCaches(keeping: activeReaderSession?.relativePath)
+    }
+
     func windowDidChangeOcclusionState(_ notification: Notification) {
         guard let win = window else { return }
-        if !win.occlusionState.contains(.visible) {
+        let visible = win.occlusionState.contains(.visible)
+        canvasView.handleWindowVisibilityChanged(visible: visible)
+        if !visible {
             cancelIdleCheckTimer()
-        } else if idleCheckTimer == nil {
-            scheduleNextIdleCheck(stage: 0)
+            occlusionTrimTimer?.cancel()
+            let t = DispatchSource.makeTimerSource(queue: .main)
+            t.schedule(deadline: .now() + .seconds(8), leeway: .seconds(3))
+            t.setEventHandler { [weak self] in
+                guard let self else { return }
+                self.occlusionTrimTimer?.cancel()
+                self.occlusionTrimTimer = nil
+                guard self.window?.occlusionState.contains(.visible) == false else { return }
+                MacIOSurfacePool.shared.purgeAll()
+                self.syncManager.trimInMemoryCaches(keeping: self.activeReaderSession?.relativePath)
+            }
+            occlusionTrimTimer = t
+            t.resume()
+        } else {
+            occlusionTrimTimer?.cancel()
+            occlusionTrimTimer = nil
+            if idleCheckTimer == nil {
+                scheduleNextIdleCheck(stage: 0)
+            }
         }
     }
 

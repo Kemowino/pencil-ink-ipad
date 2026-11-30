@@ -19,8 +19,8 @@ struct PendingIncomingFile: Identifiable {
 }
 
 /// Handles files sent to Pencil Ink via the iPadOS/iOS Share Sheet ("Open in Pencil Ink" / "Copy to Pencil Ink")
-/// or Files app. Stages files safely into a temporary PDF (even converting shared images to 1-page PDFs!)
-/// and prompts the user with `IncomingImportSheet` to choose a destination folder before opening.
+/// or Files app. Streams/clones PDFs on disk (zero RAM OOM on 200+ MB textbooks), converts shared images cleanly
+/// into 1-page PDFs, and reliably cleans up staged temp files even on swipe-down sheet dismissal.
 @MainActor
 final class IncomingFileManager: ObservableObject {
     @Published var pendingFile: PendingIncomingFile? = nil
@@ -28,6 +28,9 @@ final class IncomingFileManager: ObservableObject {
     @Published var stagingError: String? = nil
 
     private var queuedFiles: [PendingIncomingFile] = []
+    private var activeStagingCount: Int = 0
+    /// Tracks the currently presented staged URL so swipe-down dismissal cleans up `/tmp` even after SwiftUI nils `pendingFile`.
+    private var presentedStagedURL: URL? = nil
     private let lastFolderKey = "pencilink.ios.lastImportFolder.v1"
     private let stagingQueue = DispatchQueue(label: "com.pencilink.incoming.stage", qos: .userInitiated)
 
@@ -38,6 +41,7 @@ final class IncomingFileManager: ObservableObject {
 
     func handleIncomingURL(_ url: URL, vault: VaultManager) {
         guard url.isFileURL else { return }
+        activeStagingCount += 1
         isStagingFile = true
         stagingError = nil
 
@@ -85,39 +89,48 @@ final class IncomingFileManager: ObservableObject {
 
             var convertedImage = false
             do {
-                let data = try Data(contentsOf: url)
-                let isPDFHeader = data.count >= 4 && data.prefix(4) == Data("%PDF".utf8)
+                // Sniff ONLY the first 4 bytes to check `%PDF` without loading a 200+ MB textbook into RAM!
+                let isPDFHeader: Bool = {
+                    guard let fh = try? FileHandle(forReadingFrom: url) else { return false }
+                    defer { try? fh.close() }
+                    let head = (try? fh.read(upToCount: 4)) ?? Data()
+                    return head == Data("%PDF".utf8)
+                }()
 
                 if ext == "pdf" || isPDFHeader {
-                    try data.write(to: stagedURL, options: .atomic)
-                } else if let img = UIImage(data: data), let cgImg = img.cgImage {
-                    // Convert shared image (PNG/JPEG/HEIC screenshot or slide) cleanly into a 1-page PDF!
-                    convertedImage = true
-                    let oriented = Self.normalizedOrientationImage(img)
-                    let imgW = max(1.0, oriented.size.width)
-                    let imgH = max(1.0, oriented.size.height)
-                    // Fit into natural note-taking page scale (~595 pt width for portrait, ~842 pt for landscape)
-                    let targetW: CGFloat = (imgW > imgH) ? 842.0 : 595.0
-                    let targetH = max(120.0, targetW * (imgH / imgW))
-                    let pageSz = CGSize(width: targetW.rounded(), height: targetH.rounded())
-                    let pdfData = PlatformGraphics.makePDFData(pageSizes: [pageSz]) { _, ctx, rect in
-                        ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
-                        ctx.fill(rect)
-                        ctx.saveGState()
-                        ctx.translateBy(x: 0, y: rect.height)
-                        ctx.scaleBy(x: 1, y: -1)
-                        if let drawCG = oriented.cgImage ?? Optional(cgImg) {
-                            ctx.draw(drawCG, in: rect)
-                        }
-                        ctx.restoreGState()
+                    if FileManager.default.fileExists(atPath: stagedURL.path) {
+                        try? FileManager.default.removeItem(at: stagedURL)
                     }
-                    try pdfData.write(to: stagedURL, options: .atomic)
+                    try FileManager.default.copyItem(at: url, to: stagedURL)
                 } else {
-                    throw NSError(
-                        domain: "IncomingFileManager",
-                        code: 10,
-                        userInfo: [NSLocalizedDescriptionKey: "Unsupported file type (.\(ext.isEmpty ? "unknown" : ext)). Share a PDF or image."]
-                    )
+                    let data = try Data(contentsOf: url)
+                    if let img = UIImage(data: data), let cgImg = img.cgImage {
+                        convertedImage = true
+                        let oriented = Self.normalizedOrientationImage(img)
+                        let imgW = max(1.0, oriented.size.width)
+                        let imgH = max(1.0, oriented.size.height)
+                        let targetW: CGFloat = (imgW > imgH) ? 842.0 : 595.0
+                        let targetH = max(120.0, targetW * (imgH / imgW))
+                        let pageSz = CGSize(width: targetW.rounded(), height: targetH.rounded())
+                        let pdfData = PlatformGraphics.makePDFData(pageSizes: [pageSz]) { _, ctx, rect in
+                            ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+                            ctx.fill(rect)
+                            ctx.saveGState()
+                            ctx.translateBy(x: 0, y: rect.height)
+                            ctx.scaleBy(x: 1, y: -1)
+                            if let drawCG = oriented.cgImage ?? Optional(cgImg) {
+                                ctx.draw(drawCG, in: rect)
+                            }
+                            ctx.restoreGState()
+                        }
+                        try pdfData.write(to: stagedURL, options: .atomic)
+                    } else {
+                        throw NSError(
+                            domain: "IncomingFileManager",
+                            code: 10,
+                            userInfo: [NSLocalizedDescriptionKey: "Unsupported file type (.\(ext.isEmpty ? "unknown" : ext)). Share a PDF or image."]
+                        )
+                    }
                 }
 
                 // Clean up ephemeral copy iOS puts in `Documents/Inbox/` so it never clutters Local App Folder
@@ -152,8 +165,10 @@ final class IncomingFileManager: ObservableObject {
 
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
-                    self.isStagingFile = false
+                    self.activeStagingCount = max(0, self.activeStagingCount - 1)
+                    self.isStagingFile = (self.activeStagingCount > 0)
                     if self.pendingFile == nil {
+                        self.presentedStagedURL = staged.stagedPDFURL
                         self.pendingFile = staged
                     } else {
                         self.queuedFiles.append(staged)
@@ -163,7 +178,8 @@ final class IncomingFileManager: ObservableObject {
                 try? FileManager.default.removeItem(at: stagedURL)
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
-                    self.isStagingFile = false
+                    self.activeStagingCount = max(0, self.activeStagingCount - 1)
+                    self.isStagingFile = (self.activeStagingCount > 0)
                     self.stagingError = error.localizedDescription
                 }
             }
@@ -171,15 +187,32 @@ final class IncomingFileManager: ObservableObject {
     }
 
     func finishPending(deleteStagedFile: Bool = true) {
-        if let cur = pendingFile, deleteStagedFile {
-            try? FileManager.default.removeItem(at: cur.stagedPDFURL)
+        let toDelete = pendingFile?.stagedPDFURL ?? presentedStagedURL
+        presentedStagedURL = nil
+        if deleteStagedFile, let url = toDelete {
+            try? FileManager.default.removeItem(at: url)
         }
         pendingFile = nil
-        if !queuedFiles.isEmpty {
-            let next = queuedFiles.removeFirst()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-                self?.pendingFile = next
-            }
+        promoteNextQueuedIfNeeded()
+    }
+
+    /// Invoked from SwiftUI `.sheet(onDismiss:)` — handles interactive swipe-down dismissal after SwiftUI nils `pendingFile`.
+    func handleSheetDismissed() {
+        if let leftover = presentedStagedURL {
+            presentedStagedURL = nil
+            try? FileManager.default.removeItem(at: leftover)
+        }
+        pendingFile = nil
+        promoteNextQueuedIfNeeded()
+    }
+
+    private func promoteNextQueuedIfNeeded() {
+        guard pendingFile == nil, !queuedFiles.isEmpty else { return }
+        let next = queuedFiles.removeFirst()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            guard let self, self.pendingFile == nil else { return }
+            self.presentedStagedURL = next.stagedPDFURL
+            self.pendingFile = next
         }
     }
 

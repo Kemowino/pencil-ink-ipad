@@ -1,4 +1,4 @@
-name: Build Pencil Ink (iPadOS IPA + Native Intel macOS App)
+name: Build & Test Pencil Ink v5.2 (iPadOS IPA + Native Intel macOS App)
 
 on:
   push:
@@ -62,6 +62,20 @@ jobs:
             AD_HOC_CODE_SIGNING_ALLOWED=NO \
             build
 
+      - name: Run Automated macOS Performance & Efficiency Tests (Track 7)
+        run: |
+          HOST_ARCH=$(uname -m)
+          xcodebuild \
+            -project PencilInkNative.xcodeproj \
+            -scheme PencilInkMac \
+            -configuration Debug \
+            -destination "platform=macOS,arch=${HOST_ARCH}" \
+            -derivedDataPath build-mac-test \
+            ARCHS="${HOST_ARCH}" \
+            ONLY_ACTIVE_ARCH=YES \
+            CODE_SIGN_IDENTITY="-" \
+            test
+
       - name: Ad-hoc Sign & Package Native Intel macOS .app
         run: |
           APP_PATH="build-mac/Build/Products/Release/PencilInkNative.app"
@@ -85,12 +99,12 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           VER=$(grep -m1 'CFBundleShortVersionString:' project.yml | sed -E 's/.*"([^"]+)".*/\1/')
-          TAG="v${VER:-4.2.0}"
+          TAG="v${VER:-5.2.0}"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" PencilInkNative.ipa PencilInkNative-macOS.zip --clobber
           else
             gh release create "$TAG" PencilInkNative.ipa PencilInkNative-macOS.zip \
               --title "Pencil Ink Native $TAG" \
-              --notes "Pencil Ink Native $TAG — v4.0 Sub-5 EI Architecture & Single-Window In-App Workspace: Hardware-aligned zero-copy recycled IOSurface ring buffer (MacIOSurfacePool) tagged with native Display P3 colorspace, Two-Tier Progressive CGPDFDocument rasterizer (Tier 0 velocity skip -> Tier 1 .utility <=0.45MP draft -> Tier 2 .background exact 1:1 Retina on settle) with edge-to-edge cropBox + rotation matrix fixing white borders on 16:9 lecture slides, Pure event-driven NSView viewport (MacZeroScrollCanvasView) dropping NSScrollView/NSScrollerImp completely, Single-window pinned Library + in-app PDF tabs (MacWorkspaceWindowController) with zero-VRAM background tab hibernation, and pmenergy-calibrated Sub-5 EI Self-Test." \
+              --notes "Pencil Ink Native $TAG — Ultra-Efficient Studio Craft Release (iPadOS + Native Intel macOS): Kernel-purgeable FIFO IOSurface pools on both platforms, zero-GPU rendering (Dark Paper & CoreImage removed; App Dark Theme preserved), viewport-clipped zoom crops & cursor-anchored pinch, reactive PowerGovernor thermal/Low-Power scaling with App Nap & jetsam-safe background teardown, Studio Craft opaque UI with iPad Focus Mode & Quick Filters, 8 MB resumable chunked Google Drive CRDT sync with 120-day Trash & Move-to-Folder, and comprehensive on-device + XCTest performance & efficiency suites." \
               --latest
           fi

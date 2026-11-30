@@ -83,7 +83,10 @@ final class VaultManager: ObservableObject {
     private var scopedRootURL: URL?
     private var accessingRoot = false
     private let thumbCache = NSCache<NSString, PlatformImage>()
-    private let thumbQueue = DispatchQueue(label: "com.pencilink.coverthumbs", qos: .utility)
+    private let thumbQueue = DispatchQueue(label: "com.pencilink.coverthumbs", qos: .background, autoreleaseFrequency: .workItem)
+    private let thumbLock = NSLock()
+    private var thumbInFlight: [String: [(PlatformImage?) -> Void]] = [:]
+    private var refreshGeneration: UInt64 = 0
     private var coverWritesSincePrune: Int = 0
     private let coverDiskDirURL: URL = {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
@@ -95,6 +98,7 @@ final class VaultManager: ObservableObject {
 
     init() {
         thumbCache.countLimit = 120
+        thumbCache.totalCostLimit = 24 * 1024 * 1024
         loadMetadata()
         restoreSavedVault()
     }
@@ -453,11 +457,13 @@ final class VaultManager: ObservableObject {
             return
         }
         let fm = FileManager.default
+        refreshGeneration &+= 1
+        let scanGen = refreshGeneration
         let rootPath = root.standardizedFileURL.resolvingSymlinksInPath().path
         let jPaths = journalPaths
         let cColors = coverColors
 
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             var foundPDFs: [PDFItem] = []
             var folderURLs: [String: URL] = [:]
             var folderPDFCounts: [String: Int] = [:]
@@ -537,11 +543,17 @@ final class VaultManager: ObservableObject {
                 )
             }.sorted { $0.relativePath.localizedCaseInsensitiveCompare($1.relativePath) == .orderedAscending }
 
-            DispatchQueue.main.async {
-                self.pdfs = foundPDFs
-                self.allFolders = foldersList
-                if let err = scanErr {
-                    self.statusMessage = err
+            DispatchQueue.main.async { [weak self] in
+                guard let self else {
+                    completion?()
+                    return
+                }
+                if self.refreshGeneration == scanGen {
+                    self.pdfs = foundPDFs
+                    self.allFolders = foldersList
+                    if let err = scanErr {
+                        self.statusMessage = err
+                    }
                 }
                 completion?()
             }
@@ -553,6 +565,18 @@ final class VaultManager: ObservableObject {
     func cachedCoverThumb(for item: PDFItem) -> PlatformImage? {
         let key = "\(item.id)|\(Int(item.modifiedAt.timeIntervalSince1970))" as NSString
         return thumbCache.object(forKey: key)
+    }
+
+    private static func imageByteCost(_ img: PlatformImage) -> Int {
+        #if canImport(UIKit)
+        if let cg = img.cgImage { return max(4096, cg.bytesPerRow * cg.height) }
+        return max(4096, Int(img.size.width * img.size.height * img.scale * img.scale * 4))
+        #else
+        if let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            return max(4096, cg.bytesPerRow * cg.height)
+        }
+        return max(4096, Int(img.size.width * img.size.height * 4))
+        #endif
     }
 
     func loadCoverThumb(for item: PDFItem, completion: @escaping (PlatformImage?) -> Void) {
@@ -567,38 +591,59 @@ final class VaultManager: ObservableObject {
             completion(nil)
             return
         }
+
+        // Coalesce concurrent requests for the same cover during fast library scrolling
+        thumbLock.lock()
+        if thumbInFlight[keyStr] != nil {
+            thumbInFlight[keyStr]?.append(completion)
+            thumbLock.unlock()
+            return
+        }
+        thumbInFlight[keyStr] = [completion]
+        thumbLock.unlock()
+
         let url = item.url
         let diskURL = coverDiskDirURL.appendingPathComponent("\(WireCodec.md5Hex(Data(keyStr.utf8))).jpg")
+
+        func deliver(_ result: PlatformImage?) {
+            self.thumbLock.lock()
+            let callbacks = self.thumbInFlight.removeValue(forKey: keyStr) ?? []
+            self.thumbLock.unlock()
+            if let img = result {
+                self.thumbCache.setObject(img, forKey: key, cost: Self.imageByteCost(img))
+            }
+            DispatchQueue.main.async {
+                for cb in callbacks { cb(result) }
+            }
+        }
+
         thumbQueue.async { [weak self] in
+            guard let self else { return }
             // Persistent SSD cover cache hit -> ZERO cold PDF parsing on app launch!
             if let data = try? Data(contentsOf: diskURL),
                let diskImg = PlatformImage(data: data) {
-                self?.thumbCache.setObject(diskImg, forKey: key)
-                DispatchQueue.main.async { completion(diskImg) }
+                deliver(diskImg)
                 return
             }
             guard let cgDoc = CGPDFDocument(url as CFURL), let cgPage = cgDoc.page(at: 1) else {
-                DispatchQueue.main.async { completion(nil) }
+                deliver(nil)
                 return
             }
             let sz = PlatformGraphics.normalizedPageSize(for: cgPage)
             guard sz.width > 0, sz.height > 0,
                   let img = PlatformGraphics.renderPDFCoverImage(cgPage: cgPage, pageSize: sz) else {
-                DispatchQueue.main.async { completion(nil) }
+                deliver(nil)
                 return
             }
             if let jpg = img.jpegData(compressionQuality: 0.78) {
                 try? jpg.write(to: diskURL, options: .atomic)
-                if let self {
-                    self.coverWritesSincePrune += 1
-                    if self.coverWritesSincePrune >= 20 {
-                        self.coverWritesSincePrune = 0
-                        self.pruneCoverDiskCacheIfNeeded()
-                    }
+                self.coverWritesSincePrune += 1
+                if self.coverWritesSincePrune >= 20 {
+                    self.coverWritesSincePrune = 0
+                    self.pruneCoverDiskCacheIfNeeded()
                 }
             }
-            self?.thumbCache.setObject(img, forKey: key)
-            DispatchQueue.main.async { completion(img) }
+            deliver(img)
         }
     }
 
@@ -738,21 +783,47 @@ final class VaultManager: ObservableObject {
         intoFolder relativeFolder: String,
         customTitle: String? = nil
     ) throws -> (url: URL, relPath: String) {
+        ensureSecurityScopeActive()
         guard let dir = directoryURL(for: relativeFolder) else {
             throw NSError(domain: "VaultManager", code: 1, userInfo: [NSLocalizedDescriptionKey: "Select a vault folder first."])
         }
         let scoped = sourceURL.startAccessingSecurityScopedResource()
         defer { if scoped { sourceURL.stopAccessingSecurityScopedResource() } }
-        let data = try Data(contentsOf: sourceURL)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let desiredStem = (customTitle?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
             ? customTitle!
             : sourceURL.deletingPathExtension().lastPathComponent
         let target = uniqueFileURL(in: dir, baseName: desiredStem, ext: "pdf")
-        try writeCoordinated(data: data, to: target)
+        try copyCoordinated(from: sourceURL, to: target)
         let rel = relativePath(for: target)
         refreshPDFList()
         return (target, rel)
+    }
+
+    /// Streams/clones a PDF directly on disk (zero full-file RAM load even on 300+ MB medical textbooks!).
+    private func copyCoordinated(from sourceURL: URL, to destURL: URL) throws {
+        ensureSecurityScopeActive()
+        let fm = FileManager.default
+        var coordError: NSError?
+        var copyError: Error?
+        var didCopy = false
+        NSFileCoordinator().coordinate(writingItemAt: destURL, options: .forReplacing, error: &coordError) { coordURL in
+            do {
+                if fm.fileExists(atPath: coordURL.path) { try fm.removeItem(at: coordURL) }
+                try fm.copyItem(at: sourceURL, to: coordURL)
+                didCopy = true
+            } catch {
+                copyError = error
+            }
+        }
+        if !didCopy || copyError != nil || coordError != nil {
+            do {
+                if fm.fileExists(atPath: destURL.path) { try fm.removeItem(at: destURL) }
+                try fm.copyItem(at: sourceURL, to: destURL)
+            } catch {
+                throw copyError ?? coordError ?? error
+            }
+        }
     }
 
     @discardableResult
@@ -807,6 +878,51 @@ final class VaultManager: ObservableObject {
         saveMetadata()
         refreshPDFList()
         return (dest, newRel, clean)
+    }
+
+    /// Moves a PDF + its `.ink.json` sidecar + Vault metadata cleanly into `targetFolder` ("" = Vault Root).
+    @discardableResult
+    func movePDF(_ item: PDFItem, toFolder targetFolder: String) throws -> (url: URL, relPath: String, title: String)? {
+        ensureSecurityScopeActive()
+        let cleanTarget = targetFolder.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let currentFolder = (item.relativeFolder == "." || item.relativeFolder == "/") ? "" : item.relativeFolder
+        if cleanTarget.lowercased() == currentFolder.lowercased() {
+            return nil
+        }
+        guard let destDir = directoryURL(for: cleanTarget) else {
+            throw NSError(domain: "VaultManager", code: 1, userInfo: [NSLocalizedDescriptionKey: "Select a vault folder first."])
+        }
+        let fm = FileManager.default
+        try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
+        let dest = destDir.appendingPathComponent(item.url.lastPathComponent)
+        if dest.standardizedFileURL.path == item.url.standardizedFileURL.path { return nil }
+        if fm.fileExists(atPath: dest.path) {
+            throw NSError(
+                domain: "VaultManager",
+                code: 3,
+                userInfo: [NSLocalizedDescriptionKey: "A file named \"\(item.url.lastPathComponent)\" already exists in \"\(cleanTarget.isEmpty ? "Vault Root" : cleanTarget)\"."]
+            )
+        }
+        try fm.moveItem(at: item.url, to: dest)
+
+        let oldSidecar = InkDocument.sidecarURL(for: item.url)
+        let newSidecar = InkDocument.sidecarURL(for: dest)
+        let newRel = relativePath(for: dest)
+        if fm.fileExists(atPath: oldSidecar.path) {
+            try? fm.moveItem(at: oldSidecar, to: newSidecar)
+            var doc = InkDocument.load(for: dest)
+            doc.name = newRel
+            try? doc.save(for: dest)
+        }
+
+        let oldRel = item.relativePath
+        if let col = coverColors.removeValue(forKey: oldRel) { coverColors[newRel] = col }
+        if journalPaths.remove(oldRel) != nil { journalPaths.insert(newRel) }
+        if favoritePaths.remove(oldRel) != nil { favoritePaths.insert(newRel) }
+        recentPaths = recentPaths.map { $0 == oldRel ? newRel : $0 }
+        saveMetadata()
+        refreshPDFList()
+        return (dest, newRel, item.name)
     }
 
     func duplicatePDF(_ item: PDFItem) throws {

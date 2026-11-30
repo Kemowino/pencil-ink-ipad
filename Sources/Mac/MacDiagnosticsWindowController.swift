@@ -9,9 +9,9 @@ final class MacDiagnosticsWindowController: NSWindowController, NSWindowDelegate
     var activeWorkspaceProvider: (() -> MacWorkspaceWindowController?)?
     var onWindowClosed: (() -> Void)?
 
-    private let statusLabel = NSTextField(labelWithString: "Ready. Open a PDF tab in Workspace, then click Run v5.1 Self-Test.")
+    private let statusLabel = NSTextField(labelWithString: "Ready. Open a PDF tab in Workspace, then click Run v5.2 Self-Test.")
     private let progressBar = NSProgressIndicator()
-    private let runTestBtn = NSButton(title: "Run v5.1 Self-Test (~24s)", target: nil, action: nil)
+    private let runTestBtn = NSButton(title: "Run v5.2 Self-Test (~28s)", target: nil, action: nil)
     private let liveMonitorBtn = NSButton(title: "Start Live 1 Hz Monitor", target: nil, action: nil)
     private let copyBtn = NSButton(title: "Copy Report", target: nil, action: nil)
     private let saveBtn = NSButton(title: "Save Report…", target: nil, action: nil)
@@ -32,8 +32,9 @@ final class MacDiagnosticsWindowController: NSWindowController, NSWindowDelegate
             backing: .buffered,
             defer: false
         )
-        win.title = "Pencil Ink v5.1 — Sub-5 EI Self-Test & Live Monitor"
+        win.title = "Pencil Ink v5.2 — Sub-5 EI Self-Test & Live Monitor"
         win.minSize = NSSize(width: 640, height: 420)
+        win.backgroundColor = DesignTokens.nsCanvasBackdrop
         win.center()
         super.init(window: win)
         win.delegate = self
@@ -58,6 +59,7 @@ final class MacDiagnosticsWindowController: NSWindowController, NSWindowDelegate
         topBar.translatesAutoresizingMaskIntoConstraints = false
 
         runTestBtn.bezelStyle = .rounded
+        runTestBtn.bezelColor = DesignTokens.nsAccent
         runTestBtn.target = self
         runTestBtn.action = #selector(toggleSelfTest)
 
@@ -93,7 +95,7 @@ final class MacDiagnosticsWindowController: NSWindowController, NSWindowDelegate
         progressBar.style = .bar
         progressBar.isIndeterminate = false
         progressBar.minValue = 0
-        progressBar.maxValue = 5
+        progressBar.maxValue = 7
         progressBar.doubleValue = 0
         root.addSubview(progressBar)
 
@@ -103,19 +105,26 @@ final class MacDiagnosticsWindowController: NSWindowController, NSWindowDelegate
         reportTextView.textContainerInset = NSSize(width: 10, height: 10)
         reportTextView.autoresizingMask = [.width]
         reportTextView.string = """
-        Pencil Ink Native v5.1 (Intel x86_64) — Sub-5 EI Objective Diagnostics
+        Pencil Ink Native v5.2 (Intel x86_64) — Sub-5 EI Objective Diagnostics
         ======================================================================
-        • Click "Run v5.1 Self-Test (~24s)" with a PDF tab open to measure:
+        • Click "Run v5.2 Self-Test (~28s)" with a PDF tab open to measure:
             1. Idle Baseline (4.5s — Gate: < 0.5 EI, 0% AMD)
             2. Smooth Scroll (4.5s — Tier-1 Draft IOSurface + GPU translate — Gate: <= 5.0 EI)
             3. Fast Flick Skim (4.0s — High-velocity Tier-0 skip — Gate: <= 5.0 EI)
-            4. Pinch/Zoom Stress (4.0s — 60 Hz GPU pinch + Tier-2 Retina settle — Gate: <= 5.0 EI)
+            4. Pinch/Zoom Stress (4.0s — 60 Hz GPU pinch + viewport zoom crop — Gate: <= 5.0 EI)
             5. Post-Skim Idle Check (4.5s — Gate: < 0.5 EI, 0% AMD)
+            6. Shared 9-Benchmark Engine Stress Suite (2,500p, 240Hz ink, eraser, WireCodec, CRDT, PowerGovernor, CGPDF->IOSurface, LZ4)
+            7. Volatile Pool Purge & App-Nap Idle Recovery Check (3.5s — Gate: < 0.5 EI, 0% AMD)
         • Or click "Start Live 1 Hz Monitor" and scroll manually to compare real-time
           pmenergy-calibrated Est EI, Sys CPU%, IOSurface Pool Hit%, & System Watts.
         """
 
+        reportTextView.backgroundColor = DesignTokens.nsCardSurface
         reportScroll.translatesAutoresizingMaskIntoConstraints = false
+        reportScroll.wantsLayer = true
+        reportScroll.layer?.cornerRadius = DesignTokens.radiusMedium
+        reportScroll.layer?.borderWidth = 0.8
+        reportScroll.layer?.borderColor = DesignTokens.nsElevatedBorder.cgColor
         reportScroll.documentView = reportTextView
         reportScroll.hasVerticalScroller = true
         reportScroll.borderType = .bezelBorder
@@ -158,7 +167,7 @@ final class MacDiagnosticsWindowController: NSWindowController, NSWindowDelegate
         MacIOSurfacePool.shared.resetCounters()
         lastLiveSnapshot = MacDiagnosticsCollector.captureSnapshot()
         let cal = MacEnergyImpactCalibrator.shared.weights.sourceDescription
-        fullReportText = "=== Live 1 Hz Telemetry Monitor (v5.1 IOSurface-VSync | \(cal)) ===\n"
+        fullReportText = "=== Live 1 Hz Telemetry Monitor (v5.2 IOSurface-VSync | \(cal)) ===\n"
         reportTextView.string = fullReportText
         liveMonitorBtn.title = "Stop Live Monitor"
         runTestBtn.isEnabled = false
@@ -211,7 +220,7 @@ final class MacDiagnosticsWindowController: NSWindowController, NSWindowDelegate
         }
         stopLiveMonitor()
         guard let ws = activeWorkspaceProvider?(), ws.activeReaderSession != nil else {
-            statusLabel.stringValue = "Open a PDF tab inside the Workspace window first, then click Run v5.1 Self-Test."
+            statusLabel.stringValue = "Open a PDF tab inside the Workspace window first, then click Run v5.2 Self-Test."
             NSSound.beep()
             return
         }
@@ -226,7 +235,7 @@ final class MacDiagnosticsWindowController: NSWindowController, NSWindowDelegate
             guard let self else { return }
             await self.executeSelfTest(on: ws)
             self.isRunningTest = false
-            self.runTestBtn.title = "Run v5.1 Self-Test (~24s)"
+            self.runTestBtn.title = "Run v5.2 Self-Test (~28s)"
             self.liveMonitorBtn.isEnabled = true
         }
     }
@@ -240,12 +249,13 @@ final class MacDiagnosticsWindowController: NSWindowController, NSWindowDelegate
         ws.setToolMode(.read)
         MacIOSurfacePool.shared.resetCounters()
 
-        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.1.0"
+        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.2.0"
         let osVer = ProcessInfo.processInfo.operatingSystemVersionString
         fullReportText = """
         # Pencil Ink Native v\(ver) — Sub-5 EI Efficiency Report
         - macOS: \(osVer) | Cores: \(ProcessInfo.processInfo.activeProcessorCount) | RAM: \(ProcessInfo.processInfo.physicalMemory / (1024*1024*1024)) GB
         - Document: \(env)
+        - Power Governor: \(PowerGovernor.shared.budget.profileLabel) (Area ×\(String(format: "%.2f", PowerGovernor.shared.budget.pixelAreaMultiplier)), MaxFPS: \(Int(PowerGovernor.shared.budget.maxScrollFPS)))
         - Timestamp: \(ISO8601DateFormatter().string(from: Date()))
 
         """
@@ -258,7 +268,7 @@ final class MacDiagnosticsWindowController: NSWindowController, NSWindowDelegate
 
         // Phase 1: Idle Baseline (4.5s)
         if !cancelTestRequested {
-            statusLabel.stringValue = "Phase 1/5: Measuring Idle Baseline (4.5s) — please keep hands off trackpad…"
+            statusLabel.stringValue = "Phase 1/7: Measuring Idle Baseline (4.5s) — please keep hands off trackpad…"
             let m = await runIdlePhase(durationSec: 4.5)
             idleWattsBaseline = m.battery.available ? m.battery.watts : 0.0
             phaseResults.append(("1. Idle Baseline", 0.5, m))
@@ -271,7 +281,7 @@ final class MacDiagnosticsWindowController: NSWindowController, NSWindowDelegate
 
         // Phase 2: Smooth Scroll (4.5s — realistic 28 pt/frame trackpad scroll)
         if !cancelTestRequested {
-            statusLabel.stringValue = "Phase 2/5: Smooth Scroll (4.5s)…"
+            statusLabel.stringValue = "Phase 2/7: Smooth Scroll (4.5s)…"
             ws.diagnosticsGoToPage(scrollAnchorPage)
             try? await Task.sleep(nanoseconds: 300_000_000)
             let m = await runSmoothScrollPhase(ws: ws, durationSec: 4.5, pointsPerStep: 28)
@@ -282,7 +292,7 @@ final class MacDiagnosticsWindowController: NSWindowController, NSWindowDelegate
 
         // Phase 3: Fast Flick Skim (4.0s — high velocity testing Tier 0 skip!)
         if !cancelTestRequested {
-            statusLabel.stringValue = "Phase 3/5: Fast Flick Skim (4.0s)…"
+            statusLabel.stringValue = "Phase 3/7: Fast Flick Skim (4.0s)…"
             let m = await runSmoothScrollPhase(ws: ws, durationSec: 4.0, pointsPerStep: 140)
             phaseResults.append(("3. Fast Flick Skim", 5.0, m))
             appendReport(formatPhaseSection("Phase 3: Fast Flick Skim", gateMaxEI: 5.0, m))
@@ -291,7 +301,7 @@ final class MacDiagnosticsWindowController: NSWindowController, NSWindowDelegate
 
         // Phase 4: Pinch / Zoom Stress (4.0s — 60 Hz GPU pinch + single Tier-2 settle)
         if !cancelTestRequested {
-            statusLabel.stringValue = "Phase 4/5: Pinch/Zoom Stress (4.0s)…"
+            statusLabel.stringValue = "Phase 4/7: Pinch/Zoom Stress (4.0s)…"
             let m = await runZoomStressPhase(ws: ws, durationSec: 4.0)
             phaseResults.append(("4. Zoom Stress (1.0x ↔ 2.1x)", 5.0, m))
             appendReport(formatPhaseSection("Phase 4: Zoom Stress (1.0x ↔ 2.1x)", gateMaxEI: 5.0, m))
@@ -300,12 +310,36 @@ final class MacDiagnosticsWindowController: NSWindowController, NSWindowDelegate
 
         // Phase 5: Post-Skim Idle Check (4.5s after 1.0s settle)
         if !cancelTestRequested {
-            statusLabel.stringValue = "Phase 5/5: Post-Skim Idle Check (4.5s)…"
+            statusLabel.stringValue = "Phase 5/7: Post-Skim Idle Check (4.5s)…"
             try? await Task.sleep(nanoseconds: 1_000_000_000)
             let m = await runIdlePhase(durationSec: 4.5)
             phaseResults.append(("5. Post-Skim Idle Check", 0.5, m))
             appendReport(formatPhaseSection("Phase 5: Post-Skim Idle Check", gateMaxEI: 0.5, m))
             progressBar.doubleValue = 5
+        }
+
+        // Phase 6: Shared 9-Benchmark Engine Stress Suite
+        if !cancelTestRequested {
+            statusLabel.stringValue = "Phase 6/7: Running 9 Engine Stress Benchmarks (2,500p, 240Hz ink, WireCodec, CRDT, LZ4)…"
+            let benchResults = await Task.detached(priority: .userInitiated) {
+                PerformanceBenchmarkSuite.runAll()
+            }.value
+            appendReport("\n" + PerformanceBenchmarkSuite.formatMarkdownTable(benchResults) + "\n")
+            progressBar.doubleValue = 6
+        }
+
+        // Phase 7: Volatile Pool Purge & App-Nap Idle Recovery Check
+        if !cancelTestRequested {
+            statusLabel.stringValue = "Phase 7/7: Volatile Pool Purge & App-Nap Idle Recovery Check (3.5s)…"
+            let beforePurgeMB = PerformanceBenchmarkSuite.currentFootprintMB()
+            MacIOSurfacePool.shared.purgeAll()
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            let afterPurgeMB = PerformanceBenchmarkSuite.currentFootprintMB()
+            let m = await runIdlePhase(durationSec: 3.5)
+            phaseResults.append(("7. Post-Purge Idle Recovery", 0.5, m))
+            appendReport(String(format: "### Phase 7: Volatile Pool Purge (%.1f MB -> %.1f MB)\n", beforePurgeMB, afterPurgeMB))
+            appendReport(formatPhaseSection("Phase 7: Post-Purge App-Nap Idle Check", gateMaxEI: 0.5, m))
+            progressBar.doubleValue = 7
         }
 
         ws.setToolMode(savedTool)
@@ -340,7 +374,7 @@ final class MacDiagnosticsWindowController: NSWindowController, NSWindowDelegate
 
         statusLabel.stringValue = cancelTestRequested
             ? "Self-test cancelled."
-            : "v5.1 Self-test complete! Click \"Copy Report\" to share exact objective telemetry."
+            : "v5.2 Self-test complete! Click \"Copy Report\" to share exact objective telemetry."
         window?.makeKeyAndOrderFront(nil)
     }
 
@@ -451,13 +485,13 @@ final class MacDiagnosticsWindowController: NSWindowController, NSWindowDelegate
         let text = fullReportText.isEmpty ? reportTextView.string : fullReportText
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
-        statusLabel.stringValue = "Copied v5.1 diagnostics report to clipboard!"
+        statusLabel.stringValue = "Copied v5.2 diagnostics report to clipboard!"
     }
 
     @objc private func saveReport() {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.plainText]
-        panel.nameFieldStringValue = "PencilInk-v5.1-Diagnostics.txt"
+        panel.nameFieldStringValue = "PencilInk-v5.2-Diagnostics.txt"
         guard let win = window else { return }
         panel.beginSheetModal(for: win) { [weak self] resp in
             guard resp == .OK, let url = panel.url, let self else { return }

@@ -28,7 +28,14 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidatio
         UserDefaults.standard.set(false, forKey: "AppleLiveTextEnabled")
         NSWindow.allowsAutomaticWindowTabbing = false
         syncManager.isSmartSyncEnabled = { MacPreferences.shared.syncMode == .smart }
+        _ = PowerGovernor.shared
 
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(handleWorkspaceWillSleep),
+            name: NSWorkspace.willSleepNotification,
+            object: nil
+        )
         buildMainMenu()
         showWorkspaceWindow()
 
@@ -60,7 +67,18 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidatio
         }
     }
 
+    func applicationDidHide(_ notification: Notification) {
+        workspaceController?.handleSystemSleepOrHide()
+    }
+
+    @objc private func handleWorkspaceWillSleep() {
+        workspaceController?.handleSystemSleepOrHide()
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+        startupSyncTimer?.cancel()
+        startupSyncTimer = nil
         workspaceController?.saveAllDirtySessionsBeforeTerminate()
     }
 
@@ -210,9 +228,6 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidatio
         case #selector(menuPaperSepia):
             menuItem.state = (MacPreferences.shared.paperMode == .sepia) ? .on : .off
             return true
-        case #selector(menuPaperDark):
-            menuItem.state = (MacPreferences.shared.paperMode == .dark) ? .on : .off
-            return true
         case #selector(menuLibraryGrid):
             menuItem.state = (MacPreferences.shared.libraryDisplayMode == .grid) ? .on : .off
             return true
@@ -242,7 +257,6 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidatio
     @objc private func menuToggleHighQualityImages() { MacPreferences.shared.highQualityImages.toggle() }
     @objc private func menuPaperOriginal() { MacPreferences.shared.paperMode = .original }
     @objc private func menuPaperSepia() { MacPreferences.shared.paperMode = .sepia }
-    @objc private func menuPaperDark() { MacPreferences.shared.paperMode = .dark }
     @objc private func menuLibraryGrid() { workspaceController?.setLibraryDisplayMode(.grid) }
     @objc private func menuLibraryList() { workspaceController?.setLibraryDisplayMode(.list) }
     @objc private func menuSwitchTab(_ sender: NSMenuItem) { workspaceController?.switchToTabAtIndex(sender.tag) }
@@ -346,9 +360,6 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidatio
         let pSepia = NSMenuItem(title: "Warm Sepia Paper", action: #selector(menuPaperSepia), keyEquivalent: "2")
         pSepia.keyEquivalentModifierMask = [.command, .option]
         viewMenu.addItem(pSepia)
-        let pDark = NSMenuItem(title: "Dark Paper", action: #selector(menuPaperDark), keyEquivalent: "3")
-        pDark.keyEquivalentModifierMask = [.command, .option]
-        viewMenu.addItem(pDark)
         viewMenu.addItem(.separator())
         viewMenu.addItem(withTitle: "Library Cover Grid", action: #selector(menuLibraryGrid), keyEquivalent: "")
         viewMenu.addItem(withTitle: "Library Compact List", action: #selector(menuLibraryList), keyEquivalent: "")

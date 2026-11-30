@@ -27,14 +27,12 @@ enum AppThemeOption: String, CaseIterable, Identifiable, Codable {
 
 enum PDFReadingMode: String, CaseIterable, Identifiable, Codable {
     case original = "original"
-    case dark = "dark"
     case sepia = "sepia"
 
     var id: String { rawValue }
     var title: String {
         switch self {
         case .original: return "Original"
-        case .dark: return "Dark Paper"
         case .sepia: return "Warm Sepia"
         }
     }
@@ -42,9 +40,13 @@ enum PDFReadingMode: String, CaseIterable, Identifiable, Codable {
     var systemImage: String {
         switch self {
         case .original: return "sun.max"
-        case .dark: return "moon.fill"
         case .sepia: return "book.fill"
         }
+    }
+
+    init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? "original"
+        self = PDFReadingMode(rawValue: raw) ?? .original
     }
 }
 

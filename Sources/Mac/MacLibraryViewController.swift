@@ -261,11 +261,11 @@ private final class MacDocumentGridItem: NSCollectionViewItem {
     private func updateCardHighlight(animated: Bool) {
         let active = isSelected || isHovered
         let bg = isSelected
-            ? DesignTokens.nsAccent.withAlphaComponent(0.14).cgColor
-            : (isHovered ? NSColor.labelColor.withAlphaComponent(0.05).cgColor : NSColor.clear.cgColor)
+            ? DesignTokens.nsAccent.withAlphaComponent(0.13).cgColor
+            : (isHovered ? DesignTokens.nsCardSurface.cgColor : NSColor.clear.cgColor)
         let border = isSelected
             ? DesignTokens.nsAccent.withAlphaComponent(0.55).cgColor
-            : (isHovered ? DesignTokens.nsHairline.cgColor : NSColor.clear.cgColor)
+            : (isHovered ? DesignTokens.nsElevatedBorder.cgColor : NSColor.clear.cgColor)
         let coverBorder = active
             ? DesignTokens.nsAccent.withAlphaComponent(0.65).cgColor
             : DesignTokens.nsPageBorder.cgColor
@@ -500,6 +500,8 @@ final class MacLibraryViewController: NSViewController,
     var onOpenPDF: ((PDFItem) -> Void)?
     var onOpenSyncSettings: (() -> Void)?
     var onWillDeletePaths: (([String]) -> Void)?
+    var onWillRelocatePath: ((String) -> Void)?
+    var onDidRelocateDocument: ((String, URL, String, String) -> Void)?
 
     private let splitView = NSSplitView()
     private let leftPane = NSView()
@@ -607,7 +609,7 @@ final class MacLibraryViewController: NSViewController,
         docTable.gridColor = DesignTokens.nsHairline
         countPillLabel.layer?.backgroundColor = DesignTokens.nsAccent.withAlphaComponent(0.13).cgColor
         emptyCard.layer?.backgroundColor = DesignTokens.nsCardSurface.cgColor
-        emptyCard.layer?.borderColor = DesignTokens.nsHairline.cgColor
+        emptyCard.layer?.borderColor = DesignTokens.nsElevatedBorder.cgColor
     }
 
     private func setupUI(in root: NSView) {
@@ -733,6 +735,7 @@ final class MacLibraryViewController: NSViewController,
         newBtn.image = NSImage(systemSymbolName: "plus", accessibilityDescription: "New")
         newBtn.imagePosition = .imageLeading
         newBtn.bezelStyle = .rounded
+        newBtn.bezelColor = DesignTokens.nsAccent
         newBtn.controlSize = .small
         newBtn.target = self
         newBtn.action = #selector(showNewCreationMenu(_:))
@@ -891,6 +894,7 @@ final class MacLibraryViewController: NSViewController,
 
         emptyChooseBtn.translatesAutoresizingMaskIntoConstraints = false
         emptyChooseBtn.bezelStyle = .rounded
+        emptyChooseBtn.bezelColor = DesignTokens.nsAccent
         emptyChooseBtn.controlSize = .large
         emptyChooseBtn.target = self
         emptyChooseBtn.action = #selector(chooseVaultFolder)
@@ -1384,6 +1388,7 @@ final class MacLibraryViewController: NSViewController,
         m.addItem(.separator())
         m.addItem(withTitle: "Duplicate", action: #selector(ctxDuplicatePDF), keyEquivalent: "")
         m.addItem(withTitle: "Rename…", action: #selector(ctxRenamePDF), keyEquivalent: "")
+        m.addItem(withTitle: "Move to Folder…", action: #selector(ctxMovePDF), keyEquivalent: "")
         m.addItem(.separator())
         m.addItem(withTitle: "Move to Trash", action: #selector(ctxDeletePDF), keyEquivalent: "")
         for mi in m.items { mi.target = self }
@@ -1399,6 +1404,7 @@ final class MacLibraryViewController: NSViewController,
         m.addItem(.separator())
         m.addItem(withTitle: "Duplicate", action: #selector(ctxDuplicatePDF), keyEquivalent: "")
         m.addItem(withTitle: "Rename…", action: #selector(ctxRenamePDF), keyEquivalent: "")
+        m.addItem(withTitle: "Move to Folder…", action: #selector(ctxMovePDF), keyEquivalent: "")
         m.addItem(.separator())
         m.addItem(withTitle: "Move to Trash", action: #selector(ctxDeletePDF), keyEquivalent: "")
         for mi in m.items { mi.target = self }
@@ -1455,9 +1461,68 @@ final class MacLibraryViewController: NSViewController,
             let newName = tf.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !newName.isEmpty, newName != item.name else { return }
             let oldRel = item.relativePath
-            if let renamed = try? vault.renamePDF(item, newTitle: newName) {
-                let newRel = renamed.relPath
-                Task { _ = await syncManager.renameBookOnDrive(oldRelativePath: oldRel, newRelativePath: newRel) }
+            onWillRelocatePath?(oldRel)
+            do {
+                if let renamed = try vault.renamePDF(item, newTitle: newName) {
+                    onDidRelocateDocument?(oldRel, renamed.url, renamed.relPath, renamed.title)
+                    let newRel = renamed.relPath
+                    Task { _ = await syncManager.renameBookOnDrive(oldRelativePath: oldRel, newRelativePath: newRel) }
+                }
+            } catch {
+                let errAlert = NSAlert()
+                errAlert.messageText = "Could Not Rename Document"
+                errAlert.informativeText = error.localizedDescription
+                errAlert.alertStyle = .warning
+                errAlert.runModal()
+            }
+        }
+    }
+
+    @objc private func ctxMovePDF() {
+        guard let item = resolveContextItem() else { return }
+        let curFolder = (item.relativeFolder == "." || item.relativeFolder == "/") ? "" : item.relativeFolder
+        let alert = NSAlert()
+        alert.messageText = "Move \"\(item.name)\" to Folder"
+        alert.informativeText = syncManager.config.isConnected
+            ? "Moves the PDF and its annotations locally and on Google Drive (0 bytes re-uploaded)."
+            : "Moves the PDF and its local annotation sidecar to the selected vault folder."
+
+        let popup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 320, height: 26))
+        var paths: [String] = [""]
+        let rootName = vault.vaultURL?.lastPathComponent ?? "Vault Root"
+        popup.addItem(withTitle: "\(rootName) (Vault Root)")
+        for f in vault.allFolders {
+            paths.append(f.relativePath)
+            let depth = min(4, max(0, f.relativePath.split(separator: "/").count - 1))
+            let indent = String(repeating: "    ", count: depth)
+            popup.addItem(withTitle: "\(indent)\(f.name)  (\(f.relativePath))")
+        }
+        if let curIdx = paths.firstIndex(where: { $0.lowercased() == curFolder.lowercased() }) {
+            popup.selectItem(at: curIdx)
+        }
+        alert.accessoryView = popup
+        alert.addButton(withTitle: "Move")
+        alert.addButton(withTitle: "Cancel")
+
+        if alert.runModal() == .alertFirstButtonReturn {
+            let idx = popup.indexOfSelectedItem
+            guard idx >= 0 && idx < paths.count else { return }
+            let targetFolder = paths[idx]
+            guard targetFolder.lowercased() != curFolder.lowercased() else { return }
+            let oldRel = item.relativePath
+            onWillRelocatePath?(oldRel)
+            do {
+                if let moved = try vault.movePDF(item, toFolder: targetFolder) {
+                    onDidRelocateDocument?(oldRel, moved.url, moved.relPath, moved.title)
+                    let newRel = moved.relPath
+                    Task { _ = await syncManager.moveBookOnDrive(oldRelativePath: oldRel, newRelativePath: newRel) }
+                }
+            } catch {
+                let errAlert = NSAlert()
+                errAlert.messageText = "Could Not Move Document"
+                errAlert.informativeText = error.localizedDescription
+                errAlert.alertStyle = .warning
+                errAlert.runModal()
             }
         }
     }

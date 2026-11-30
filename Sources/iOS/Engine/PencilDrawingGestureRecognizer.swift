@@ -15,6 +15,9 @@ final class PencilDrawingGestureRecognizer: UIGestureRecognizer {
 
     private var activeTouch: UITouch?
 
+    /// Instantaneous state queried by `InkScrollView` so palm/finger pans are blocked on frame 0 of stylus touch-down.
+    var isActivelyDrawing: Bool { activeTouch != nil }
+
     var pencilOnly: Bool = true {
         didSet {
             configureAllowedTouchTypes()
@@ -56,17 +59,27 @@ final class PencilDrawingGestureRecognizer: UIGestureRecognizer {
         #if targetEnvironment(macCatalyst)
         return touch.type == .indirectPointer || touch.type == .pencil || touch.type == .direct
         #else
-        return !pencilOnly || touch.type == .pencil
+        if touch.type == .pencil { return true }
+        if pencilOnly { return false }
+        // In "Draw with Finger" mode, reject wide palm contacts (majorRadius > 28 pt) so resting a wrist never scribbles!
+        if touch.type == .direct && touch.majorRadius > 28.0 { return false }
+        return true
         #endif
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
         if activeTouch == nil {
-            guard let touch = touches.first(where: { isValidInputTouch($0) }) else {
+            // Prefer a `.pencil` touch over a `.direct` touch if both land in the exact same frame
+            let chosen = touches.first(where: { $0.type == .pencil && isValidInputTouch($0) })
+                ?? touches.first(where: { isValidInputTouch($0) })
+            guard let touch = chosen else {
                 state = .failed
                 return
             }
             activeTouch = touch
+            for t in touches where t !== touch {
+                ignore(t, for: event)
+            }
             state = .began
             onPencilBegan?(touch, event)
         } else {

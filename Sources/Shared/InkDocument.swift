@@ -306,6 +306,25 @@ struct InkStroke: Codable, Identifiable, Equatable, Sendable {
         _cachedBBox = Self.computeBBox(pts)
     }
 
+    /// Compact encoder omitting redundant default values (100% compatible with Obsidian Pencil Ink & older builds).
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(t, forKey: .t)
+        try c.encode(tool, forKey: .tool)
+        if let style, !(tool == "highlighter" && style == "ball") {
+            try c.encode(style, forKey: .style)
+        }
+        try c.encode(color, forKey: .color)
+        try c.encode(size, forKey: .size)
+        try c.encode(pts, forKey: .pts)
+        if straight == true { try c.encode(true, forKey: .straight) }
+        if _bakedSmooth == true { try c.encode(true, forKey: ._bakedSmooth) }
+        if let lvl = _smoothLevel, lvl > 0 { try c.encode(lvl, forKey: ._smoothLevel) }
+        if let sens = _sens, abs(sens - 1.0) > 0.001 { try c.encode(sens, forKey: ._sens) }
+        if let shape = _smartShape, !shape.isEmpty { try c.encode(shape, forKey: ._smartShape) }
+    }
+
     static func == (lhs: InkStroke, rhs: InkStroke) -> Bool {
         lhs.id == rhs.id &&
         lhs.t == rhs.t &&
@@ -413,6 +432,21 @@ struct InkTextBox: Codable, Identifiable, Equatable, Sendable {
         bgColor = try? c.decode(String.self, forKey: .bgColor)
     }
 
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(t, forKey: .t)
+        try c.encode(x, forKey: .x)
+        try c.encode(y, forKey: .y)
+        try c.encode(w, forKey: .w)
+        try c.encode(text, forKey: .text)
+        try c.encode(fontSize, forKey: .fontSize)
+        try c.encode(color, forKey: .color)
+        if let f = fontName, !f.isEmpty, f != "sans" { try c.encode(f, forKey: .fontName) }
+        if bold == true { try c.encode(true, forKey: .bold) }
+        if let bg = bgColor, !bg.isEmpty { try c.encode(bg, forKey: .bgColor) }
+    }
+
     func resolvedFont() -> PlatformFont {
         TextBoxRenderCache.shared.font(name: fontName ?? "sans", size: fontSize, bold: bold == true)
     }
@@ -433,7 +467,7 @@ struct InkTextBox: Codable, Identifiable, Equatable, Sendable {
     }
 }
 
-struct InkDocument: Codable {
+struct InkDocument: Codable, Sendable {
     var version: Int
     var name: String
     var pages: [String: [InkStroke]]
@@ -499,6 +533,15 @@ struct InkDocument: Codable {
 
     var removedCount: Int {
         removed.values.filter { $0.on }.count
+    }
+
+    var hasAnyContent: Bool {
+        if pages.values.contains(where: { !$0.isEmpty }) { return true }
+        if !blanks.isEmpty { return true }
+        if bookmarks.values.contains(where: { $0.on }) || bookmarks["__hobo__"] != nil { return true }
+        if removed.values.contains(where: { $0.on }) { return true }
+        if texts.values.contains(where: { !$0.isEmpty }) { return true }
+        return false
     }
 
     /// Exact port of Obsidian Pencil Ink's `layoutBlanks` tree-ordering algorithm.
@@ -666,6 +709,8 @@ struct InkDocument: Codable {
 
     func save(for pdfURL: URL) throws {
         var copy = self
+        copy.pages = copy.pages.filter { !$0.value.isEmpty }
+        copy.texts = copy.texts.filter { !$0.value.isEmpty }
         copy.updated = Int64(Date().timeIntervalSince1970 * 1000)
         let encoder = JSONEncoder()
         let data = try encoder.encode(copy)
@@ -767,8 +812,6 @@ private final class HexColorCache {
     static let shared = HexColorCache()
     private let lock = NSLock()
     private var normal: [String: PlatformColor] = [:]
-    private var darkLifted: [String: PlatformColor] = [:]
-
     func color(for hex: String) -> PlatformColor {
         lock.lock()
         if let hit = normal[hex] {
@@ -783,36 +826,11 @@ private final class HexColorCache {
         lock.unlock()
         return parsed
     }
-
-    func darkColor(for hex: String) -> PlatformColor {
-        lock.lock()
-        if let hit = darkLifted[hex] {
-            lock.unlock()
-            return hit
-        }
-        lock.unlock()
-        let base = color(for: hex)
-        let lifted: PlatformColor
-        if let rgba = base.safeRGBAComponents(), (0.299 * rgba.r + 0.587 * rgba.g + 0.114 * rgba.b) < 0.28 {
-            lifted = PlatformColor(red: 0.93, green: 0.94, blue: 0.97, alpha: rgba.a)
-        } else {
-            lifted = base
-        }
-        lock.lock()
-        if darkLifted.count > 256 { darkLifted.removeAll(keepingCapacity: true) }
-        darkLifted[hex] = lifted
-        lock.unlock()
-        return lifted
-    }
 }
 
 extension PlatformColor {
     static func cached(hex: String) -> PlatformColor {
         HexColorCache.shared.color(for: hex)
-    }
-
-    static func cachedDarkLifted(hex: String) -> PlatformColor {
-        HexColorCache.shared.darkColor(for: hex)
     }
 
     /// Safe sRGB component extraction (avoids NSColor Objective-C exceptions on grayscale/catalog colors on macOS!).

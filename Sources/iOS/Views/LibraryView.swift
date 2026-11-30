@@ -25,6 +25,21 @@ private enum LibraryDisplayMode: String {
     case list
 }
 
+private enum LibraryQuickFilter: String, CaseIterable, Identifiable {
+    case all = "All"
+    case favorites = "Favorites"
+    case annotated = "Annotated"
+
+    var id: String { rawValue }
+    var icon: String {
+        switch self {
+        case .all: return "tray.full"
+        case .favorites: return "star.fill"
+        case .annotated: return "highlighter"
+        }
+    }
+}
+
 private struct BreadcrumbItem: Identifiable {
     let name: String
     let path: String
@@ -42,6 +57,7 @@ struct LibraryView: View {
     @State private var activeSection: LibrarySection = .documents
     @State private var sortOption: LibrarySort = .modified
     @State private var displayMode: LibraryDisplayMode = .grid
+    @State private var quickFilter: LibraryQuickFilter = .all
     @State private var currentFolder: String = ""
     @State private var searchText: String = ""
 
@@ -56,6 +72,7 @@ struct LibraryView: View {
     @State private var renamingItem: PDFItem? = nil
     @State private var renameText = ""
     @State private var deletingFolder: FolderItem? = nil
+    @State private var movingItem: PDFItem? = nil
 
     private var allowedTypes: [UTType] {
         pickerMode == .folder ? [.folder] : [.pdf]
@@ -67,6 +84,7 @@ struct LibraryView: View {
 
     private var visibleFolders: [FolderItem] {
         guard activeSection == .documents else { return [] }
+        if quickFilter != .all { return [] }
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if !q.isEmpty {
             return vault.allFolders.filter { $0.name.lowercased().contains(q) }
@@ -93,6 +111,10 @@ struct LibraryView: View {
             filtered = vault.pdfs.filter {
                 $0.name.lowercased().contains(q) || $0.relativeFolder.lowercased().contains(q)
             }
+        } else if quickFilter == .favorites {
+            filtered = vault.pdfs.filter { vault.isFavorite($0.relativePath) }
+        } else if quickFilter == .annotated {
+            filtered = vault.pdfs.filter { $0.hasInk }
         } else {
             filtered = vault.pdfs.filter { item in
                 let folder = (item.relativeFolder == "." || item.relativeFolder == "/") ? "" : item.relativeFolder
@@ -220,6 +242,39 @@ struct LibraryView: View {
                                 .buttonStyle(.plain)
                             }
 
+                            if activeSection == .documents && currentFolder.isEmpty && !isSearching {
+                                HStack(spacing: 7) {
+                                    ForEach(LibraryQuickFilter.allCases) { f in
+                                        let isSel = (quickFilter == f)
+                                        Button {
+                                            withAnimation(.easeOut(duration: DesignTokens.motionQuick)) {
+                                                quickFilter = f
+                                            }
+                                            Haptics.selection()
+                                        } label: {
+                                            HStack(spacing: 4) {
+                                                Image(systemName: f.icon)
+                                                    .font(.system(size: 10.5, weight: .semibold))
+                                                Text(f.rawValue)
+                                                    .font(.system(size: 12, weight: isSel ? .semibold : .medium))
+                                            }
+                                            .foregroundColor(isSel ? .white : .secondary)
+                                            .padding(.horizontal, 11)
+                                            .padding(.vertical, 5)
+                                            .background(
+                                                Capsule().fill(
+                                                    isSel
+                                                        ? DesignTokens.accent(colorScheme)
+                                                        : DesignTokens.controlFill(colorScheme)
+                                                )
+                                            )
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                    Spacer()
+                                }
+                            }
+
                             if activeSection == .documents && !currentFolder.isEmpty {
                                 ScrollView(.horizontal, showsIndicators: false) {
                                     HStack(spacing: 5) {
@@ -344,6 +399,12 @@ struct LibraryView: View {
             NewHobonichiSheet(vault: vault, targetFolder: activeSection == .journals ? "Journals" : currentFolder) { url, rel in
                 syncManager.uploadNewBookToDrive(pdfURL: url, relativePath: rel)
                 tabManager.openDocument(url: url, relativePath: rel, isHobonichi: true, vault: vault)
+            }
+            .preferredColorScheme(settings.appTheme.preferredColorScheme)
+        }
+        .sheet(item: $movingItem) { item in
+            MoveDocumentSheet(item: item) { targetFolder in
+                movePDFAndSync(item, toFolder: targetFolder)
             }
             .preferredColorScheme(settings.appTheme.preferredColorScheme)
         }
@@ -492,10 +553,18 @@ struct LibraryView: View {
                         coverColorID: vault.coverColors[item.relativePath],
                         cachedThumb: vault.cachedCoverThumb(for: item),
                         onLoadThumb: { done in vault.loadCoverThumb(for: item, completion: done) },
+                        isFavorite: vault.isFavorite(item.relativePath),
                         onOpen: { openItem(item) },
+                        onToggleFavorite: {
+                            vault.toggleFavorite(item.relativePath)
+                            Haptics.selection()
+                        },
                         onRename: {
                             renameText = item.name
                             renamingItem = item
+                        },
+                        onMove: {
+                            movingItem = item
                         },
                         onCycleColor: {
                             vault.cycleCoverColor(for: item)
@@ -635,8 +704,13 @@ struct LibraryView: View {
 
                         Menu {
                             Button { openItem(item) } label: { Label("Open", systemImage: "book.open") }
+                            Button { vault.toggleFavorite(item.relativePath); Haptics.selection() } label: {
+                                Label(vault.isFavorite(item.relativePath) ? "Remove Favorite" : "Add to Favorites",
+                                      systemImage: vault.isFavorite(item.relativePath) ? "star.slash" : "star")
+                            }
                             Button { vault.cycleCoverColor(for: item) } label: { Label("Change Cover Color", systemImage: "paintpalette") }
                             Button { renameText = item.name; renamingItem = item } label: { Label("Rename…", systemImage: "pencil") }
+                            Button { movingItem = item } label: { Label("Move to Folder…", systemImage: "folder") }
                             Button { try? vault.duplicatePDF(item) } label: { Label("Duplicate", systemImage: "doc.on.doc") }
                             Divider()
                             Button(role: .destructive) {
@@ -785,6 +859,26 @@ struct LibraryView: View {
         )
     }
 
+    private func movePDFAndSync(_ item: PDFItem, toFolder targetFolder: String) {
+        let oldRel = item.relativePath
+        tabManager.prepareForRename(relativePath: oldRel)
+        do {
+            if let moved = try vault.movePDF(item, toFolder: targetFolder) {
+                tabManager.handleRenamedDocument(
+                    oldRelativePath: oldRel,
+                    newURL: moved.url,
+                    newRelativePath: moved.relPath,
+                    newTitle: moved.title
+                )
+                Haptics.success()
+                let newRel = moved.relPath
+                Task { _ = await syncManager.moveBookOnDrive(oldRelativePath: oldRel, newRelativePath: newRel) }
+            }
+        } catch {
+            vault.statusMessage = error.localizedDescription
+        }
+    }
+
     private func deletePDFAndSyncTrash(_ item: PDFItem) {
         let rel = item.relativePath
         tabManager.handleDeletedDocument(relativePath: rel)
@@ -819,17 +913,33 @@ struct LibraryView: View {
     private var emptyVaultView: some View {
         ScrollView {
             VStack(spacing: 16) {
-                Spacer(minLength: 32)
-                Image(systemName: "books.vertical.fill")
-                    .font(.system(size: 54))
-                    .foregroundColor(.accentColor)
-                Text("Connect Your Vault")
-                    .font(.title2.bold())
-                Text("Pick your Obsidian vault folder to edit PDFs in-place, or use the local app folder and sync all PDFs & annotations directly from Google Drive.")
-                    .font(.subheadline)
-                    .foregroundColor(.secondary)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 28)
+                Spacer(minLength: 28)
+                VStack(spacing: 14) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .fill(DesignTokens.accent(colorScheme).opacity(0.12))
+                            .frame(width: 68, height: 68)
+                        Image(systemName: "books.vertical.fill")
+                            .font(.system(size: 32, weight: .medium))
+                            .foregroundColor(DesignTokens.accent(colorScheme))
+                    }
+                    Text("Connect Your Vault")
+                        .font(.title2.bold())
+                    Text("Pick your Obsidian vault folder to edit PDFs in-place, or use the local app folder and sync all PDFs & annotations directly from Google Drive.")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 8)
+                }
+                .padding(.vertical, 22)
+                .padding(.horizontal, 24)
+                .frame(maxWidth: 440)
+                .background(DesignTokens.cardSurface(colorScheme))
+                .clipShape(RoundedRectangle(cornerRadius: DesignTokens.radiusLarge, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: DesignTokens.radiusLarge, style: .continuous)
+                        .stroke(DesignTokens.elevatedBorder(colorScheme), lineWidth: 0.9)
+                )
 
                 if VaultManager.isRunningInLiveContainer {
                     VStack(alignment: .leading, spacing: 6) {
@@ -990,9 +1100,7 @@ private struct GoodnotesFolderArtwork: View {
                             .stroke(Color.white.opacity(0.24), lineWidth: 0.8)
                     )
             }
-            #if !targetEnvironment(macCatalyst)
-            .shadow(color: Color.black.opacity(0.22), radius: 7, y: 4)
-            #endif
+
         }
     }
 }
@@ -1004,12 +1112,16 @@ private struct GoodnotesDocumentTile: View {
     let coverColorID: Int?
     let cachedThumb: UIImage?
     let onLoadThumb: (@escaping (UIImage?) -> Void) -> Void
+    let isFavorite: Bool
     let onOpen: () -> Void
+    let onToggleFavorite: () -> Void
     let onRename: () -> Void
+    let onMove: () -> Void
     let onCycleColor: () -> Void
     let onDuplicate: () -> Void
     let onDelete: () -> Void
 
+    @Environment(\.colorScheme) private var colorScheme
     @State private var thumb: UIImage? = nil
 
     private var palette: CoverPalette {
@@ -1042,17 +1154,24 @@ private struct GoodnotesDocumentTile: View {
                                         RoundedRectangle(cornerRadius: isLandscape ? 7 : 9, style: .continuous)
                                             .stroke(Color.black.opacity(0.10), lineWidth: 0.7)
                                     )
-                                    #if !targetEnvironment(macCatalyst)
-                                    .shadow(color: Color.black.opacity(0.22), radius: 7, y: 4)
-                                    #endif
 
-                                if item.hasInk {
-                                    Circle()
-                                        .fill(Color.accentColor)
-                                        .frame(width: 9, height: 9)
-                                        .overlay(Circle().stroke(Color.white, lineWidth: 1.5))
-                                        .padding(6)
+
+                                HStack(spacing: 4) {
+                                    if isFavorite {
+                                        Image(systemName: "star.fill")
+                                            .font(.system(size: 9.5, weight: .bold))
+                                            .foregroundColor(DesignTokens.warmGold)
+                                            .padding(3.5)
+                                            .background(Circle().fill(Color.black.opacity(0.45)))
+                                    }
+                                    if item.hasInk {
+                                        Circle()
+                                            .fill(DesignTokens.accent(colorScheme))
+                                            .frame(width: 9, height: 9)
+                                            .overlay(Circle().stroke(Color.white, lineWidth: 1.5))
+                                    }
                                 }
+                                .padding(6)
                             }
                         } else {
                             let ratio: CGFloat = 0.74
@@ -1105,9 +1224,7 @@ private struct GoodnotesDocumentTile: View {
                                 RoundedRectangle(cornerRadius: 9, style: .continuous)
                                     .stroke(Color.white.opacity(0.14), lineWidth: 0.7)
                             )
-                            #if !targetEnvironment(macCatalyst)
-                            .shadow(color: Color.black.opacity(0.24), radius: 7, y: 4)
-                            #endif
+
                         }
                     }
                     .frame(width: maxW, height: maxH, alignment: .bottom)
@@ -1120,8 +1237,12 @@ private struct GoodnotesDocumentTile: View {
             VStack(spacing: 2) {
                 Menu {
                     Button { onOpen() } label: { Label("Open", systemImage: "book.open") }
+                    Button { onToggleFavorite() } label: {
+                        Label(isFavorite ? "Remove Favorite" : "Add to Favorites", systemImage: isFavorite ? "star.slash" : "star")
+                    }
                     Button { onCycleColor() } label: { Label("Change Cover Color", systemImage: "paintpalette") }
                     Button { onRename() } label: { Label("Rename…", systemImage: "pencil") }
+                    Button { onMove() } label: { Label("Move to Folder…", systemImage: "folder") }
                     Button { onDuplicate() } label: { Label("Duplicate", systemImage: "doc.on.doc") }
                     Divider()
                     Button(role: .destructive) { onDelete() } label: { Label("Move to Trash", systemImage: "trash") }
@@ -1165,5 +1286,179 @@ private struct GoodnotesDocumentTile: View {
             w = h * aspect
         }
         return CGSize(width: max(20, w), height: max(20, h))
+    }
+}
+
+
+// MARK: - In-App "Move to Folder…" Sheet (0-Byte Server-Side Drive Move)
+
+private struct MoveDocumentSheet: View {
+    let item: PDFItem
+    let onMove: (String) -> Void
+
+    @EnvironmentObject var vault: VaultManager
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+
+    @State private var selectedFolder: String = ""
+    @State private var folderFilter: String = ""
+    @State private var showNewFolderAlert: Bool = false
+    @State private var newFolderName: String = ""
+
+    private var currentItemFolder: String {
+        (item.relativeFolder == "." || item.relativeFolder == "/") ? "" : item.relativeFolder
+    }
+
+    private var filteredFolders: [FolderItem] {
+        let q = folderFilter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let sorted = vault.allFolders.sorted {
+            $0.relativePath.localizedCaseInsensitiveCompare($1.relativePath) == .orderedAscending
+        }
+        if q.isEmpty { return sorted }
+        return sorted.filter {
+            $0.name.lowercased().contains(q) || $0.relativePath.lowercased().contains(q)
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("Document") {
+                    HStack(spacing: 10) {
+                        Image(systemName: item.isHobonichi ? "calendar" : "doc.text.fill")
+                            .foregroundColor(item.isHobonichi ? .orange : DesignTokens.accent(colorScheme))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(item.name)
+                                .font(.subheadline.weight(.semibold))
+                                .lineLimit(1)
+                            Text("Current: \(currentItemFolder.isEmpty ? "Vault Root" : currentItemFolder)")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+
+                Section {
+                    folderRow(
+                        title: vault.vaultURL?.lastPathComponent ?? "Documents",
+                        subtitle: "Vault Root",
+                        path: "",
+                        depth: 0,
+                        iconName: "books.vertical.fill",
+                        iconColor: DesignTokens.accent(colorScheme)
+                    )
+
+                    if vault.allFolders.count > 6 {
+                        HStack(spacing: 8) {
+                            Image(systemName: "magnifyingglass")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                            TextField("Filter folders…", text: $folderFilter)
+                                .font(.subheadline)
+                        }
+                    }
+
+                    ForEach(filteredFolders) { folder in
+                        let depth = folder.relativePath.split(separator: "/").count - 1
+                        folderRow(
+                            title: folder.name,
+                            subtitle: "\(folder.pdfCount) \(folder.pdfCount == 1 ? "doc" : "docs")",
+                            path: folder.relativePath,
+                            depth: folderFilter.isEmpty ? min(depth, 3) : 0,
+                            iconName: "folder.fill",
+                            iconColor: DesignTokens.skyFolderTop
+                        )
+                    }
+                } header: {
+                    HStack {
+                        Text("Destination Folder")
+                        Spacer()
+                        Button {
+                            newFolderName = ""
+                            showNewFolderAlert = true
+                        } label: {
+                            Label("New Folder", systemImage: "folder.badge.plus")
+                                .font(.caption.weight(.semibold))
+                                .textCase(nil)
+                        }
+                    }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle("Move to Folder")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Move Here") {
+                        onMove(selectedFolder)
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                    .disabled(selectedFolder.lowercased() == currentItemFolder.lowercased())
+                }
+            }
+            .alert("New Folder", isPresented: $showNewFolderAlert) {
+                TextField("Folder name", text: $newFolderName)
+                Button("Create") {
+                    let clean = newFolderName
+                        .replacingOccurrences(of: "/", with: "-")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !clean.isEmpty {
+                        try? vault.createFolder(name: clean, inFolder: selectedFolder)
+                        selectedFolder = selectedFolder.isEmpty ? clean : "\(selectedFolder)/\(clean)"
+                    }
+                    newFolderName = ""
+                }
+                Button("Cancel", role: .cancel) { newFolderName = "" }
+            }
+            .onAppear {
+                selectedFolder = currentItemFolder
+            }
+        }
+    }
+
+    private func folderRow(
+        title: String,
+        subtitle: String,
+        path: String,
+        depth: Int,
+        iconName: String,
+        iconColor: Color
+    ) -> some View {
+        let isSelected = (selectedFolder.lowercased() == path.lowercased())
+        return Button {
+            selectedFolder = path
+            Haptics.selection()
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: iconName)
+                    .font(.system(size: 18))
+                    .foregroundColor(iconColor)
+                    .frame(width: 24)
+                    .padding(.leading, CGFloat(depth) * 16)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.system(size: 15, weight: isSelected ? .semibold : .regular))
+                        .foregroundColor(.primary)
+                        .lineLimit(1)
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                if isSelected {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 19))
+                        .foregroundColor(DesignTokens.accent(colorScheme))
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }

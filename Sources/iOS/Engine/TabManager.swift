@@ -103,12 +103,17 @@ final class TabManager: ObservableObject {
         selectTab(nil)
     }
 
-    func closeTab(_ id: String, switchAfter: Bool = true) {
+    func closeTab(_ id: String, switchAfter: Bool = true, discardChanges: Bool = false) {
         guard let idx = tabs.firstIndex(where: { $0.id == id }) else { return }
         let closing = tabs[idx]
-        closing.controllerBox.vc?.commitActiveTextBox()
-        closing.controllerBox.vc?.saveNow(flushDriveImmediately: true)
-        closing.controllerBox.vc?.setTabActive(false)
+        if discardChanges {
+            closing.controllerBox.vc?.cancelAllPendingIO()
+            closing.controllerBox.vc?.setTabActive(false)
+        } else {
+            closing.controllerBox.vc?.commitActiveTextBox()
+            closing.controllerBox.vc?.saveNow(flushDriveImmediately: true)
+            closing.controllerBox.vc?.setTabActive(false)
+        }
         if closing.isStandaloneScoped {
             closing.url.stopAccessingSecurityScopedResource()
         }
@@ -157,8 +162,7 @@ final class TabManager: ObservableObject {
 
     func handleDeletedDocument(relativePath: String) {
         if let tab = tabs.first(where: { $0.relativePath.lowercased() == relativePath.lowercased() }) {
-            tab.controllerBox.vc?.cancelAllPendingIO()
-            closeTab(tab.id)
+            closeTab(tab.id, switchAfter: true, discardChanges: true)
         }
     }
 
@@ -170,20 +174,21 @@ final class TabManager: ObservableObject {
             return rp == low || rp.hasPrefix(prefix)
         }
         for tab in matching {
-            tab.controllerBox.vc?.cancelAllPendingIO()
-            closeTab(tab.id)
+            closeTab(tab.id, switchAfter: true, discardChanges: true)
         }
     }
 
-    /// Flushes any dirty strokes/text boxes on an open tab synchronously before renaming its file on disk.
+    /// Flushes any dirty strokes/text boxes on an open tab synchronously before renaming or moving its file on disk.
     func prepareForRename(relativePath: String) {
-        if let tab = tabs.first(where: { $0.relativePath == relativePath }) {
+        let low = relativePath.lowercased()
+        if let tab = tabs.first(where: { $0.relativePath.lowercased() == low }) {
             tab.controllerBox.vc?.saveSynchronouslyBeforeRename()
         }
     }
 
     func handleRenamedDocument(oldRelativePath: String, newURL: URL, newRelativePath: String, newTitle: String) {
-        guard let idx = tabs.firstIndex(where: { $0.relativePath == oldRelativePath }) else { return }
+        let low = oldRelativePath.lowercased()
+        guard let idx = tabs.firstIndex(where: { $0.relativePath.lowercased() == low }) else { return }
         let oldTab = tabs[idx]
         let wasActive = (activeTabID == oldTab.id)
         let isHobo = oldTab.isHobonichi
@@ -256,10 +261,17 @@ final class TabManager: ObservableObject {
         }
     }
 
+    private func isPersistableVaultTab(_ tab: OpenDocumentTab) -> Bool {
+        if tab.isStandaloneScoped { return false }
+        let tmpPath = FileManager.default.temporaryDirectory.standardizedFileURL.resolvingSymlinksInPath().path
+        let tabPath = tab.url.standardizedFileURL.resolvingSymlinksInPath().path
+        return !tabPath.hasPrefix(tmpPath)
+    }
+
     private func persistOpenTabs() {
-        let vaultPaths = tabs.filter { !$0.isStandaloneScoped }.map { $0.relativePath }
+        let vaultPaths = tabs.filter { isPersistableVaultTab($0) }.map { $0.relativePath }
         UserDefaults.standard.set(vaultPaths, forKey: savedTabsKey)
-        if let active = activeTab, !active.isStandaloneScoped {
+        if let active = activeTab, isPersistableVaultTab(active) {
             UserDefaults.standard.set(active.relativePath, forKey: savedActiveKey)
         } else {
             UserDefaults.standard.removeObject(forKey: savedActiveKey)
