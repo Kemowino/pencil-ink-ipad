@@ -22,7 +22,7 @@ enum MacWorkspaceUndoAction {
 
 /// Lightweight per-tab state retained in memory while a background tab's `IOSurface` buffers are hibernated (0 MB VRAM, 0% CPU).
 @MainActor
-final class MacTabSession: Identifiable {
+final class MacTabSession {
     var id: String
     let isLibrary: Bool
     var title: String
@@ -972,7 +972,6 @@ final class MacWorkspaceWindowController: NSWindowController,
             let pill = makeTabPill(for: tab, index: idx, isActive: tab.id == activeTabID)
             tabStack.addArrangedSubview(pill)
         }
-        tabStack.layoutSubtreeIfNeeded()
         tabStack.frame = NSRect(origin: .zero, size: NSSize(width: max(tabScroll.bounds.width, tabStack.fittingSize.width), height: 35))
     }
 

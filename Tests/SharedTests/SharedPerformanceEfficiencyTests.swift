@@ -265,13 +265,14 @@ final class SharedPerformanceEfficiencyTests: XCTestCase {
         XCTAssertFalse(h.update(offsetY: minY, minY: minY, maxY: maxY, enabled: true))
         XCTAssertFalse(h.isHidden)
 
-        // Small jitter below threshold -> stays visible
-        XCTAssertFalse(h.update(offsetY: -30, minY: minY, maxY: maxY, enabled: true))
-        XCTAssertFalse(h.update(offsetY: 0, minY: minY, maxY: maxY, enabled: true))
+        // Small downward scroll inside & just past topRevealZone (-62) but below hideThreshold (44) -> stays visible
+        XCTAssertFalse(h.update(offsetY: -62, minY: minY, maxY: maxY, enabled: true))
+        XCTAssertFalse(h.update(offsetY: -42, minY: minY, maxY: maxY, enabled: true)) // +20pt < 44
+        XCTAssertFalse(h.update(offsetY: -28, minY: minY, maxY: maxY, enabled: true)) // +34pt < 44
         XCTAssertFalse(h.isHidden)
 
-        // Scroll forward past hideThreshold -> transitions to hidden ONCE
-        XCTAssertTrue(h.update(offsetY: 50, minY: minY, maxY: maxY, enabled: true))
+        // Scroll forward past hideThreshold (+44pt total) -> transitions to hidden ONCE
+        XCTAssertTrue(h.update(offsetY: 0, minY: minY, maxY: maxY, enabled: true)) // +62pt >= 44
         XCTAssertTrue(h.isHidden)
         // Continued downward scroll emits ZERO extra state transitions!
         XCTAssertFalse(h.update(offsetY: 200, minY: minY, maxY: maxY, enabled: true))
@@ -296,9 +297,10 @@ final class SharedPerformanceEfficiencyTests: XCTestCase {
         XCTAssertTrue(h.update(offsetY: minY + 10, minY: minY, maxY: maxY, enabled: true))
         XCTAssertFalse(h.isHidden)
 
-        // Disabling (e.g. switching from Hand Mode to Pen) immediately restores chrome
-        XCTAssertFalse(h.update(offsetY: 400, minY: minY, maxY: maxY, enabled: true))
-        XCTAssertTrue(h.update(offsetY: 460, minY: minY, maxY: maxY, enabled: true))
+        // Re-anchor mid-document, hide past threshold, then verify disabling (e.g. Hand -> Pen) immediately restores chrome
+        _ = h.reset(currentY: 400, hidden: false)
+        XCTAssertFalse(h.update(offsetY: 420, minY: minY, maxY: maxY, enabled: true)) // +20pt < 44
+        XCTAssertTrue(h.update(offsetY: 460, minY: minY, maxY: maxY, enabled: true))  // +60pt >= 44
         XCTAssertTrue(h.isHidden)
         XCTAssertTrue(h.update(offsetY: 460, minY: minY, maxY: maxY, enabled: false))
         XCTAssertFalse(h.isHidden)

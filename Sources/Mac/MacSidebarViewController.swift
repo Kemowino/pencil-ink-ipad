@@ -74,7 +74,7 @@ final class MacSidebarViewController: NSViewController,
     private let emptyLabel = NSTextField(labelWithString: "")
     private var searchDebounce: DispatchWorkItem?
     private let searchGenLock = NSLock()
-    private var searchGeneration: Int = 0
+    nonisolated(unsafe) private var searchGeneration: Int = 0
     private let searchQueue = DispatchQueue(label: "com.pencilink.mac.search", qos: .userInitiated)
 
     private enum Mode: Int { case outline = 0, bookmarks = 1, search = 2 }
