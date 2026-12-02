@@ -11,16 +11,18 @@ struct WorkspaceRootView: View {
         settings.showTabBar && !tabManager.tabs.isEmpty
     }
 
-    var body: some View {
-        VStack(spacing: 0) {
-            if shouldShowTabBar {
-                GoodnotesTabBar()
-                    .transition(.move(edge: .top).combined(with: .opacity))
-            }
+    #if targetEnvironment(macCatalyst)
+    private let tabBarHeight: CGFloat = 38
+    #else
+    private let tabBarHeight: CGFloat = 36
+    #endif
 
+    var body: some View {
+        ZStack(alignment: .top) {
             ZStack {
                 if tabManager.activeTabID == nil {
                     LibraryView()
+                        .padding(.top, shouldShowTabBar ? tabBarHeight : 0)
                         .zIndex(5)
                 }
 
@@ -30,6 +32,7 @@ struct WorkspaceRootView: View {
                         tab: tab,
                         isActive: isActive,
                         showHomeButtonInBar: !shouldShowTabBar,
+                        topTabBarInset: shouldShowTabBar ? tabBarHeight : 0,
                         vault: vault,
                         syncManager: syncManagerRef,
                         tabManager: tabManager
@@ -40,6 +43,16 @@ struct WorkspaceRootView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if shouldShowTabBar {
+                AutoHidingTopTabBarHost(
+                    chromeState: tabManager.chromeState,
+                    isShowingLibrary: tabManager.activeTabID == nil,
+                    barHeight: tabBarHeight
+                )
+                .zIndex(50)
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
         }
         .background(
             Button("") {
@@ -113,6 +126,23 @@ private struct GoodnotesFolderTabShape: Shape {
         p.addQuadCurve(to: CGPoint(x: w, y: h), control: CGPoint(x: w - f, y: h))
         p.closeSubpath()
         return p
+    }
+}
+
+
+/// Isolated observer for top tab bar auto-hide so sliding the tab bar offscreen triggers ZERO `WorkspaceRootView` rebuilds!
+private struct AutoHidingTopTabBarHost: View {
+    @ObservedObject var chromeState: TabBarChromeState
+    let isShowingLibrary: Bool
+    let barHeight: CGFloat
+
+    var body: some View {
+        let hidden = !isShowingLibrary && chromeState.isReaderChromeHidden
+        GoodnotesTabBar()
+            .offset(y: hidden ? -(barHeight + 4) : 0)
+            .opacity(hidden ? 0 : 1)
+            .allowsHitTesting(!hidden)
+            .animation(.easeOut(duration: 0.22), value: hidden)
     }
 }
 

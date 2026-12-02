@@ -120,6 +120,8 @@ final class NotebookHUDState: ObservableObject {
     @Published var isCurrentPageBookmarked: Bool = false
     @Published var isOnHoboIndex: Bool = true
     @Published var isOnHoboNotes: Bool = false
+    /// Auto-hides top/side chrome while scrolling down in Hand / Scroll mode (flips at most once per direction change!).
+    @Published var isScrollChromeHidden: Bool = false
 }
 
 @MainActor
@@ -467,11 +469,16 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
     private let documentContainer = UIView()
     private let pencilRecognizer = PencilDrawingGestureRecognizer()
 
-    /// Race-to-Sleep serial queue: owns its own recycled `renderQueueCGDoc` (flushed every 50 cold decodes!).
+    /// Race-to-Sleep serial queue for strictly visible pages (recycles `renderQueueCGDoc` every 50 cold decodes!).
     private let renderQueue = DispatchQueue(label: "com.pencilink.pdfrender", qos: .userInitiated, autoreleaseFrequency: .workItem)
     private var renderQueueCGDoc: CGPDFDocument?
     private var coldDecodeCount: Int = 0
     private let coldDecodeRecycleInterval: Int = 50
+
+    /// Dedicated `.background` QoS queue for offscreen lookahead prefetch — pins prefetch strictly to Apple Silicon E-cores (~1/5th power)!
+    private let prefetchQueue = DispatchQueue(label: "com.pencilink.pdfprefetch", qos: .background, autoreleaseFrequency: .workItem)
+    private var prefetchQueueCGDoc: CGPDFDocument?
+    private var prefetchColdDecodeCount: Int = 0
 
     /// Dedicated `.utility` queue for PageOverviewSheet thumbnails (zero contention with active reading!).
     private let overviewThumbQueue = DispatchQueue(label: "com.pencilink.overviewthumbs", qos: .background, autoreleaseFrequency: .workItem)
@@ -493,6 +500,12 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
     private var pendingSavedPageRestore: Int? = nil
     private var textTapRecognizer: UITapGestureRecognizer?
     private var handDoubleTapRecognizer: UITapGestureRecognizer?
+    private var handSingleTapRecognizer: UITapGestureRecognizer?
+    private var scrollChrome = ScrollChromeHysteresis(hideThreshold: 44.0, showThreshold: 26.0, topRevealZone: 28.0, bottomBounceGuard: 12.0)
+    private var topChromeInset: CGFloat = 0
+    var onScrollChromeHiddenChanged: ((Bool) -> Void)?
+    var onRequestReturnToLibrary: (() -> Void)?
+    private var leftEdgeBackRecognizer: UIScreenEdgePanGestureRecognizer?
     private var twoFingerTapRecognizer: UITapGestureRecognizer?
     private var threeFingerTapRecognizer: UITapGestureRecognizer?
     private var isRebuildingPages: Bool = false
@@ -769,6 +782,16 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
             }
             .store(in: &settingsCancellables)
 
+        settings.$autoHideToolbarInScrollMode
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] enabled in
+                if !enabled {
+                    self?.setScrollChromeHidden(false)
+                }
+            }
+            .store(in: &settingsCancellables)
+
         settings.$syncMode
             .dropFirst()
             .receive(on: DispatchQueue.main)
@@ -857,6 +880,10 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
                 self?.renderQueueCGDoc = nil
                 self?.coldDecodeCount = 0
             }
+            prefetchQueue.async { [weak self] in
+                self?.prefetchQueueCGDoc = nil
+                self?.prefetchColdDecodeCount = 0
+            }
             overviewThumbQueue.async { [weak self] in
                 self?.overviewThumbCGDoc = nil
                 self?.overviewThumbColdCount = 0
@@ -871,11 +898,16 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
             self?.renderQueueCGDoc = nil
             self?.coldDecodeCount = 0
         }
+        prefetchQueue.async { [weak self] in
+            self?.prefetchQueueCGDoc = nil
+            self?.prefetchColdDecodeCount = 0
+        }
         overviewThumbQueue.async { [weak self] in
             self?.overviewThumbCGDoc = nil
             self?.overviewThumbColdCount = 0
         }
         for pv in mountedPageViews.values {
+            pv.flushPendingInkBake()
             pv.clearZoomDetail()
         }
         for pv in reusablePagePool {
@@ -1111,7 +1143,7 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
             pagePillButton.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -12),
 
             toastPillLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            toastPillLabel.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
+            toastPillLabel.bottomAnchor.constraint(equalTo: pagePillButton.topAnchor, constant: -10),
             toastPillLabel.heightAnchor.constraint(equalToConstant: 28)
         ])
 
@@ -1253,11 +1285,46 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         handDoubleTap.delegate = self
         scrollView.addGestureRecognizer(handDoubleTap)
         handDoubleTapRecognizer = handDoubleTap
+
+        let handSingleTap = UITapGestureRecognizer(target: self, action: #selector(handleHandSingleTap(_:)))
+        handSingleTap.numberOfTouchesRequired = 1
+        handSingleTap.numberOfTapsRequired = 1
+        handSingleTap.cancelsTouchesInView = false
+        handSingleTap.delaysTouchesBegan = false
+        handSingleTap.delaysTouchesEnded = false
+        handSingleTap.require(toFail: handDoubleTap)
+        handSingleTap.delegate = self
+        scrollView.addGestureRecognizer(handSingleTap)
+        handSingleTapRecognizer = handSingleTap
+
+        // Natural iPadOS left-edge finger swipe to return to Library Home (strictly finger-only: never fires for Apple Pencil!)
+        #if !targetEnvironment(macCatalyst)
+        let edgeBack = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(handleLeftEdgeBackPan(_:)))
+        edgeBack.edges = .left
+        edgeBack.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        edgeBack.cancelsTouchesInView = false
+        edgeBack.delegate = self
+        view.addGestureRecognizer(edgeBack)
+        scrollView.panGestureRecognizer.require(toFail: edgeBack)
+        leftEdgeBackRecognizer = edgeBack
+        #endif
     }
 
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === leftEdgeBackRecognizer {
+            // Never trigger during Pencil drawing, text editing, or when zoomed in horizontally
+            guard activePageView == nil, !pencilRecognizer.isActivelyDrawing, activeTextEditor == nil else { return false }
+            if baseFitScale > 0 && scrollView.zoomScale > baseFitScale * 1.08 {
+                let minX = -scrollView.contentInset.left
+                if scrollView.contentOffset.x > minX + 4.0 { return false }
+            }
+            return onRequestReturnToLibrary != nil
+        }
         if gestureRecognizer === handDoubleTapRecognizer {
             return toolState.tool == .hand && activeTextEditor == nil
+        }
+        if gestureRecognizer === handSingleTapRecognizer {
+            return toolState.tool == .hand && activeTextEditor == nil && AppSettings.shared.autoHideToolbarInScrollMode
         }
         if gestureRecognizer === textTapRecognizer {
             return toolState.tool == .text || activeTextEditor != nil
@@ -1292,6 +1359,70 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
             let zoomRect = CGRect(x: tapPt.x - w * 0.5, y: tapPt.y - h * 0.5, width: w, height: h)
             scrollView.zoom(to: zoomRect, animated: true)
             Haptics.light()
+        }
+    }
+
+    @objc private func handleHandSingleTap(_ gr: UITapGestureRecognizer) {
+        guard gr.state == .ended,
+              toolState.tool == .hand,
+              activeTextEditor == nil,
+              AppSettings.shared.autoHideToolbarInScrollMode else { return }
+        let ptInView = gr.location(in: view)
+        // Ignore taps on the bottom page pill button
+        if pagePillButton.frame.insetBy(dx: -12, dy: -12).contains(ptInView) { return }
+        if toolState.hud.isScrollChromeHidden {
+            setScrollChromeHidden(false)
+        } else {
+            let minY = -scrollView.contentInset.top
+            if scrollView.contentOffset.y > minY + 24.0 {
+                setScrollChromeHidden(true)
+            }
+        }
+    }
+
+    @objc private func handleLeftEdgeBackPan(_ gr: UIScreenEdgePanGestureRecognizer) {
+        let tx = max(0, gr.translation(in: view).x)
+        let vx = gr.velocity(in: view).x
+        switch gr.state {
+        case .changed:
+            let shift = min(84.0, tx * 0.35)
+            view.transform = CGAffineTransform(translationX: shift, y: 0)
+        case .ended:
+            let shouldReturn = (tx > 72.0) || (vx > 420.0 && tx > 24.0)
+            UIView.animate(withDuration: 0.18, delay: 0, options: [.curveEaseOut]) {
+                self.view.transform = .identity
+            }
+            if shouldReturn {
+                Haptics.light()
+                onRequestReturnToLibrary?()
+            }
+        case .cancelled, .failed:
+            UIView.animate(withDuration: 0.16) {
+                self.view.transform = .identity
+            }
+        default:
+            break
+        }
+    }
+
+    func setScrollChromeHidden(_ hidden: Bool) {
+        let curY = scrollView.contentOffset.y
+        _ = scrollChrome.setHidden(hidden, currentY: curY)
+        if toolState.hud.isScrollChromeHidden != hidden {
+            toolState.hud.isScrollChromeHidden = hidden
+        }
+        onScrollChromeHiddenChanged?(hidden)
+    }
+
+    func updateTopChromeInset(_ inset: CGFloat) {
+        let clamped = max(0, inset)
+        guard abs(clamped - topChromeInset) > 0.5 else { return }
+        let wasAtTop = didInitialLayout && (scrollView.contentOffset.y <= -scrollView.contentInset.top + 8.0)
+        topChromeInset = clamped
+        centerContentIfNeeded()
+        if wasAtTop {
+            scrollView.contentOffset.y = -scrollView.contentInset.top
+            _ = scrollChrome.reset(currentY: scrollView.contentOffset.y, hidden: false)
         }
     }
 
@@ -1336,6 +1467,11 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
 
     func onToolChanged(to newTool: DrawingTool) {
         updateScrollPanTouchTypes()
+        if newTool != .hand {
+            setScrollChromeHidden(false)
+        } else {
+            _ = scrollChrome.reset(currentY: scrollView.contentOffset.y, hidden: toolState.hud.isScrollChromeHidden)
+        }
         if newTool != .lasso && lassoSelection != nil {
             clearLassoSelection(commitFirst: true)
         }
@@ -1354,9 +1490,19 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         let idx = max(0, min(pageFrames.count - 1, pageNumber - 1))
         guard idx >= 0, idx < pageFrames.count else { return }
         let zoom = max(0.1, scrollView.zoomScale)
-        let targetY = max(0, pageFrames[idx].minY * zoom - 16)
-        let maxY = max(0, scrollView.contentSize.height - scrollView.bounds.height + scrollView.contentInset.bottom)
-        scrollView.setContentOffset(CGPoint(x: scrollView.contentOffset.x, y: min(targetY, maxY)), animated: animated)
+        let minY = -scrollView.contentInset.top
+        let visibleTopPad: CGFloat = toolState.hud.isScrollChromeHidden ? 0 : topChromeInset
+        let targetY: CGFloat = (idx == 0)
+            ? minY
+            : max(minY, pageFrames[idx].minY * zoom - 16 - visibleTopPad)
+        let maxY = max(minY, scrollView.contentSize.height - scrollView.bounds.height + scrollView.contentInset.bottom)
+        let clampedY = min(targetY, maxY)
+        scrollView.setContentOffset(CGPoint(x: scrollView.contentOffset.x, y: clampedY), animated: animated)
+        if idx == 0 {
+            setScrollChromeHidden(false)
+        } else {
+            _ = scrollChrome.reset(currentY: clampedY, hidden: toolState.hud.isScrollChromeHidden)
+        }
         updateCurrentPageLabel()
         updateVisiblePages(forceSharp: true)
     }
@@ -1482,6 +1628,20 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
             renderQueueCGDoc = CGPDFDocument(pdfURL as CFURL)
         }
         return renderQueueCGDoc
+    }
+
+    private func acquirePrefetchQueueCGDoc(incrementColdDecode: Bool) -> CGPDFDocument? {
+        if incrementColdDecode {
+            prefetchColdDecodeCount += 1
+            if prefetchColdDecodeCount >= coldDecodeRecycleInterval {
+                prefetchQueueCGDoc = nil
+                prefetchColdDecodeCount = 0
+            }
+        }
+        if prefetchQueueCGDoc == nil {
+            prefetchQueueCGDoc = CGPDFDocument(pdfURL as CFURL)
+        }
+        return prefetchQueueCGDoc
     }
 
     private func pageCacheKey(for pageKey: String, mode: PDFReadingMode, quality: PDFRenderQuality) -> String {
@@ -1735,6 +1895,10 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         scrollView.showsHorizontalScrollIndicator = false
         centerContentIfNeeded()
         scrollView.contentOffset.x = -scrollView.contentInset.left
+        if scrollView.contentOffset.y < 1.0 && topChromeInset > 0 {
+            scrollView.contentOffset.y = -scrollView.contentInset.top
+        }
+        _ = scrollChrome.reset(currentY: scrollView.contentOffset.y, hidden: toolState.hud.isScrollChromeHidden)
     }
 
     private func centerContentIfNeeded() {
@@ -1742,8 +1906,9 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         let contentSize = scrollView.contentSize
         let insetX = max(0, (boundsSize.width - contentSize.width) * 0.5)
         let insetY = max(0, (boundsSize.height - contentSize.height) * 0.5)
-        let target = UIEdgeInsets(top: insetY, left: insetX, bottom: insetY, right: insetX)
-        if abs(scrollView.contentInset.left - target.left) > 0.5 || abs(scrollView.contentInset.top - target.top) > 0.5 {
+        let topInset = max(insetY, topChromeInset)
+        let target = UIEdgeInsets(top: topInset, left: insetX, bottom: insetY, right: insetX)
+        if abs(scrollView.contentInset.left - target.left) > 0.5 || abs(scrollView.contentInset.top - target.top) > 0.5 || abs(scrollView.contentInset.bottom - target.bottom) > 0.5 {
             scrollView.contentInset = target
         }
     }
@@ -1843,6 +2008,20 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         lastScrollSampleTime = now
         lastScrollOffsetY = curY
 
+        // Auto-hide toolbar in Scroll / Hand Mode (pure 5-float hysteresis, emits ONLY on state transition!)
+        if !scrollView.isZooming && !isSnappingZoom && activeTextEditor == nil {
+            let allowAutoHide = (toolState.tool == .hand) && AppSettings.shared.autoHideToolbarInScrollMode
+            let minY = -scrollView.contentInset.top
+            let maxY = max(minY, scrollView.contentSize.height - scrollView.bounds.height + scrollView.contentInset.bottom)
+            if scrollChrome.update(offsetY: curY, minY: minY, maxY: maxY, enabled: allowAutoHide) {
+                let hidden = scrollChrome.isHidden
+                if toolState.hud.isScrollChromeHidden != hidden {
+                    toolState.hud.isScrollChromeHidden = hidden
+                }
+                onScrollChromeHiddenChanged?(hidden)
+            }
+        }
+
         // 32pt Scroll-Delta Fast-Gate on Mac: skips ~75% of 60Hz delegate checks without affecting visual smoothness!
         #if targetEnvironment(macCatalyst)
         let minDelta: CGFloat = 32.0
@@ -1920,6 +2099,7 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
             self.lastProcessedScrollY = self.scrollView.contentOffset.y
             self.updateCurrentPageLabel(forceImmediate: true)
             self.updateVisiblePages(forceSharp: true)
+            PageRasterCache.shared.markIdleSurfacesVolatile()
         }
         scrollSettleTimer = timer
         timer.resume()
@@ -2129,8 +2309,10 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
                 let mode = currentReadingMode
                 let slot = pv.slot
                 let cacheKey = pageCacheKey(for: slot.key, mode: mode, quality: quality)
+                let isOffscreenPrefetch = !visRange.contains(targetIdx)
+                let targetQueue = isOffscreenPrefetch ? prefetchQueue : renderQueue
 
-                renderQueue.async { [weak self] in
+                targetQueue.async { [weak self] in
                     guard let self else { return }
                     self.renderWindowLock.lock()
                     let stillRelevant = (self.activeLayoutGenSnapshot == gen) && self.activeRenderWindow.contains(targetIdx)
@@ -2148,12 +2330,15 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
                     var outSurface: IOSurfaceRef? = nil
                     var outCGImage: CGImage? = nil
                     var outZoom: CGFloat = baseZoomForCache
+                    var shouldStoreAsync = false
 
                     if let cached = PageRasterCache.shared.lookupAndInflate(key: cacheKey) {
                         outSurface = cached.surface
                         outZoom = cached.zoomScale
                     } else {
-                        let cgDoc = self.acquireRenderQueueCGDoc(incrementColdDecode: true)
+                        let cgDoc = isOffscreenPrefetch
+                            ? self.acquirePrefetchQueueCGDoc(incrementColdDecode: true)
+                            : self.acquireRenderQueueCGDoc(incrementColdDecode: true)
                         if let surf = PageCanvasView.renderSlotSurface(
                             slot: slot,
                             cgPDFDoc: cgDoc,
@@ -2165,7 +2350,7 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
                             interpolation: interp
                         ) {
                             outSurface = surf
-                            PageRasterCache.shared.store(surface: surf, zoomScale: baseZoomForCache, key: cacheKey)
+                            shouldStoreAsync = true
                         } else {
                             outCGImage = PageCanvasView.renderSlotCGImage(
                                 slot: slot,
@@ -2184,7 +2369,14 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
                         guard self.layoutGeneration == gen else { return }
                         self.renderingKeys.remove(slot.key)
                         if let surf = outSurface {
-                            self.mountedPageViews[slot.key]?.applyRenderedSurface(surf, zoomScale: outZoom)
+                            if shouldStoreAsync {
+                                PageRasterCache.shared.storeAsync(surface: surf, zoomScale: outZoom, key: cacheKey)
+                            }
+                            if let mounted = self.mountedPageViews[slot.key] {
+                                mounted.applyRenderedSurface(surf, zoomScale: outZoom)
+                            } else {
+                                PageRasterCache.shared.recycleSurface(surf)
+                            }
                         } else if let cgImg = outCGImage {
                             self.mountedPageViews[slot.key]?.applyRenderedCGImage(cgImg, zoomScale: outZoom)
                         }
@@ -2880,6 +3072,7 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
     }
 
     private func openTextBoxEditor(for box: InkTextBox, original: InkTextBox?, on pv: PageCanvasView, pageFrame: CGRect) {
+        setScrollChromeHidden(false)
         commitActiveTextBox()
         clearLassoSelection(commitFirst: true)
 
@@ -3363,6 +3556,7 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         }
 
         if toolState.tool == .lasso {
+            pv.flushPendingInkBake()
             handleLassoBegan(touch, on: pv)
             return
         }
@@ -3382,6 +3576,7 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         }
 
         if toolState.tool == .eraser {
+            pv.flushPendingInkBake()
             activeErasePageKey = pv.pageKey
             activeEraseOriginals = []
             activeErasePieces = [:]
@@ -3397,6 +3592,7 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         activeSmoother = smoother
         activePoints = []
         activeVelPressure = 0.58
+        pv.beginLiveStroke()
 
         let coalesced = event?.coalescedTouches(for: touch) ?? [touch]
         for t in coalesced {
@@ -3536,11 +3732,13 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         }
         // Read-only, distance-clamped Touch Prediction (-16 to -24 ms visual latency, zero pressure state pollution!)
         var predictedPts: [InkPoint] = []
-        if snappedShape == nil, !(toolState.tool == .highlighter && toolState.hlStraight),
+        if snappedShape == nil,
+           !smoother.isTurningSharply,
+           !(toolState.tool == .highlighter && toolState.hlStraight),
            let anchor = activePoints.last,
            let preds = event?.predictedTouches(for: touch), !preds.isEmpty {
             predictedPts.reserveCapacity(min(2, preds.count))
-            let maxReach = 14.0 / max(0.5, scrollView.zoomScale)
+            let maxReach = 12.0 / max(0.5, scrollView.zoomScale)
             var lastPt = anchor
             for ptTouch in preds.prefix(2) {
                 let p = localPoint(of: ptTouch, in: pv, prev: lastPt, mutateState: false)
@@ -3719,9 +3917,9 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
             return
         }
 
-        // Dynamic zoom-scaled spacing (eliminates 240Hz sub-pixel micro-kinks & halves .ink.json bloat!)
+        // Dynamic zoom-scaled spacing (rich curve fidelity at every zoom while stripping sub-pixel digitizer chatter!)
         if let last = activePoints.last {
-            let minStep = max(0.32, 0.72 / max(0.5, scrollView.zoomScale))
+            let minStep = max(0.28, 0.56 / max(0.5, scrollView.zoomScale))
             if hypot(pt.x - last.x, pt.y - last.y) < minStep { return }
         }
         activePoints.append(pt)
@@ -3803,8 +4001,10 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
             }
         }
 
-        pv.clearLiveOverlay()
-        guard !activePoints.isEmpty else { return }
+        guard !activePoints.isEmpty else {
+            pv.clearLiveOverlay()
+            return
+        }
 
         let isHL = toolState.tool == .highlighter
         let isStraight = (isHL && toolState.hlStraight) || (snappedShape?.straight == true)
@@ -3824,7 +4024,7 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         var list = inkDoc.pages[pv.pageKey] ?? []
         list.append(stroke)
         inkDoc.pages[pv.pageKey] = list
-        pv.appendStroke(stroke)
+        pv.commitLiveStrokeAtomically(stroke, zoomScale: scrollView.zoomScale, clearLive: true)
 
         if let rawPts = rawPointsBeforeSnap, !rawPts.isEmpty, snappedShape != nil {
             let rawStroke = makeCommittedStroke(
@@ -3952,7 +4152,8 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
             tool: isHL ? "highlighter" : "pen",
             style: isHL ? "ball" : toolState.penStyle.rawValue,
             straight: isStraight,
-            isSmartShape: snappedShape != nil
+            isSmartShape: snappedShape != nil,
+            zoomScale: scrollView.zoomScale
         )
     }
 
@@ -4204,6 +4405,7 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         }
         // Shed all offscreen bitmaps, RAM LZ4 cache, volatile IOSurface pool, & CGPDF handles for jetsam immunity!
         evictOffscreenBitmaps(keepOnlyVisible: true)
+        PageRasterCache.shared.markIdleSurfacesVolatile()
     }
 
     private func handleReturnedToApp() {
@@ -4291,10 +4493,11 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         guard isTabActive,
               AppSettings.shared.syncMode == .smart,
               let sm = syncManager, sm.config.isConnected, sm.config.autoSync else { return }
-        // Check once cleanly on open / tab focus, then switch to adaptive idle checks (no constant polling!)
+        // Check once cleanly on open / tab focus (bypasses cooldown if Changes API flagged remote updates for this book!)
+        let hasPending = sm.hasPendingRemoteOrOfflineUpdate(for: relativePath)
         let recentlyChecked = lastDriveSyncCheckAt.map { Date().timeIntervalSince($0) < 60.0 } ?? false
-        if !recentlyChecked {
-            syncNowWithDrive(silent: true, forceFolderScan: true)
+        if hasPending || !recentlyChecked {
+            syncNowWithDrive(silent: true, forceFolderScan: false)
         }
         scheduleNextIdleCheck(stage: 0)
     }
@@ -4498,6 +4701,9 @@ struct PDFNotebookRepresentable: UIViewControllerRepresentable {
     let toolState: NotebookToolState
     let syncManager: DriveSyncManager
     let isActive: Bool
+    let topChromeInset: CGFloat
+    let onScrollChromeHiddenChanged: (Bool) -> Void
+    let onRequestReturnToLibrary: () -> Void
     let controllerBox: ControllerBox
 
     final class ControllerBox {
@@ -4512,12 +4718,18 @@ struct PDFNotebookRepresentable: UIViewControllerRepresentable {
             syncManager: syncManager,
             isActive: isActive
         )
+        vc.onScrollChromeHiddenChanged = onScrollChromeHiddenChanged
+        vc.onRequestReturnToLibrary = onRequestReturnToLibrary
+        vc.updateTopChromeInset(topChromeInset)
         controllerBox.vc = vc
         return vc
     }
 
     func updateUIViewController(_ uiViewController: PDFNotebookViewController, context: Context) {
         controllerBox.vc = uiViewController
+        uiViewController.onScrollChromeHiddenChanged = onScrollChromeHiddenChanged
+        uiViewController.onRequestReturnToLibrary = onRequestReturnToLibrary
+        uiViewController.updateTopChromeInset(topChromeInset)
         uiViewController.setTabActive(isActive)
     }
 }

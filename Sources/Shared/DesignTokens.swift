@@ -154,3 +154,101 @@ enum DesignTokens {
     static let skyFolderTop = Color(red: Double(skyFolderTopRGB.r), green: Double(skyFolderTopRGB.g), blue: Double(skyFolderTopRGB.b))
     #endif
 }
+
+
+/// Pure, zero-allocation scroll-direction hysteresis controller for auto-hiding toolbars in Scroll / Read mode.
+/// Shared across iPadOS (`PDFNotebookViewController`) and macOS (`MacZeroScrollCanvasView`):
+/// - Hides chrome after scrolling down past `hideThreshold` while away from Page 1's top edge.
+/// - Reveals immediately when scrolling back up past `showThreshold` or returning near the top of Page 1.
+/// - Ignores top and bottom rubber-band overscroll bounce so document bounds never trigger flicker.
+struct ScrollChromeHysteresis: Sendable {
+    var hideThreshold: CGFloat = 44.0
+    var showThreshold: CGFloat = 26.0
+    var topRevealZone: CGFloat = 28.0
+    var bottomBounceGuard: CGFloat = 12.0
+
+    private(set) var isHidden: Bool = false
+    private var lastY: CGFloat = 0
+    private var hasAnchor: Bool = false
+    private var accumulatedDelta: CGFloat = 0
+
+    @discardableResult
+    mutating func reset(currentY: CGFloat = 0, hidden: Bool = false) -> Bool {
+        let changed = (isHidden != hidden)
+        isHidden = hidden
+        lastY = currentY
+        hasAnchor = true
+        accumulatedDelta = 0
+        return changed
+    }
+
+    @discardableResult
+    mutating func setHidden(_ hidden: Bool, currentY: CGFloat) -> Bool {
+        let changed = (isHidden != hidden)
+        isHidden = hidden
+        lastY = currentY
+        hasAnchor = true
+        accumulatedDelta = 0
+        return changed
+    }
+
+    /// Processes a scroll offset update. Returns `true` ONLY on the single frame where `isHidden` transitions.
+    mutating func update(
+        offsetY: CGFloat,
+        minY: CGFloat,
+        maxY: CGFloat,
+        enabled: Bool
+    ) -> Bool {
+        guard enabled else {
+            return reset(currentY: offsetY, hidden: false)
+        }
+        guard (maxY - minY) > 80.0 else {
+            return reset(currentY: offsetY, hidden: false)
+        }
+        if !hasAnchor {
+            lastY = offsetY
+            hasAnchor = true
+            accumulatedDelta = 0
+            return false
+        }
+
+        // Always reveal near the top of Page 1
+        if offsetY <= minY + topRevealZone {
+            lastY = offsetY
+            accumulatedDelta = 0
+            if isHidden {
+                isHidden = false
+                return true
+            }
+            return false
+        }
+
+        // Ignore rubber-band bounce at the very bottom of the document
+        if offsetY >= maxY - bottomBounceGuard {
+            lastY = offsetY
+            accumulatedDelta = 0
+            return false
+        }
+
+        let dy = offsetY - lastY
+        lastY = offsetY
+        guard abs(dy) > 0.2 else { return false }
+
+        if (dy > 0 && accumulatedDelta < 0) || (dy < 0 && accumulatedDelta > 0) {
+            accumulatedDelta = 0
+        }
+        accumulatedDelta += dy
+
+        if !isHidden && accumulatedDelta >= hideThreshold {
+            isHidden = true
+            accumulatedDelta = 0
+            return true
+        }
+        if isHidden && accumulatedDelta <= -showThreshold {
+            isHidden = false
+            accumulatedDelta = 0
+            return true
+        }
+        return false
+    }
+}

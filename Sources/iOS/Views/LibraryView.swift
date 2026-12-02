@@ -59,6 +59,8 @@ struct LibraryView: View {
     @State private var displayMode: LibraryDisplayMode = .grid
     @State private var quickFilter: LibraryQuickFilter = .all
     @State private var currentFolder: String = ""
+    @State private var folderBackStack: [String] = []
+    @State private var folderForwardStack: [String] = []
     @State private var searchText: String = ""
 
     @State private var showImporter = false
@@ -279,7 +281,7 @@ struct LibraryView: View {
                                 ScrollView(.horizontal, showsIndicators: false) {
                                     HStack(spacing: 5) {
                                         Button {
-                                            withAnimation(.easeOut(duration: 0.18)) { currentFolder = "" }
+                                            navigateToFolder("")
                                             Haptics.selection()
                                         } label: {
                                             HStack(spacing: 4) {
@@ -297,7 +299,7 @@ struct LibraryView: View {
                                                 .font(.system(size: 10, weight: .semibold))
                                                 .foregroundColor(.secondary.opacity(0.7))
                                             Button(crumb.name) {
-                                                withAnimation(.easeOut(duration: 0.18)) { currentFolder = crumb.path }
+                                                navigateToFolder(crumb.path)
                                                 Haptics.selection()
                                             }
                                             .buttonStyle(.plain)
@@ -341,6 +343,20 @@ struct LibraryView: View {
                             }
                         }
                         .animation(.spring(response: 0.28, dampingFraction: 0.88), value: activeSection)
+                        .simultaneousGesture(
+                            DragGesture(minimumDistance: 28, coordinateSpace: .local)
+                                .onEnded { value in
+                                    let dx = value.translation.width
+                                    let dy = value.translation.height
+                                    // Strict horizontal dominance guard so vertical scrolling is never affected
+                                    guard abs(dx) > 64, abs(dx) > abs(dy) * 1.65 else { return }
+                                    if dx > 0 {
+                                        handleLibrarySwipeBack()
+                                    } else {
+                                        handleLibrarySwipeForward()
+                                    }
+                                }
+                        )
                     }
                 }
             }
@@ -363,6 +379,16 @@ struct LibraryView: View {
                 }
             }
         }
+        .background(
+            Group {
+                Button("") { handleLibrarySwipeBack() }
+                    .keyboardShortcut("[", modifiers: .command)
+                Button("") { handleLibrarySwipeForward() }
+                    .keyboardShortcut("]", modifiers: .command)
+            }
+            .opacity(0)
+            .allowsHitTesting(false)
+        )
         .sheet(isPresented: $showSyncSettings) {
             DriveSyncSettingsSheet(syncManager: syncManager, vault: vault)
                 .preferredColorScheme(settings.appTheme.preferredColorScheme)
@@ -480,6 +506,8 @@ struct LibraryView: View {
                     switch pickerMode {
                     case .folder:
                         currentFolder = ""
+                        folderBackStack.removeAll()
+                        folderForwardStack.removeAll()
                         vault.setVaultFolder(url)
                     case .openSinglePDF:
                         let scoped = url.startAccessingSecurityScopedResource()
@@ -511,6 +539,60 @@ struct LibraryView: View {
         }
     }
 
+    private func navigateToFolder(_ path: String) {
+        let norm = path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard norm != currentFolder else { return }
+        folderBackStack.append(currentFolder)
+        folderForwardStack.removeAll()
+        withAnimation(.easeOut(duration: 0.18)) {
+            currentFolder = norm
+        }
+    }
+
+    private func handleLibrarySwipeBack() {
+        if activeSection == .journals {
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                activeSection = .documents
+            }
+            Haptics.selection()
+            return
+        }
+        if let prev = folderBackStack.popLast() {
+            folderForwardStack.append(currentFolder)
+            withAnimation(.easeOut(duration: 0.18)) {
+                currentFolder = prev
+            }
+            Haptics.selection()
+        } else if !currentFolder.isEmpty {
+            folderForwardStack.append(currentFolder)
+            let parent = (currentFolder as NSString).deletingLastPathComponent
+            let normParent = (parent == "." || parent == "/") ? "" : parent
+            withAnimation(.easeOut(duration: 0.18)) {
+                currentFolder = normParent
+            }
+            Haptics.selection()
+        }
+    }
+
+    private func handleLibrarySwipeForward() {
+        if activeSection == .documents {
+            if let next = folderForwardStack.popLast() {
+                folderBackStack.append(currentFolder)
+                withAnimation(.easeOut(duration: 0.18)) {
+                    currentFolder = next
+                }
+                Haptics.selection()
+                return
+            }
+            if currentFolder.isEmpty && !isSearching {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                    activeSection = .journals
+                }
+                Haptics.selection()
+            }
+        }
+    }
+
     private var navigationHeaderTitle: String {
         if activeSection == .journals {
             return "Journals"
@@ -535,9 +617,7 @@ struct LibraryView: View {
                     GoodnotesFolderTile(
                         folder: folder,
                         onOpen: {
-                            withAnimation(.easeOut(duration: 0.18)) {
-                                currentFolder = folder.relativePath
-                            }
+                            navigateToFolder(folder.relativePath)
                             Haptics.selection()
                         },
                         onDelete: {
@@ -623,9 +703,7 @@ struct LibraryView: View {
                     ForEach(visibleFolders) { folder in
                         HStack(spacing: 12) {
                             Button {
-                                withAnimation(.easeOut(duration: 0.18)) {
-                                    currentFolder = folder.relativePath
-                                }
+                                navigateToFolder(folder.relativePath)
                                 Haptics.selection()
                             } label: {
                                 HStack(spacing: 12) {
@@ -647,9 +725,7 @@ struct LibraryView: View {
 
                             Menu {
                                 Button {
-                                    withAnimation(.easeOut(duration: 0.18)) {
-                                        currentFolder = folder.relativePath
-                                    }
+                                    navigateToFolder(folder.relativePath)
                                 } label: { Label("Open Folder", systemImage: "folder") }
                                 Divider()
                                 Button(role: .destructive) {

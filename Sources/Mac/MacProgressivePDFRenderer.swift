@@ -39,7 +39,7 @@ final class MacRenderedPageSurface {
     }
 }
 
-/// Ultra-low-energy macOS `CGPDFDocument` -> `IOSurface` rasterizer (v5.2.1):
+/// Ultra-low-energy macOS `CGPDFDocument` -> `IOSurface` rasterizer (v5.2.2):
 /// - **Single Serial `.background` Render Queue:** Never wakes 2 CPU cores concurrently -> prevents Intel Turbo Boost spikes
 ///   and stays strictly in the lowest `pmenergy` QoS billing tier (`0.72x`).
 /// - **Two-Tier Persistent SSD + 160-Page RAM LZ4 Cache:** Compresses evicted/rendered pages to ~80–250 KB LZ4 blobs in RAM
@@ -125,8 +125,22 @@ final class MacProgressivePDFRenderer {
     private let lz4DecodeLock = NSLock()
     private var lz4ReusableDecodeScratch: UnsafeMutableRawPointer? = nil
     private var diskWritesSincePrune = 0
+    private let diskIndexLock = NSLock()
+    private var knownDiskFiles: Set<String> = []
+    private var diskIndexLoaded: Bool = false
 
     private var inFlight: Set<CacheKey> = []
+
+    init() {
+        diskQueue.async { [weak self] in
+            guard let self else { return }
+            let files = (try? FileManager.default.contentsOfDirectory(atPath: Self.diskDirURL.path)) ?? []
+            self.diskIndexLock.lock()
+            self.knownDiskFiles.formUnion(files)
+            self.diskIndexLoaded = true
+            self.diskIndexLock.unlock()
+        }
+    }
 
     func configure(pdfURL: URL) {
         releaseAllSurfaces()
@@ -357,9 +371,7 @@ final class MacProgressivePDFRenderer {
 
         if persistToDisk && !fingerprint.isEmpty {
             let filename = key.diskFilename(docFingerprint: fingerprint)
-            diskQueue.async { [weak self] in
-                self?.writeEntryToDisk(entry, filename: filename)
-            }
+            writeEntryToDisk(entry, filename: filename)
         }
     }
 
@@ -406,6 +418,13 @@ final class MacProgressivePDFRenderer {
 
     // MARK: - Tier-2 Persistent SSD LZ4 Cache (Zero-Copy Slice Reads)
 
+    private func diskFileMightExist(_ filename: String) -> Bool {
+        diskIndexLock.lock()
+        let ok = !diskIndexLoaded || knownDiskFiles.contains(filename)
+        diskIndexLock.unlock()
+        return ok
+    }
+
     private func writeEntryToDisk(_ entry: CompressedSurfaceEntry, filename: String) {
         let url = Self.diskDirURL.appendingPathComponent(filename, isDirectory: false)
         var data = Data(capacity: Self.diskHeaderSize + entry.compressed.count)
@@ -416,16 +435,21 @@ final class MacProgressivePDFRenderer {
         Self.appendLE(&data, UInt32(entry.bytesPerRow))
         Self.appendLE(&data, UInt32(entry.rawByteCount))
         data.append(entry.compressed)
-        try? data.write(to: url, options: .atomic)
+        if (try? data.write(to: url, options: .atomic)) != nil {
+            diskIndexLock.lock()
+            knownDiskFiles.insert(filename)
+            diskIndexLock.unlock()
+        }
 
         diskWritesSincePrune += 1
-        if diskWritesSincePrune >= 16 {
+        if diskWritesSincePrune >= 24 {
             diskWritesSincePrune = 0
             pruneDiskCacheIfNeeded()
         }
     }
 
     private func readEntryFromDisk(filename: String, tier: MacRenderTier, expectedW: Int, expectedH: Int) -> CompressedSurfaceEntry? {
+        guard diskFileMightExist(filename) else { return nil }
         let url = Self.diskDirURL.appendingPathComponent(filename, isDirectory: false)
         guard let data = try? Data(contentsOf: url),
               data.count > Self.diskHeaderSize else { return nil }
@@ -466,10 +490,18 @@ final class MacProgressivePDFRenderer {
         guard total > Self.diskBudgetBytes else { return }
         let target = Int64(Double(Self.diskBudgetBytes) * 0.80)
         entries.sort { $0.mtime < $1.mtime }
+        var removedNames: [String] = []
         for e in entries {
-            try? fm.removeItem(at: e.url)
+            if (try? fm.removeItem(at: e.url)) != nil {
+                removedNames.append(e.url.lastPathComponent)
+            }
             total -= e.size
             if total <= target { break }
+        }
+        if !removedNames.isEmpty {
+            diskIndexLock.lock()
+            for name in removedNames { knownDiskFiles.remove(name) }
+            diskIndexLock.unlock()
         }
     }
 
@@ -565,7 +597,8 @@ final class MacProgressivePDFRenderer {
                     }
                 }
                 wasColdRender = true
-                return self.renderIntoIOSurfaceSync(
+                let tCold0 = CACurrentMediaTime()
+                let res = self.renderIntoIOSurfaceSync(
                     tier: tier,
                     slot: slot,
                     isHobonichi: isHobonichi,
@@ -577,6 +610,15 @@ final class MacProgressivePDFRenderer {
                     paperMode: paperMode,
                     colorSpace: colorSpace
                 )
+                // Kaby Lake Turbo-Boost Guard: brief yield after heavy cold CGPDFPage decodes (>14ms) keeps CPU in low-voltage P-states!
+                let coldMs = (CACurrentMediaTime() - tCold0) * 1000.0
+                if coldMs > 14.0 {
+                    let cdMs = PowerGovernor.shared.budget.coldDecodeCooldownMs
+                    if cdMs > 0 {
+                        Thread.sleep(forTimeInterval: Double(cdMs) / 1000.0)
+                    }
+                }
+                return res
             }
 
             var evictedToCompress: [(CacheKey, MacRenderedPageSurface)] = []
@@ -616,12 +658,21 @@ final class MacProgressivePDFRenderer {
                 }
             }
 
-            // Persist cold-rendered Retina pages & evicted pages into Two-Tier LZ4 RAM + SSD cache
-            if stillValid, wasColdRender, !isHobonichi, tier == .retina, let surfaceObj = rendered {
-                self.compressAndStoreLZ4(key: key, surfaceObj: surfaceObj, fingerprint: fp, persistToDisk: true)
+            // Offload LZ4 compression + SSD persistence asynchronously onto `.background` diskQueue for BOTH cold Draft & Retina
+            // so `renderQueue` NEVER stalls on LZ4 encode AND revisiting ANY scrolled page costs 0% PDF decode CPU!
+            if stillValid, wasColdRender, !isHobonichi, let surfaceObj = rendered {
+                self.diskQueue.async { [weak self] in
+                    self?.compressAndStoreLZ4(key: key, surfaceObj: surfaceObj, fingerprint: fp, persistToDisk: true)
+                }
             }
-            for (evKey, evSurf) in evictedToCompress {
-                self.compressAndStoreLZ4(key: evKey, surfaceObj: evSurf, fingerprint: fp, persistToDisk: !isHobonichi)
+            if !evictedToCompress.isEmpty {
+                let batch = evictedToCompress
+                self.diskQueue.async { [weak self] in
+                    guard let self else { return }
+                    for (evKey, evSurf) in batch {
+                        self.compressAndStoreLZ4(key: evKey, surfaceObj: evSurf, fingerprint: fp, persistToDisk: !isHobonichi)
+                    }
+                }
             }
         }
     }
@@ -668,8 +719,7 @@ final class MacProgressivePDFRenderer {
         }
 
         let fullRect = CGRect(x: 0, y: 0, width: pixelW, height: pixelH)
-        ctx.setFillColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
-        ctx.fill(fullRect)
+        memset(baseAddr, 0xFF, bytesPerRow * pixelH)
 
         ctx.setShouldAntialias(true)
         ctx.setAllowsAntialiasing(true)
@@ -720,7 +770,6 @@ final class MacProgressivePDFRenderer {
             ctx.restoreGState()
         }
 
-        ctx.flush()
         IOSurfaceUnlock(surface, [], nil)
 
         return MacRenderedPageSurface(
@@ -804,8 +853,7 @@ final class MacProgressivePDFRenderer {
                 }
 
                 let fullRect = CGRect(x: 0, y: 0, width: pw, height: ph)
-                ctx.setFillColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
-                ctx.fill(fullRect)
+                memset(baseAddr, 0xFF, bytesPerRow * ph)
                 ctx.setShouldAntialias(true)
                 ctx.setAllowsAntialiasing(true)
                 ctx.setAllowsFontSmoothing(false)
@@ -855,7 +903,6 @@ final class MacProgressivePDFRenderer {
                     ctx.restoreGState()
                 }
 
-                ctx.flush()
                 IOSurfaceUnlock(surface, [], nil)
 
                 return MacRenderedPageSurface(

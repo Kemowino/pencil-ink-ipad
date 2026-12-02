@@ -15,13 +15,17 @@ enum MacSyncMode: String, CaseIterable {
 
 enum MacToolMode: Int, CaseIterable {
     case read = 0
-    case highlighter = 1
-    case textBox = 2
+    case pen = 1
+    case highlighter = 2
+    case eraser = 3
+    case textBox = 4
 
     var title: String {
         switch self {
         case .read: return "Read"
+        case .pen: return "Pen"
         case .highlighter: return "Highlight"
+        case .eraser: return "Eraser"
         case .textBox: return "Text Box"
         }
     }
@@ -76,6 +80,7 @@ extension Notification.Name {
     static let macToolPrefsDidChange = Notification.Name("pencilink.mac.toolPrefsDidChange")
     static let macRenderQualityDidChange = Notification.Name("pencilink.mac.renderQualityDidChange")
     static let macPaperModeDidChange = Notification.Name("pencilink.mac.paperModeDidChange")
+    static let macAutoHideChromeDidChange = Notification.Name("pencilink.mac.autoHideChromeDidChange")
 }
 
 /// Ultra-lean UserDefaults preferences for Intel macOS (zero SwiftUI / Combine overhead on scroll!).
@@ -110,12 +115,52 @@ final class MacPreferences {
         }
     }
 
+    var autoHideChromeInReadMode: Bool = true {
+        didSet {
+            if autoHideChromeInReadMode != oldValue {
+                schedulePersist()
+                NotificationCenter.default.post(name: .macAutoHideChromeDidChange, object: nil)
+            }
+        }
+    }
+
     var libraryDisplayMode: MacLibraryDisplayMode = .grid {
         didSet { if libraryDisplayMode != oldValue { schedulePersist() } }
     }
 
     var librarySortMode: MacLibrarySortMode = .date {
         didSet { if librarySortMode != oldValue { schedulePersist() } }
+    }
+
+    // Pen defaults (matching iPadOS Studio Craft palette)
+    var penColors: [String] = ["#1c1c1e", "#007aff", "#ff3b30", "#2f855a", "#af52de"] {
+        didSet { schedulePersist(); notifyTools() }
+    }
+    var penColorIndex: Int = 0 {
+        didSet { schedulePersist(); notifyTools() }
+    }
+    var penSizes: [Double] = [1.8, 3.0, 5.2] {
+        didSet { schedulePersist(); notifyTools() }
+    }
+    var penSizeIndex: Int = 1 {
+        didSet { schedulePersist(); notifyTools() }
+    }
+    var penStyle: String = "ball" { // "ball" | "fountain"
+        didSet { schedulePersist(); notifyTools() }
+    }
+
+    // Eraser defaults
+    var eraserMode: String = "stroke" { // "stroke" | "pixel"
+        didSet { schedulePersist(); notifyTools() }
+    }
+    var eraserSizes: [Double] = [8.0, 15.0, 26.0] {
+        didSet { schedulePersist(); notifyTools() }
+    }
+    var eraserSizeIndex: Int = 1 {
+        didSet { schedulePersist(); notifyTools() }
+    }
+    var eraseHlOnly: Bool = false {
+        didSet { schedulePersist(); notifyTools() }
     }
 
     // Highlighter defaults (exact same palette harmony as iPadOS)
@@ -155,6 +200,21 @@ final class MacPreferences {
         didSet { schedulePersist(); notifyTools() }
     }
 
+    var activePenColorHex: String {
+        guard !penColors.isEmpty else { return "#1c1c1e" }
+        return penColors[max(0, min(penColors.count - 1, penColorIndex))]
+    }
+
+    var activePenSize: Double {
+        guard !penSizes.isEmpty else { return 3.0 }
+        return penSizes[max(0, min(penSizes.count - 1, penSizeIndex))]
+    }
+
+    var activeEraserRadius: Double {
+        guard !eraserSizes.isEmpty else { return 15.0 }
+        return eraserSizes[max(0, min(eraserSizes.count - 1, eraserSizeIndex))]
+    }
+
     var activeHlColorHex: String {
         guard !hlColors.isEmpty else { return "#ffde59" }
         return hlColors[max(0, min(hlColors.count - 1, hlColorIndex))]
@@ -174,8 +234,18 @@ final class MacPreferences {
         var syncMode: String?
         var highQualityImages: Bool?
         var paperMode: String?
+        var autoHideChromeInReadMode: Bool?
         var libraryDisplayMode: String?
         var librarySortMode: String?
+        var penColors: [String]?
+        var penColorIndex: Int?
+        var penSizes: [Double]?
+        var penSizeIndex: Int?
+        var penStyle: String?
+        var eraserMode: String?
+        var eraserSizes: [Double]?
+        var eraserSizeIndex: Int?
+        var eraseHlOnly: Bool?
         var hlColors: [String]?
         var hlColorIndex: Int?
         var hlSizes: [Double]?
@@ -210,8 +280,18 @@ final class MacPreferences {
         if let v = s.syncMode, let m = MacSyncMode(rawValue: v) { syncMode = m }
         if let hq = s.highQualityImages { highQualityImages = hq }
         if let pm = s.paperMode, let parsed = MacPaperMode(rawValue: pm) { paperMode = parsed }
+        if let ah = s.autoHideChromeInReadMode { autoHideChromeInReadMode = ah }
         if let dm = s.libraryDisplayMode, let parsed = MacLibraryDisplayMode(rawValue: dm) { libraryDisplayMode = parsed }
         if let sm = s.librarySortMode, let parsed = MacLibrarySortMode(rawValue: sm) { librarySortMode = parsed }
+        if let c = s.penColors, !c.isEmpty { penColors = c }
+        if let i = s.penColorIndex { penColorIndex = max(0, min(penColors.count - 1, i)) }
+        if let sz = s.penSizes, sz.count == 3 { penSizes = sz }
+        if let i = s.penSizeIndex { penSizeIndex = max(0, min(2, i)) }
+        if let ps = s.penStyle, ["ball", "fountain"].contains(ps) { penStyle = ps }
+        if let em = s.eraserMode, ["stroke", "pixel"].contains(em) { eraserMode = em }
+        if let es = s.eraserSizes, es.count == 3 { eraserSizes = es }
+        if let ei = s.eraserSizeIndex { eraserSizeIndex = max(0, min(2, ei)) }
+        if let eh = s.eraseHlOnly { eraseHlOnly = eh }
         if let c = s.hlColors, !c.isEmpty { hlColors = c }
         if let i = s.hlColorIndex { hlColorIndex = max(0, min(hlColors.count - 1, i)) }
         if let sz = s.hlSizes, sz.count == 3 { hlSizes = sz }
@@ -244,8 +324,18 @@ final class MacPreferences {
             syncMode: syncMode.rawValue,
             highQualityImages: highQualityImages,
             paperMode: paperMode.rawValue,
+            autoHideChromeInReadMode: autoHideChromeInReadMode,
             libraryDisplayMode: libraryDisplayMode.rawValue,
             librarySortMode: librarySortMode.rawValue,
+            penColors: penColors,
+            penColorIndex: penColorIndex,
+            penSizes: penSizes,
+            penSizeIndex: penSizeIndex,
+            penStyle: penStyle,
+            eraserMode: eraserMode,
+            eraserSizes: eraserSizes,
+            eraserSizeIndex: eraserSizeIndex,
+            eraseHlOnly: eraseHlOnly,
             hlColors: hlColors,
             hlColorIndex: hlColorIndex,
             hlSizes: hlSizes,

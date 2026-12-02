@@ -49,6 +49,7 @@ final class MacIOSurfacePool {
         let surface: IOSurfaceRef
         let byteSize: UInt64
         let recycledAt: CFTimeInterval
+        var isVolatile: Bool
     }
 
     private let lock = NSLock()
@@ -103,13 +104,16 @@ final class MacIOSurfacePool {
                 let cand = list[i]
                 if cand.key == key && (now - cand.recycledAt) >= reuseCooldownSec && !IOSurfaceIsInUse(cand.surface) {
                     list.remove(at: i)
-                    var oldState: UInt32 = 0
-                    let kr = IOSurfaceSetPurgeable(cand.surface, UInt32(0) /* kIOSurfacePurgeableNonVolatile */, &oldState)
-                    if kr == KERN_SUCCESS && oldState != UInt32(2) /* kIOSurfacePurgeableEmpty */ {
-                        return cand.surface
+                    if cand.isVolatile {
+                        var oldState: UInt32 = 0
+                        let kr = IOSurfaceSetPurgeable(cand.surface, UInt32(0) /* kIOSurfacePurgeableNonVolatile */, &oldState)
+                        if kr == KERN_SUCCESS && oldState != UInt32(2) /* kIOSurfacePurgeableEmpty */ {
+                            return cand.surface
+                        }
+                        // Kernel reclaimed idle backing pages under pressure -> discard & continue checking
+                        continue
                     }
-                    // Kernel reclaimed idle backing pages under pressure -> discard & continue checking
-                    continue
+                    return cand.surface
                 }
                 i += 1
             }
@@ -157,10 +161,9 @@ final class MacIOSurfacePool {
     }
 
     /// Returns a previously acquired `IOSurface` to the tail of the FIFO ring buffer with a cool-down timestamp.
+    /// Keeps hot cycling surfaces `NonVolatile` during active scroll (0 Mach traps/page); `markIdleSurfacesVolatile()`
+    /// marks all resting surfaces `kIOSurfacePurgeableVolatile` once scrolling settles or the window occludes.
     func recycle(_ surface: IOSurfaceRef, tier: MacRenderTier, colorSpaceName: String) {
-        // Mark idle pooled surface volatile so macOS can instantaneously reclaim unused VRAM/RAM under memory pressure!
-        var prevState: UInt32 = 0
-        IOSurfaceSetPurgeable(surface, UInt32(1) /* kIOSurfacePurgeableVolatile */, &prevState)
         let width = IOSurfaceGetWidth(surface)
         let height = IOSurfaceGetHeight(surface)
         let bpr = IOSurfaceGetBytesPerRow(surface)
@@ -168,7 +171,8 @@ final class MacIOSurfacePool {
             key: SurfaceKey(width: width, height: height, colorSpaceName: colorSpaceName),
             surface: surface,
             byteSize: UInt64(bpr * height),
-            recycledAt: CACurrentMediaTime()
+            recycledAt: CACurrentMediaTime(),
+            isVolatile: false
         )
 
         lock.lock()
@@ -183,6 +187,22 @@ final class MacIOSurfacePool {
             while retinaPool.count > maxRetinaSurfaces {
                 retinaPool.removeFirst()
             }
+        }
+        lock.unlock()
+    }
+
+    /// Marks all resting pooled surfaces `kIOSurfacePurgeableVolatile` once scrolling settles or the window hides
+    /// so macOS can reclaim idle VRAM/RAM instantly with zero active-scroll syscall overhead!
+    func markIdleSurfacesVolatile() {
+        lock.lock()
+        var prevState: UInt32 = 0
+        for i in draftPool.indices where !draftPool[i].isVolatile {
+            IOSurfaceSetPurgeable(draftPool[i].surface, UInt32(1) /* kIOSurfacePurgeableVolatile */, &prevState)
+            draftPool[i].isVolatile = true
+        }
+        for i in retinaPool.indices where !retinaPool[i].isVolatile {
+            IOSurfaceSetPurgeable(retinaPool[i].surface, UInt32(1) /* kIOSurfacePurgeableVolatile */, &prevState)
+            retinaPool[i].isVolatile = true
         }
         lock.unlock()
     }

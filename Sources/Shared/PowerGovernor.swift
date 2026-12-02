@@ -25,6 +25,8 @@ final class PowerGovernor {
         let syncIntervalMultiplier: Double
         /// Maximum target FPS for hardware-VSync display links during scrolling.
         let maxScrollFPS: Float
+        /// Adaptive inter-page cooldown (ms) between consecutive heavy cold PDF decodes to prevent Intel Turbo Boost spikes.
+        let coldDecodeCooldownMs: Int
 
         var profileLabel: String {
             if thermalState == .critical { return "Thermal Critical" }
@@ -99,7 +101,8 @@ final class PowerGovernor {
                 allowOffscreenPrefetch: false,
                 allowZoomCropUpgrades: false,
                 syncIntervalMultiplier: 3.5,
-                maxScrollFPS: 30
+                maxScrollFPS: 30,
+                coldDecodeCooldownMs: 55
             )
         case .serious:
             return Budget(
@@ -109,7 +112,8 @@ final class PowerGovernor {
                 allowOffscreenPrefetch: false,
                 allowZoomCropUpgrades: false,
                 syncIntervalMultiplier: 3.0,
-                maxScrollFPS: 45
+                maxScrollFPS: 45,
+                coldDecodeCooldownMs: 32
             )
         case .fair:
             return Budget(
@@ -119,7 +123,8 @@ final class PowerGovernor {
                 allowOffscreenPrefetch: false,
                 allowZoomCropUpgrades: true,
                 syncIntervalMultiplier: lowPower ? 2.5 : 1.75,
-                maxScrollFPS: 60
+                maxScrollFPS: 60,
+                coldDecodeCooldownMs: lowPower ? 24 : 18
             )
         default:
             if lowPower {
@@ -130,7 +135,8 @@ final class PowerGovernor {
                     allowOffscreenPrefetch: false,
                     allowZoomCropUpgrades: true,
                     syncIntervalMultiplier: 2.0,
-                    maxScrollFPS: 60
+                    maxScrollFPS: 60,
+                    coldDecodeCooldownMs: 20
                 )
             }
             return Budget(
@@ -140,7 +146,8 @@ final class PowerGovernor {
                 allowOffscreenPrefetch: true,
                 allowZoomCropUpgrades: true,
                 syncIntervalMultiplier: 1.0,
-                maxScrollFPS: 120
+                maxScrollFPS: 120,
+                coldDecodeCooldownMs: 8
             )
         }
     }

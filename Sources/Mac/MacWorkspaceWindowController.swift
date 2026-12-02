@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 
 private extension NSToolbarItem.Identifier {
     static let sidebarToggle = NSToolbarItem.Identifier("pencilink.v4.sidebarToggle")
+    static let undoRedo = NSToolbarItem.Identifier("pencilink.v5.undoRedo")
     static let bookmark = NSToolbarItem.Identifier("pencilink.v4.bookmark")
     static let toolMode = NSToolbarItem.Identifier("pencilink.v4.toolMode")
     static let pageIndicator = NSToolbarItem.Identifier("pencilink.v4.pageIndicator")
@@ -292,10 +293,12 @@ final class MacWorkspaceWindowController: NSWindowController,
     private let sidebarVC = MacSidebarViewController()
     private let optionsBar = MacToolOptionsBar()
     private var optionsBarHeightConstraint: NSLayoutConstraint?
+    private var isTabStripAutoHidden: Bool = false
     let canvasView = MacZeroScrollCanvasView()
 
     // Toolbar controls
     private let sidebarToggleBtn = NSButton()
+    private let undoRedoSegment = NSSegmentedControl()
     private let modeSegment = NSSegmentedControl()
     private let bookmarkButton = NSButton()
     private let pageField = NSTextField()
@@ -316,6 +319,17 @@ final class MacWorkspaceWindowController: NSWindowController,
     private var activeHighlightOverlay: MacPageOverlayView?
     private var activeHighlightStart: CGPoint?
     private var activeHighlightPoints: [InkPoint] = []
+    private var activePenSlot: PageSlot?
+    private var activePenOverlay: MacPageOverlayView?
+    private var activePenStart: CGPoint?
+    private var activePenSmoother: OneEuroSmoother?
+    private var activePenLastRaw: InkPoint?
+    private var activePenVelPressure: CGFloat = 0.62
+    private var activePenPoints: [InkPoint] = []
+    private var activeErasePageKey: String?
+    private var activeEraseOriginals: [InkStroke] = []
+    private var activeErasePieces: [String: InkStroke] = [:]
+    private var activeEraseLastPt: CGPoint?
     private var activeTextEditor: MacInlineTextBoxView?
 
     private var saveWorkItem: DispatchWorkItem?
@@ -424,14 +438,24 @@ final class MacWorkspaceWindowController: NSWindowController,
 
         contentHost.translatesAutoresizingMaskIntoConstraints = false
 
-        rootView.addSubview(tabStripContainer)
+        rootView.wantsLayer = true
+        rootView.layer?.masksToBounds = true
+        // Mount contentHost full-bleed underneath tabStripContainer so auto-hiding the tab bar
+        // uses a pure GPU CALayer slide with ZERO canvas resize or relayout!
         rootView.addSubview(contentHost)
+        rootView.addSubview(tabStripContainer)
+        tabStripContainer.layer?.zPosition = 200
 
         NSLayoutConstraint.activate([
             rootView.topAnchor.constraint(equalTo: contentView.topAnchor),
             rootView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
             rootView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
             rootView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
+
+            contentHost.topAnchor.constraint(equalTo: rootView.topAnchor),
+            contentHost.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
+            contentHost.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
+            contentHost.bottomAnchor.constraint(equalTo: rootView.bottomAnchor),
 
             tabStripContainer.topAnchor.constraint(equalTo: rootView.topAnchor),
             tabStripContainer.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
@@ -445,12 +469,7 @@ final class MacWorkspaceWindowController: NSWindowController,
 
             tabBottomLine.leadingAnchor.constraint(equalTo: tabStripContainer.leadingAnchor),
             tabBottomLine.trailingAnchor.constraint(equalTo: tabStripContainer.trailingAnchor),
-            tabBottomLine.bottomAnchor.constraint(equalTo: tabStripContainer.bottomAnchor),
-
-            contentHost.topAnchor.constraint(equalTo: tabStripContainer.bottomAnchor),
-            contentHost.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
-            contentHost.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
-            contentHost.bottomAnchor.constraint(equalTo: rootView.bottomAnchor)
+            tabBottomLine.bottomAnchor.constraint(equalTo: tabStripContainer.bottomAnchor)
         ])
 
         // Build Reusable Reader Split View (Sidebar + Options Bar + MacZeroScrollCanvasView)
@@ -474,22 +493,26 @@ final class MacWorkspaceWindowController: NSWindowController,
         canvasHostView.addSubview(optionsBar)
 
         canvasView.translatesAutoresizingMaskIntoConstraints = false
+        canvasView.topChromeInset = 38
         canvasView.canvasDelegate = self
         canvasHostView.addSubview(canvasView)
+        // Ensure optionsBar renders above canvasView (below the 38pt tab strip when Highlight/Text is active)
+        optionsBar.removeFromSuperview()
+        canvasHostView.addSubview(optionsBar)
 
         let barH = optionsBar.heightAnchor.constraint(equalToConstant: 0)
         optionsBarHeightConstraint = barH
 
         NSLayoutConstraint.activate([
-            optionsBar.topAnchor.constraint(equalTo: canvasHostView.topAnchor),
-            optionsBar.leadingAnchor.constraint(equalTo: canvasHostView.leadingAnchor),
-            optionsBar.trailingAnchor.constraint(equalTo: canvasHostView.trailingAnchor),
-            barH,
-
-            canvasView.topAnchor.constraint(equalTo: optionsBar.bottomAnchor),
+            canvasView.topAnchor.constraint(equalTo: canvasHostView.topAnchor),
             canvasView.leadingAnchor.constraint(equalTo: canvasHostView.leadingAnchor),
             canvasView.trailingAnchor.constraint(equalTo: canvasHostView.trailingAnchor),
-            canvasView.bottomAnchor.constraint(equalTo: canvasHostView.bottomAnchor)
+            canvasView.bottomAnchor.constraint(equalTo: canvasHostView.bottomAnchor),
+
+            optionsBar.topAnchor.constraint(equalTo: canvasHostView.topAnchor, constant: 38),
+            optionsBar.leadingAnchor.constraint(equalTo: canvasHostView.leadingAnchor),
+            optionsBar.trailingAnchor.constraint(equalTo: canvasHostView.trailingAnchor),
+            barH
         ])
 
         canvasHostVC.view = canvasHostView
@@ -545,6 +568,12 @@ final class MacWorkspaceWindowController: NSWindowController,
             self,
             selector: #selector(handlePaperModeChanged),
             name: .macPaperModeDidChange,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleAutoHideChromePrefChanged),
+            name: .macAutoHideChromeDidChange,
             object: nil
         )
         syncManager.$statusText
@@ -611,6 +640,47 @@ final class MacWorkspaceWindowController: NSWindowController,
         updatePaperModeButtonIcon()
         if activeReaderSession != nil {
             canvasView.applyPaperMode(mode)
+        }
+    }
+
+    @objc private func handleAutoHideChromePrefChanged() {
+        if !MacPreferences.shared.autoHideChromeInReadMode {
+            canvasView.resetAutoHideChrome(hidden: false)
+            setTabStripAutoHidden(false, animated: true)
+        }
+    }
+
+    private func setTabStripAutoHidden(_ hidden: Bool, animated: Bool) {
+        let effective = hidden && (activeReaderSession != nil) && (canvasView.toolMode == .read)
+        guard isTabStripAutoHidden != effective || (!effective && tabStripContainer.isHidden) else { return }
+        isTabStripAutoHidden = effective
+        // Pure GPU CALayer slide in AppKit bottom-left coordinates (+38 moves up off top edge -> 0 canvas resize!)
+        let targetTransform = effective ? CATransform3DMakeTranslation(0, 38, 0) : CATransform3DIdentity
+        let targetAlpha: CGFloat = effective ? 0.0 : 1.0
+        if !effective {
+            tabStripContainer.isHidden = false
+        }
+        if animated {
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.20
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                tabStripContainer.animator().alphaValue = targetAlpha
+                tabStripContainer.layer?.transform = targetTransform
+            }, completionHandler: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if self.isTabStripAutoHidden {
+                        self.tabStripContainer.isHidden = true
+                    }
+                }
+            })
+        } else {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            tabStripContainer.layer?.transform = targetTransform
+            tabStripContainer.alphaValue = targetAlpha
+            tabStripContainer.isHidden = effective
+            CATransaction.commit()
         }
     }
 
@@ -797,8 +867,9 @@ final class MacWorkspaceWindowController: NSWindowController,
             let libView = libraryVC.view
             libView.translatesAutoresizingMaskIntoConstraints = false
             contentHost.addSubview(libView)
+            setTabStripAutoHidden(false, animated: false)
             NSLayoutConstraint.activate([
-                libView.topAnchor.constraint(equalTo: contentHost.topAnchor),
+                libView.topAnchor.constraint(equalTo: contentHost.topAnchor, constant: 38),
                 libView.leadingAnchor.constraint(equalTo: contentHost.leadingAnchor),
                 libView.trailingAnchor.constraint(equalTo: contentHost.trailingAnchor),
                 libView.bottomAnchor.constraint(equalTo: contentHost.bottomAnchor)
@@ -818,6 +889,7 @@ final class MacWorkspaceWindowController: NSWindowController,
                 splitView.bottomAnchor.constraint(equalTo: contentHost.bottomAnchor)
             ])
 
+            setTabStripAutoHidden(false, animated: false)
             window?.title = target.title
             updateReaderToolbarState(isReader: true)
             activateReaderSession(target)
@@ -965,6 +1037,13 @@ final class MacWorkspaceWindowController: NSWindowController,
         closeTab(id: tabs[sender.tag].id)
     }
 
+    private func syncUndoRedoToolbarState() {
+        let isReader = (activeReaderSession != nil)
+        undoRedoSegment.isEnabled = isReader
+        undoRedoSegment.setEnabled(isReader && canUndoDocument, forSegment: 0)
+        undoRedoSegment.setEnabled(isReader && canRedoDocument, forSegment: 1)
+    }
+
     private func updateReaderToolbarState(isReader: Bool) {
         sidebarToggleBtn.isEnabled = isReader
         bookmarkButton.isEnabled = isReader
@@ -972,6 +1051,7 @@ final class MacWorkspaceWindowController: NSWindowController,
         pageField.isEnabled = isReader
         zoomSegment.isEnabled = isReader
         paperModeButton.isEnabled = isReader
+        syncUndoRedoToolbarState()
         if !isReader {
             pageField.stringValue = "—"
             bookmarkButton.image = Self.iconBookmark
@@ -1202,6 +1282,10 @@ final class MacWorkspaceWindowController: NSWindowController,
         }
     }
 
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, didChangeAutoHideChrome hidden: Bool) {
+        setTabStripAutoHidden(hidden, animated: true)
+    }
+
     func zeroCanvasDidClickOutsideTextBox(_ view: MacZeroScrollCanvasView) {
         if activeTextEditor != nil {
             commitActiveTextBox()
@@ -1273,6 +1357,278 @@ final class MacWorkspaceWindowController: NSWindowController,
             pushUndo(.strokes(entries: [(pageKey: slot.key, added: added, removed: [])]), on: session)
             scheduleSave(for: session)
         }
+    }
+
+    // MARK: - Native macOS Pen Tool (OneEuroSmoother + Velocity Pressure + Shift Straight Line)
+
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, didBeginPenAt pagePoint: CGPoint, pageIndex: Int, overlay: MacPageOverlayView) {
+        guard let session = activeReaderSession, let res = session.virtualResult,
+              pageIndex >= 0, pageIndex < res.slots.count else { return }
+        cancelIdleCheckTimer()
+        syncManager.cancelScheduledSync(for: session.relativePath)
+        activePenSlot = res.slots[pageIndex]
+        activePenOverlay = overlay
+        activePenStart = pagePoint
+        let smoother = OneEuroSmoother(scale: max(0.5, canvasView.scaleFactor), level: 3)
+        activePenSmoother = smoother
+        activePenVelPressure = 0.62
+        let now = CACurrentMediaTime()
+        let raw = InkPoint(x: pagePoint.x, y: pagePoint.y, p: 0.62, t: now)
+        activePenLastRaw = raw
+        let filtered = smoother.filter(raw)
+        activePenPoints = [filtered]
+        overlay.updateLiveStroke(
+            points: activePenPoints,
+            colorHex: MacPreferences.shared.activePenColorHex,
+            size: CGFloat(MacPreferences.shared.activePenSize),
+            tool: "pen",
+            style: MacPreferences.shared.penStyle,
+            straight: false
+        )
+    }
+
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, didDragPenTo pagePoint: CGPoint, pageIndex: Int, shiftHeld: Bool) {
+        guard let overlay = activePenOverlay, let smoother = activePenSmoother else { return }
+        let now = CACurrentMediaTime()
+        if shiftHeld, let start = activePenStart {
+            var ex = pagePoint.x
+            var ey = pagePoint.y
+            let ang = atan2(abs(ey - start.y), abs(ex - start.x)) * 180.0 / CGFloat.pi
+            if ang < 7.0 { ey = start.y }
+            else if ang > 83.0 { ex = start.x }
+            activePenPoints = [
+                InkPoint(x: start.x, y: start.y, p: 0.55, t: now - 0.01),
+                InkPoint(x: ex, y: ey, p: 0.55, t: now)
+            ]
+            overlay.updateLiveStroke(
+                points: activePenPoints,
+                colorHex: MacPreferences.shared.activePenColorHex,
+                size: CGFloat(MacPreferences.shared.activePenSize),
+                tool: "pen",
+                style: "ball",
+                straight: true
+            )
+            return
+        }
+
+        let style = MacPreferences.shared.penStyle
+        var pressure: CGFloat = 0.5
+        if style != "ball", let prev = activePenLastRaw {
+            let dt = max(1.0 / 240.0, min(0.05, now - prev.t))
+            let speed = (hypot(pagePoint.x - prev.x, pagePoint.y - prev.y) * max(0.5, canvasView.scaleFactor)) / CGFloat(dt)
+            let u = max(0.0, min(1.0, (speed - 40.0) / 1110.0))
+            let eased = u * u * (3.0 - 2.0 * u)
+            let targetP = 0.86 - eased * 0.64
+            let alpha = CGFloat(1.0 - exp(-dt / 0.028))
+            activePenVelPressure += (targetP - activePenVelPressure) * alpha
+            pressure = activePenVelPressure
+        }
+        let raw = InkPoint(x: pagePoint.x, y: pagePoint.y, p: pressure, t: now)
+        activePenLastRaw = raw
+        let filtered = smoother.filter(raw)
+        if let last = activePenPoints.last {
+            let minStep = max(0.30, 0.60 / max(0.5, canvasView.scaleFactor))
+            if hypot(filtered.x - last.x, filtered.y - last.y) < minStep { return }
+        }
+        activePenPoints.append(filtered)
+        overlay.updateLiveStroke(
+            points: activePenPoints,
+            colorHex: MacPreferences.shared.activePenColorHex,
+            size: CGFloat(MacPreferences.shared.activePenSize),
+            tool: "pen",
+            style: style,
+            straight: false
+        )
+    }
+
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, didEndPenOn pageIndex: Int) {
+        defer {
+            activePenOverlay?.clearLiveHighlight()
+            activePenOverlay = nil
+            activePenSlot = nil
+            activePenStart = nil
+            activePenSmoother = nil
+            activePenLastRaw = nil
+            activePenPoints.removeAll(keepingCapacity: true)
+        }
+        guard let session = activeReaderSession, let slot = activePenSlot, !activePenPoints.isEmpty else { return }
+        if let rawEnd = activePenLastRaw, let smoother = activePenSmoother, activePenPoints.count >= 3 {
+            let conv = smoother.convergeFinalPoint(rawEnd)
+            if let last = activePenPoints.last, hypot(conv.x - last.x, conv.y - last.y) >= 0.25 {
+                activePenPoints.append(conv)
+            }
+        }
+        let isStraight = (activePenPoints.count == 2)
+        let style = isStraight ? "ball" : MacPreferences.shared.penStyle
+        let polished = isStraight
+            ? activePenPoints
+            : StrokeGeometry.smoothCommittedPoints(activePenPoints, isVariableWidth: style != "ball")
+        var flat: [Double] = []
+        flat.reserveCapacity(polished.count * 3)
+        for p in polished {
+            flat.append((Double(p.x) * 100).rounded() / 100)
+            flat.append((Double(p.y) * 100).rounded() / 100)
+            flat.append(max(0.001, (Double(p.p) * 1000).rounded() / 1000))
+        }
+        let stroke = InkStroke(
+            id: InkStroke.newID(),
+            t: Int64(Date().timeIntervalSince1970 * 1000),
+            tool: "pen",
+            style: style,
+            color: MacPreferences.shared.activePenColorHex,
+            size: MacPreferences.shared.activePenSize,
+            pts: flat,
+            straight: isStraight,
+            _bakedSmooth: !isStraight,
+            _smoothLevel: isStraight ? 0 : 3,
+            _sens: 1.0,
+            _smartShape: nil
+        )
+        var list = session.inkDoc.pages[slot.key] ?? []
+        list.append(stroke)
+        session.inkDoc.pages[slot.key] = list
+        activePenOverlay?.appendStroke(stroke)
+        pushUndo(.strokes(entries: [(pageKey: slot.key, added: [stroke], removed: [])]), on: session)
+        scheduleSave(for: session)
+    }
+
+    // MARK: - Native macOS Dedicated Eraser Tool (Stroke & Pixel Cut)
+
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, didBeginEraseAt pagePoint: CGPoint, pageIndex: Int) {
+        guard let session = activeReaderSession, let res = session.virtualResult,
+              pageIndex >= 0, pageIndex < res.slots.count else { return }
+        cancelIdleCheckTimer()
+        syncManager.cancelScheduledSync(for: session.relativePath)
+        activeErasePageKey = res.slots[pageIndex].key
+        activeEraseOriginals = []
+        activeErasePieces = [:]
+        activeEraseLastPt = pagePoint
+        let dirty = applyMacEraseAt(pagePoint, pageKey: res.slots[pageIndex].key, in: session)
+        if !dirty.isNull {
+            let key = res.slots[pageIndex].key
+            canvasView.refreshOverlay(
+                forPageKey: key,
+                strokes: session.inkDoc.pages[key] ?? [],
+                textBoxes: session.inkDoc.texts[key] ?? [],
+                dirtyPageRect: dirty
+            )
+        }
+    }
+
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, didDragEraseTo pagePoint: CGPoint, pageIndex: Int) {
+        guard let session = activeReaderSession, let key = activeErasePageKey else { return }
+        let radius = CGFloat(MacPreferences.shared.activeEraserRadius)
+        var batchDirty = CGRect.null
+        if let last = activeEraseLastPt {
+            let dist = hypot(pagePoint.x - last.x, pagePoint.y - last.y)
+            let steps = max(1, Int(ceil(dist / max(1.5, radius * 0.45))))
+            for i in 1...steps {
+                let frac = CGFloat(i) / CGFloat(steps)
+                let pt = CGPoint(x: last.x + (pagePoint.x - last.x) * frac, y: last.y + (pagePoint.y - last.y) * frac)
+                let d = applyMacEraseAt(pt, pageKey: key, in: session)
+                if !d.isNull { batchDirty = batchDirty.union(d) }
+            }
+        } else {
+            batchDirty = applyMacEraseAt(pagePoint, pageKey: key, in: session)
+        }
+        activeEraseLastPt = pagePoint
+        if !batchDirty.isNull {
+            canvasView.refreshOverlay(
+                forPageKey: key,
+                strokes: session.inkDoc.pages[key] ?? [],
+                textBoxes: session.inkDoc.texts[key] ?? [],
+                dirtyPageRect: batchDirty
+            )
+        }
+    }
+
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, didEndEraseOn pageIndex: Int) {
+        defer {
+            activeErasePageKey = nil
+            activeEraseOriginals = []
+            activeErasePieces = [:]
+            activeEraseLastPt = nil
+        }
+        guard let session = activeReaderSession, let key = activeErasePageKey else { return }
+        let pieces = Array(activeErasePieces.values)
+        if !activeEraseOriginals.isEmpty || !pieces.isEmpty {
+            pushUndo(.strokes(entries: [(pageKey: key, added: pieces, removed: activeEraseOriginals)]), on: session)
+            scheduleSave(for: session)
+        }
+    }
+
+    private func applyMacEraseAt(_ pt: CGPoint, pageKey: String, in session: MacTabSession) -> CGRect {
+        guard let list = session.inkDoc.pages[pageKey], !list.isEmpty else { return .null }
+        let prefs = MacPreferences.shared
+        let radius = CGFloat(prefs.activeEraserRadius)
+        let hlOnly = prefs.eraseHlOnly
+        let pixelMode = (prefs.eraserMode == "pixel")
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+
+        var kept: [InkStroke] = []
+        kept.reserveCapacity(list.count)
+        var changed = false
+        var dirty = CGRect.null
+
+        for s in list {
+            if hlOnly && s.tool != "highlighter" {
+                kept.append(s)
+                continue
+            }
+            if !pixelMode {
+                if StrokeGeometry.strokeHits(s, point: pt, radius: radius) {
+                    let pad = CGFloat(s.size) * 2.0 + 8.0
+                    dirty = dirty.union(s.boundingBox().insetBy(dx: -pad, dy: -pad))
+                    if activeErasePieces[s.id] != nil {
+                        activeErasePieces.removeValue(forKey: s.id)
+                    } else {
+                        session.inkDoc.deleted[s.id] = nowMs
+                        activeEraseOriginals.append(s)
+                    }
+                    changed = true
+                } else {
+                    kept.append(s)
+                }
+            } else {
+                if let pieces = StrokeGeometry.cutStroke(s, at: pt, radius: radius) {
+                    let pad = CGFloat(s.size) * 2.0 + radius + 8.0
+                    dirty = dirty.union(s.boundingBox().insetBy(dx: -pad, dy: -pad))
+                    if activeErasePieces[s.id] != nil {
+                        activeErasePieces.removeValue(forKey: s.id)
+                    } else {
+                        session.inkDoc.deleted[s.id] = nowMs
+                        activeEraseOriginals.append(s)
+                    }
+                    for pc in pieces {
+                        activeErasePieces[pc.id] = pc
+                        kept.append(pc)
+                    }
+                    changed = true
+                } else {
+                    kept.append(s)
+                }
+            }
+        }
+
+        if changed {
+            if kept.isEmpty { session.inkDoc.pages.removeValue(forKey: pageKey) }
+            else { session.inkDoc.pages[pageKey] = kept }
+            return dirty
+        }
+        return .null
+    }
+
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, canSwipeToTabDelta delta: Int) -> Bool {
+        guard let idx = tabs.firstIndex(where: { $0.id == activeTabID }) else { return false }
+        let target = idx + delta
+        return target >= 0 && target < tabs.count
+    }
+
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, didSwipeToTabDelta delta: Int) {
+        guard let idx = tabs.firstIndex(where: { $0.id == activeTabID }) else { return }
+        let target = idx + delta
+        guard target >= 0 && target < tabs.count else { return }
+        switchToTabAtIndex(target)
     }
 
     func zeroCanvas(_ view: MacZeroScrollCanvasView, didBeginHighlightAt pagePoint: CGPoint, pageIndex: Int, overlay: MacPageOverlayView) {
@@ -1595,6 +1951,7 @@ final class MacWorkspaceWindowController: NSWindowController,
         session.undoStack.append(action)
         if session.undoStack.count > 100 { session.undoStack.removeFirst() }
         session.redoStack.removeAll()
+        syncUndoRedoToolbarState()
     }
 
     func performDocumentUndo() {
@@ -1603,6 +1960,7 @@ final class MacWorkspaceWindowController: NSWindowController,
         guard let action = session.undoStack.popLast() else { return }
         applyUndo(action, isRedo: false, on: session)
         session.redoStack.append(action)
+        syncUndoRedoToolbarState()
         scheduleSave(for: session)
     }
 
@@ -1612,6 +1970,7 @@ final class MacWorkspaceWindowController: NSWindowController,
         guard let action = session.redoStack.popLast() else { return }
         applyUndo(action, isRedo: true, on: session)
         session.undoStack.append(action)
+        syncUndoRedoToolbarState()
         scheduleSave(for: session)
     }
 
@@ -1734,7 +2093,7 @@ final class MacWorkspaceWindowController: NSWindowController,
         let textTotal = session.inkDoc.texts.values.reduce(0) { $0 + $1.count }
         let fileName = session.pdfURL?.lastPathComponent ?? session.title
         let cal = MacEnergyImpactCalibrator.shared.weights.sourceDescription
-        return "\(fileName) (\(count) pages, \(strokeTotal) strokes, \(textTotal) text boxes, Engine=IOSurface-LZ4-Sub5-v5.2.1, Cal=\(cal))"
+        return "\(fileName) (\(count) pages, \(strokeTotal) strokes, \(textTotal) text boxes, Engine=IOSurface-LZ4-Sub5-v5.2.2, Cal=\(cal))"
     }
 
     func diagnosticsPageCount() -> Int { activeReaderSession?.virtualResult?.slots.count ?? 0 }
@@ -1817,6 +2176,26 @@ final class MacWorkspaceWindowController: NSWindowController,
 
     @objc private func modeSegmentChanged() {
         setToolMode(MacToolMode(rawValue: modeSegment.selectedSegment) ?? .read)
+    }
+
+    @objc private func undoRedoSegmentClicked(_ sender: NSSegmentedControl) {
+        if sender.selectedSegment == 0 {
+            performDocumentUndo()
+        } else if sender.selectedSegment == 1 {
+            performDocumentRedo()
+        }
+    }
+
+    func navigateLibraryBack() {
+        if activeReaderSession == nil {
+            libraryVC.navigateBackFolder()
+        }
+    }
+
+    func navigateLibraryForward() {
+        if activeReaderSession == nil {
+            libraryVC.navigateForwardFolder()
+        }
     }
 
     @objc func toggleBookmarkAction() {
@@ -2027,9 +2406,10 @@ final class MacWorkspaceWindowController: NSWindowController,
         guard syncManager.config.isConnected,
               syncManager.config.autoSync,
               MacPreferences.shared.syncMode == .smart else { return }
+        let hasPending = syncManager.hasPendingRemoteOrOfflineUpdate(for: session.relativePath)
         let recentlyChecked = session.lastDriveCheckAt.map { Date().timeIntervalSince($0) < 60.0 } ?? false
-        if !recentlyChecked {
-            triggerDriveSync(for: session, forceFolderScan: true)
+        if hasPending || !recentlyChecked {
+            triggerDriveSync(for: session, forceFolderScan: false)
         }
         scheduleNextIdleCheck(stage: 0)
     }
@@ -2218,11 +2598,11 @@ final class MacWorkspaceWindowController: NSWindowController,
     // MARK: - NSToolbarDelegate
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.sidebarToggle, .bookmark, .flexibleSpace, .toolMode, .flexibleSpace, .pageIndicator, .zoomControls, .paperMode, .syncStatus, .diagnostics]
+        [.sidebarToggle, .undoRedo, .bookmark, .flexibleSpace, .toolMode, .flexibleSpace, .pageIndicator, .zoomControls, .paperMode, .syncStatus, .diagnostics]
     }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.sidebarToggle, .bookmark, .flexibleSpace, .toolMode, .flexibleSpace, .pageIndicator, .zoomControls, .paperMode, .syncStatus, .diagnostics]
+        [.sidebarToggle, .undoRedo, .bookmark, .flexibleSpace, .toolMode, .flexibleSpace, .pageIndicator, .zoomControls, .paperMode, .syncStatus, .diagnostics]
     }
 
     func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier, willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
@@ -2237,23 +2617,49 @@ final class MacWorkspaceWindowController: NSWindowController,
             item.view = sidebarToggleBtn
             item.label = "Sidebar"
 
+        case .undoRedo:
+            undoRedoSegment.segmentCount = 2
+            undoRedoSegment.trackingMode = .momentary
+            undoRedoSegment.setImage(NSImage(systemSymbolName: "arrow.uturn.backward", accessibilityDescription: "Undo"), forSegment: 0)
+            undoRedoSegment.setImage(NSImage(systemSymbolName: "arrow.uturn.forward", accessibilityDescription: "Redo"), forSegment: 1)
+            undoRedoSegment.setToolTip("Undo (⌘Z)", forSegment: 0)
+            undoRedoSegment.setToolTip("Redo (⇧⌘Z)", forSegment: 1)
+            undoRedoSegment.setWidth(30, forSegment: 0)
+            undoRedoSegment.setWidth(30, forSegment: 1)
+            undoRedoSegment.target = self
+            undoRedoSegment.action = #selector(undoRedoSegmentClicked(_:))
+            syncUndoRedoToolbarState()
+            item.view = undoRedoSegment
+            item.label = "Undo / Redo"
+
         case .toolMode:
-            modeSegment.segmentCount = 3
+            modeSegment.segmentCount = 5
             modeSegment.trackingMode = .selectOne
             modeSegment.setLabel("Read", forSegment: 0)
-            modeSegment.setLabel("Highlight", forSegment: 1)
-            modeSegment.setLabel("Text", forSegment: 2)
+            modeSegment.setLabel("Pen", forSegment: 1)
+            modeSegment.setLabel("Highlight", forSegment: 2)
+            modeSegment.setLabel("Eraser", forSegment: 3)
+            modeSegment.setLabel("Text", forSegment: 4)
             modeSegment.setImage(NSImage(systemSymbolName: "book", accessibilityDescription: "Read"), forSegment: 0)
-            modeSegment.setImage(NSImage(systemSymbolName: "highlighter", accessibilityDescription: "Highlight"), forSegment: 1)
-            modeSegment.setImage(NSImage(systemSymbolName: "textbox", accessibilityDescription: "Text"), forSegment: 2)
-            modeSegment.setWidth(76, forSegment: 0)
-            modeSegment.setWidth(94, forSegment: 1)
-            modeSegment.setWidth(72, forSegment: 2)
+            modeSegment.setImage(NSImage(systemSymbolName: "pencil.tip", accessibilityDescription: "Pen"), forSegment: 1)
+            modeSegment.setImage(NSImage(systemSymbolName: "highlighter", accessibilityDescription: "Highlight"), forSegment: 2)
+            modeSegment.setImage(NSImage(systemSymbolName: "eraser", accessibilityDescription: "Eraser"), forSegment: 3)
+            modeSegment.setImage(NSImage(systemSymbolName: "textbox", accessibilityDescription: "Text"), forSegment: 4)
+            modeSegment.setToolTip("Read Mode (⌥⌘R)", forSegment: 0)
+            modeSegment.setToolTip("Pen Tool (⌥⌘P)", forSegment: 1)
+            modeSegment.setToolTip("Highlighter (⌥⌘H)", forSegment: 2)
+            modeSegment.setToolTip("Eraser (⌥⌘E)", forSegment: 3)
+            modeSegment.setToolTip("Text Box (⌥⌘T)", forSegment: 4)
+            modeSegment.setWidth(58, forSegment: 0)
+            modeSegment.setWidth(56, forSegment: 1)
+            modeSegment.setWidth(76, forSegment: 2)
+            modeSegment.setWidth(66, forSegment: 3)
+            modeSegment.setWidth(56, forSegment: 4)
             modeSegment.selectedSegment = canvasView.toolMode.rawValue
             modeSegment.target = self
             modeSegment.action = #selector(modeSegmentChanged)
             item.view = modeSegment
-            item.label = "Mode"
+            item.label = "Tools"
 
         case .bookmark:
             bookmarkButton.bezelStyle = .texturedRounded
@@ -2287,7 +2693,7 @@ final class MacWorkspaceWindowController: NSWindowController,
             pageField.alignment = .center
             pageField.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
             pageField.bezelStyle = .roundedBezel
-            pageField.frame = NSRect(x: 0, y: 0, width: 106, height: 24)
+            pageField.frame = NSRect(x: 0, y: 0, width: 88, height: 24)
             pageField.target = self
             pageField.action = #selector(pageFieldSubmitted)
             item.view = pageField

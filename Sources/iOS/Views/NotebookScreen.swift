@@ -30,6 +30,7 @@ struct NotebookScreen: View {
     let tab: OpenDocumentTab
     let isActive: Bool
     let showHomeButtonInBar: Bool
+    let topTabBarInset: CGFloat
     /// Plain non-observed references so Vault refreshes, Drive sync ticks, & tab switches NEVER rebuild inactive NotebookScreens!
     let vault: VaultManager
     let syncManager: DriveSyncManager
@@ -55,6 +56,7 @@ struct NotebookScreen: View {
         tab: OpenDocumentTab,
         isActive: Bool,
         showHomeButtonInBar: Bool,
+        topTabBarInset: CGFloat = 0,
         vault: VaultManager,
         syncManager: DriveSyncManager,
         tabManager: TabManager
@@ -62,6 +64,7 @@ struct NotebookScreen: View {
         self.tab = tab
         self.isActive = isActive
         self.showHomeButtonInBar = showHomeButtonInBar
+        self.topTabBarInset = topTabBarInset
         self.vault = vault
         self.syncManager = syncManager
         self.tabManager = tabManager
@@ -106,56 +109,107 @@ struct NotebookScreen: View {
     private let pagePillFont: CGFloat = 11.5
     #endif
 
+    private var notebookTopChromeHeight: CGFloat {
+        var h: CGFloat = primaryBarHeight + 0.5
+        if settings.toolbarPosition == .top {
+            h += topToolBarHeight + 0.5
+        }
+        if toolState.isHobonichi {
+            h += 34.5
+        }
+        return h
+    }
+
+    private var totalRestingTopInset: CGFloat {
+        topTabBarInset + notebookTopChromeHeight
+    }
+
+    private func syncTabBarChromeHidden(scrollHidden: Bool? = nil) {
+        guard isActive else { return }
+        let sHidden = scrollHidden ?? toolState.hud.isScrollChromeHidden
+        let target = isFocusMode || sHidden
+        if tabManager.chromeState.isReaderChromeHidden != target {
+            tabManager.chromeState.isReaderChromeHidden = target
+        }
+    }
+
     var body: some View {
-        VStack(spacing: 0) {
-            if !isFocusMode {
-                // Row 1: Modern Studio Document Bar
-                goodnotesPrimaryBar
+        ZStack(alignment: .top) {
+            // Full-bleed Edge-to-Edge PDF Canvas (constant bounds -> 0-pt jump when chrome auto-hides!)
+            canvasWorkspace
 
-                InlineSyncProgressStrip(syncManager: syncManager, compact: true)
+            // Isolated GPU-offset Top Chrome Overlay (observes ONLY NotebookHUDState -> 0 rebuilds during scroll!)
+            AutoHidingNotebookTopChrome(
+                hud: toolState.hud,
+                isFocusMode: isFocusMode,
+                topTabBarInset: topTabBarInset,
+                chromeHeight: notebookTopChromeHeight
+            ) {
+                VStack(spacing: 0) {
+                    // Row 1: Modern Studio Document Bar
+                    goodnotesPrimaryBar
 
-                Rectangle()
-                    .fill(hairlineColor)
-                    .frame(height: 0.5)
+                    InlineSyncProgressStrip(syncManager: syncManager, compact: true)
 
-                // Optional Top Drawing Tool Bar
-                if settings.toolbarPosition == .top {
-                    goodnotesTopToolBar
                     Rectangle()
                         .fill(hairlineColor)
                         .frame(height: 0.5)
-                }
 
-                // Optional Hobonichi Ribbon Strip (observes isolated HUD state)
-                if toolState.isHobonichi {
-                    HobonichiRibbonBar(
-                        hud: toolState.hud,
-                        secondaryBarBg: secondaryBarBg,
-                        controllerBox: controllerBox
-                    )
-                    Rectangle()
-                        .fill(hairlineColor)
-                        .frame(height: 0.5)
+                    // Optional Top Drawing Tool Bar
+                    if settings.toolbarPosition == .top {
+                        goodnotesTopToolBar
+                        Rectangle()
+                            .fill(hairlineColor)
+                            .frame(height: 0.5)
+                    }
+
+                    // Optional Hobonichi Ribbon Strip (observes isolated HUD state)
+                    if toolState.isHobonichi {
+                        HobonichiRibbonBar(
+                            hud: toolState.hud,
+                            secondaryBarBg: secondaryBarBg,
+                            controllerBox: controllerBox
+                        )
+                        Rectangle()
+                            .fill(hairlineColor)
+                            .frame(height: 0.5)
+                    }
                 }
             }
+            .zIndex(20)
 
-            // Main Workspace: Optional Left/Right Vertical Toolbar + Edge-to-Edge PDF Canvas
-            HStack(spacing: 0) {
-                if !isFocusMode && settings.toolbarPosition == .left {
-                    verticalSideToolBar
-                    Rectangle()
-                        .fill(hairlineColor)
-                        .frame(width: 0.5)
+            // Optional Left / Right Side Tool Rail (slides off horizontally with pure GPU offset!)
+            if settings.toolbarPosition == .left || settings.toolbarPosition == .right {
+                AutoHidingSideToolRail(
+                    hud: toolState.hud,
+                    isFocusMode: isFocusMode,
+                    isLeading: settings.toolbarPosition == .left,
+                    railWidth: sideRailWidth,
+                    topInset: totalRestingTopInset
+                ) {
+                    HStack(spacing: 0) {
+                        if settings.toolbarPosition == .right {
+                            Rectangle()
+                                .fill(hairlineColor)
+                                .frame(width: 0.5)
+                        }
+                        verticalSideToolBar
+                        if settings.toolbarPosition == .left {
+                            Rectangle()
+                                .fill(hairlineColor)
+                                .frame(width: 0.5)
+                        }
+                    }
                 }
-
-                canvasWorkspace
-
-                if !isFocusMode && settings.toolbarPosition == .right {
-                    Rectangle()
-                        .fill(hairlineColor)
-                        .frame(width: 0.5)
-                    verticalSideToolBar
-                }
+                .zIndex(19)
+            }
+        }
+        .onChange(of: isFocusMode) { _ in
+            syncTabBarChromeHidden()
+        }
+        .onChange(of: isActive) { active in
+            if active {
+                syncTabBarChromeHidden()
             }
         }
         .background(
@@ -243,6 +297,14 @@ struct NotebookScreen: View {
                 toolState: toolState,
                 syncManager: syncManager,
                 isActive: isActive,
+                topChromeInset: totalRestingTopInset,
+                onScrollChromeHiddenChanged: { hidden in
+                    syncTabBarChromeHidden(scrollHidden: hidden)
+                },
+                onRequestReturnToLibrary: {
+                    controllerBox.vc?.saveNow(flushDriveImmediately: true)
+                    tabManager.showLibrary()
+                },
                 controllerBox: controllerBox
             )
             .ignoresSafeArea(edges: .bottom)
@@ -250,13 +312,13 @@ struct NotebookScreen: View {
             VStack(spacing: 10) {
                 if toolState.hasLassoSelection {
                     lassoActionBar
-                        .padding(.top, 10)
+                        .padding(.top, isFocusMode ? 10 : totalRestingTopInset + 10)
                         .transition(.opacity.combined(with: .move(edge: .top)))
                 }
 
                 if toolState.hasActiveTextBox {
                     textBoxActionBar
-                        .padding(.top, toolState.hasLassoSelection ? 0 : 10)
+                        .padding(.top, toolState.hasLassoSelection ? 0 : (isFocusMode ? 10 : totalRestingTopInset + 10))
                         .transition(.opacity.combined(with: .move(edge: .top)))
                 }
 
@@ -2011,5 +2073,49 @@ private struct HobonichiRibbonBar: View {
                 .clipShape(Capsule())
         }
         .buttonStyle(.plain)
+    }
+}
+
+
+/// Pure GPU-offset top chrome wrapper: observes ONLY `NotebookHUDState` so continuous scrolling triggers ZERO `NotebookScreen` rebuilds!
+private struct AutoHidingNotebookTopChrome<Content: View>: View {
+    @ObservedObject var hud: NotebookHUDState
+    let isFocusMode: Bool
+    let topTabBarInset: CGFloat
+    let chromeHeight: CGFloat
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        let hidden = isFocusMode || hud.isScrollChromeHidden
+        content()
+            .padding(.top, topTabBarInset)
+            .offset(y: hidden ? -(topTabBarInset + chromeHeight + 8) : 0)
+            .opacity(hidden ? 0 : 1)
+            .allowsHitTesting(!hidden)
+            .animation(.easeOut(duration: 0.22), value: hidden)
+    }
+}
+
+/// Pure GPU-offset side tool rail wrapper for `.left` and `.right` toolbar positions.
+private struct AutoHidingSideToolRail<Content: View>: View {
+    @ObservedObject var hud: NotebookHUDState
+    let isFocusMode: Bool
+    let isLeading: Bool
+    let railWidth: CGFloat
+    let topInset: CGFloat
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        let hidden = isFocusMode || hud.isScrollChromeHidden
+        HStack(spacing: 0) {
+            if !isLeading { Spacer(minLength: 0) }
+            content()
+                .padding(.top, topInset)
+                .offset(x: hidden ? (isLeading ? -(railWidth + 8) : (railWidth + 8)) : 0)
+                .opacity(hidden ? 0 : 1)
+                .allowsHitTesting(!hidden)
+                .animation(.easeOut(duration: 0.22), value: hidden)
+            if isLeading { Spacer(minLength: 0) }
+        }
     }
 }

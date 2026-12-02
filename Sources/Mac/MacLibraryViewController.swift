@@ -3,24 +3,416 @@ import Combine
 import QuartzCore
 import UniformTypeIdentifiers
 
-private enum MacLibrarySidebarEntry {
-    case header(String)
-    case allPDFs
-    case recent
-    case favorites
-    case annotated
-    case journals
-    case folder(FolderItem)
+private enum MacLibrarySection: Int {
+    case documents = 0
+    case journals = 1
+}
 
-    var selectionKey: String {
+private enum MacLibraryQuickFilter: Int, CaseIterable {
+    case all = 0
+    case recent = 1
+    case favorites = 2
+    case annotated = 3
+
+    var title: String {
         switch self {
-        case .header(let h): return "hdr:\(h)"
-        case .allPDFs: return "all"
-        case .recent: return "recent"
-        case .favorites: return "favorites"
-        case .annotated: return "annotated"
-        case .journals: return "journals"
-        case .folder(let f): return "folder:\(f.relativePath.lowercased())"
+        case .all: return "All"
+        case .recent: return "Recent"
+        case .favorites: return "Favorites"
+        case .annotated: return "Annotated"
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .all: return "tray.full"
+        case .recent: return "clock"
+        case .favorites: return "star.fill"
+        case .annotated: return "highlighter"
+        }
+    }
+}
+
+private enum MacLibraryGridEntry {
+    case newTile(isJournals: Bool)
+    case folder(FolderItem)
+    case document(PDFItem)
+}
+
+private enum MacLibraryListRow {
+    case folder(FolderItem)
+    case document(PDFItem)
+}
+
+/// Lightweight `NSScrollView` subclass supporting native macOS 2-finger & 3-finger horizontal trackpad swipes
+/// for folder back/forward history and `Documents <-> Journals` switching (zero idle CPU!).
+private final class MacSwipeableLibraryScrollView: NSScrollView {
+    var canSwipeDelta: ((Int) -> Bool)?
+    var onSwipeDelta: ((Int) -> Void)?
+    private var isTrackingSwipe = false
+
+    override func wantsScrollEventsForSwipeTracking(on axis: NSEvent.GestureAxis) -> Bool {
+        axis == .horizontal
+    }
+
+    override func swipe(with event: NSEvent) {
+        if event.deltaX > 0 {
+            if canSwipeDelta?(-1) == true { onSwipeDelta?(-1) }
+        } else if event.deltaX < 0 {
+            if canSwipeDelta?(1) == true { onSwipeDelta?(1) }
+        }
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        if event.hasPreciseScrollingDeltas,
+           !isTrackingSwipe,
+           NSEvent.isSwipeTrackingFromScrollEventsEnabled,
+           event.phase == .began,
+           abs(event.scrollingDeltaX) > max(2.5, abs(event.scrollingDeltaY) * 1.8) {
+            let canBack = canSwipeDelta?(-1) ?? false
+            let canFwd = canSwipeDelta?(1) ?? false
+            if canBack || canFwd {
+                isTrackingSwipe = true
+                let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+                var committed = 0
+                event.trackSwipeEvent(
+                    options: [.lockDirection, .clampGestureAmount],
+                    dampenAmountThresholdMin: canFwd ? -1.0 : 0.0,
+                    max: canBack ? 1.0 : 0.0
+                ) { [weak self] amount, phase, isComplete, _ in
+                    guard let self else { return }
+                    if !reduceMotion {
+                        let shiftX = amount * min(72.0, self.bounds.width * 0.10)
+                        CATransaction.begin()
+                        CATransaction.setDisableActions(true)
+                        self.contentView.layer?.sublayerTransform = abs(shiftX) > 0.5
+                            ? CATransform3DMakeTranslation(shiftX, 0, 0)
+                            : CATransform3DIdentity
+                        CATransaction.commit()
+                    }
+                    if phase.contains(.ended) {
+                        if amount > 0.45 && canBack { committed = -1 }
+                        else if amount < -0.45 && canFwd { committed = 1 }
+                    }
+                    if isComplete {
+                        self.isTrackingSwipe = false
+                        CATransaction.begin()
+                        CATransaction.setDisableActions(true)
+                        self.contentView.layer?.sublayerTransform = CATransform3DIdentity
+                        CATransaction.commit()
+                        if committed != 0 {
+                            self.onSwipeDelta?(committed)
+                        }
+                    }
+                }
+                return
+            }
+        }
+        super.scrollWheel(with: event)
+    }
+}
+
+/// Custom Goodnotes-style Sky-Blue Folder artwork rendered crisply in CoreGraphics.
+private final class MacFolderArtworkView: NSView {
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        let w = bounds.width
+        let h = bounds.height
+        guard w > 12, h > 12 else { return }
+
+        // Back folder tab (top-left)
+        let tabH = h * 0.18
+        let tabW = w * 0.42
+        let tabRect = CGRect(x: 2, y: h - tabH - 2, width: tabW, height: tabH)
+        let tabPath = CGPath(roundedRect: tabRect, cornerWidth: 6, cornerHeight: 6, transform: nil)
+        ctx.saveGState()
+        ctx.setFillColor(NSColor(red: 0.24, green: 0.56, blue: 0.90, alpha: 1.0).cgColor)
+        ctx.addPath(tabPath)
+        ctx.fillPath()
+        ctx.restoreGState()
+
+        // Main rounded folder body with studio sky gradient
+        let bodyRect = CGRect(x: 2, y: 2, width: w - 4, height: h - tabH * 0.68 - 2)
+        let bodyPath = CGPath(roundedRect: bodyRect, cornerWidth: 10, cornerHeight: 10, transform: nil)
+        ctx.saveGState()
+        ctx.addPath(bodyPath)
+        ctx.clip()
+
+        let topCol = NSColor(
+            red: DesignTokens.skyFolderTopRGB.r,
+            green: DesignTokens.skyFolderTopRGB.g,
+            blue: DesignTokens.skyFolderTopRGB.b,
+            alpha: 1.0
+        ).cgColor
+        let botCol = NSColor(
+            red: DesignTokens.skyFolderBottomRGB.r,
+            green: DesignTokens.skyFolderBottomRGB.g,
+            blue: DesignTokens.skyFolderBottomRGB.b,
+            alpha: 1.0
+        ).cgColor
+        if let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [topCol, botCol] as CFArray, locations: [0.0, 1.0]) {
+            ctx.drawLinearGradient(
+                grad,
+                start: CGPoint(x: bodyRect.midX, y: bodyRect.maxY),
+                end: CGPoint(x: bodyRect.midX, y: bodyRect.minY),
+                options: []
+            )
+        }
+
+        // Subtle crisp top inner highlight lip
+        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.32).cgColor)
+        ctx.setLineWidth(1.2)
+        ctx.move(to: CGPoint(x: bodyRect.minX + 8, y: bodyRect.maxY - 1.5))
+        ctx.addLine(to: CGPoint(x: bodyRect.maxX - 8, y: bodyRect.maxY - 1.5))
+        ctx.strokePath()
+        ctx.restoreGState()
+    }
+}
+
+/// Dashed "+ New..." / "+ New Journal..." grid tile mirroring the iPadOS Home screen.
+private final class MacNewTileGridItem: NSCollectionViewItem {
+    static let reuseID = NSUserInterfaceItemIdentifier("MacNewTileGridItem")
+
+    private let cardRoot = NSView()
+    private let dashedBox = NSView()
+    private let dashedBorder = CAShapeLayer()
+    private let plusIcon = NSImageView()
+    private let titleLabel = NSTextField(labelWithString: "New…")
+    private let subtitleLabel = NSTextField(labelWithString: "Notebook, Folder, PDF")
+    private var trackingArea: NSTrackingArea?
+    private var isHovered = false
+    private var isJournalsMode = false
+    var onTrigger: ((NSView) -> Void)?
+
+    override func loadView() {
+        self.view = NSView(frame: NSRect(x: 0, y: 0, width: 174, height: 222))
+        setupUI()
+    }
+
+    private func setupUI() {
+        cardRoot.translatesAutoresizingMaskIntoConstraints = false
+        cardRoot.wantsLayer = true
+        cardRoot.layer?.cornerRadius = DesignTokens.radiusMedium
+        view.addSubview(cardRoot)
+
+        dashedBox.translatesAutoresizingMaskIntoConstraints = false
+        dashedBox.wantsLayer = true
+        dashedBox.layer?.cornerRadius = 10
+        dashedBox.layer?.backgroundColor = DesignTokens.nsSubtleFill.cgColor
+        dashedBorder.fillColor = NSColor.clear.cgColor
+        dashedBorder.lineWidth = 1.6
+        dashedBorder.lineDashPattern = [6, 4]
+        dashedBox.layer?.addSublayer(dashedBorder)
+        cardRoot.addSubview(dashedBox)
+
+        plusIcon.translatesAutoresizingMaskIntoConstraints = false
+        plusIcon.image = NSImage(systemSymbolName: "plus", accessibilityDescription: "New")
+        plusIcon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 28, weight: .light)
+        dashedBox.addSubview(plusIcon)
+
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        titleLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
+        titleLabel.alignment = .center
+        cardRoot.addSubview(titleLabel)
+
+        subtitleLabel.translatesAutoresizingMaskIntoConstraints = false
+        subtitleLabel.font = NSFont.systemFont(ofSize: 10.5, weight: .regular)
+        subtitleLabel.textColor = .secondaryLabelColor
+        subtitleLabel.alignment = .center
+        cardRoot.addSubview(subtitleLabel)
+
+        NSLayoutConstraint.activate([
+            cardRoot.topAnchor.constraint(equalTo: view.topAnchor, constant: 2),
+            cardRoot.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -2),
+            cardRoot.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 2),
+            cardRoot.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -2),
+
+            dashedBox.topAnchor.constraint(equalTo: cardRoot.topAnchor, constant: 12),
+            dashedBox.centerXAnchor.constraint(equalTo: cardRoot.centerXAnchor),
+            dashedBox.widthAnchor.constraint(equalToConstant: 112),
+            dashedBox.heightAnchor.constraint(equalToConstant: 148),
+
+            plusIcon.centerXAnchor.constraint(equalTo: dashedBox.centerXAnchor),
+            plusIcon.centerYAnchor.constraint(equalTo: dashedBox.centerYAnchor),
+
+            titleLabel.topAnchor.constraint(equalTo: dashedBox.bottomAnchor, constant: 10),
+            titleLabel.leadingAnchor.constraint(equalTo: cardRoot.leadingAnchor, constant: 8),
+            titleLabel.trailingAnchor.constraint(equalTo: cardRoot.trailingAnchor, constant: -8),
+
+            subtitleLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 2),
+            subtitleLabel.leadingAnchor.constraint(equalTo: cardRoot.leadingAnchor, constant: 8),
+            subtitleLabel.trailingAnchor.constraint(equalTo: cardRoot.trailingAnchor, constant: -8)
+        ])
+
+        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self, userInfo: nil)
+        view.addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func viewDidLayout() {
+        super.viewDidLayout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        dashedBorder.frame = dashedBox.bounds
+        dashedBorder.path = CGPath(roundedRect: dashedBox.bounds.insetBy(dx: 1, dy: 1), cornerWidth: 10, cornerHeight: 10, transform: nil)
+        CATransaction.commit()
+    }
+
+    func configure(isJournals: Bool) {
+        self.isJournalsMode = isJournals
+        titleLabel.stringValue = isJournals ? "New Journal…" : "New…"
+        subtitleLabel.stringValue = isJournals ? "Hobonichi Weeks" : "Notebook, Folder, PDF"
+        refreshVisuals()
+    }
+
+    private func refreshVisuals() {
+        let tint = isJournalsMode ? DesignTokens.nsWarmGold : DesignTokens.nsAccent
+        plusIcon.contentTintColor = tint
+        titleLabel.textColor = tint
+        dashedBorder.strokeColor = tint.withAlphaComponent(isHovered ? 0.90 : 0.45).cgColor
+        dashedBox.layer?.backgroundColor = (isHovered ? tint.withAlphaComponent(0.10) : DesignTokens.nsSubtleFill).cgColor
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        refreshVisuals()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        refreshVisuals()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        super.mouseDown(with: event)
+        onTrigger?(dashedBox)
+    }
+}
+
+/// Inline Sky-Blue Folder card matching the iPadOS Home screen folder tiles.
+private final class MacFolderGridItem: NSCollectionViewItem {
+    static let reuseID = NSUserInterfaceItemIdentifier("MacFolderGridItem")
+
+    private let cardRoot = NSView()
+    private let artwork = MacFolderArtworkView()
+    private let titleLabel = NSTextField(labelWithString: "")
+    private let countLabel = NSTextField(labelWithString: "")
+    private var trackingArea: NSTrackingArea?
+    private var isHovered = false
+    var representedFolder: FolderItem?
+    var onOpen: ((FolderItem) -> Void)?
+    var contextMenuProvider: ((FolderItem) -> NSMenu)?
+
+    override func loadView() {
+        self.view = NSView(frame: NSRect(x: 0, y: 0, width: 174, height: 222))
+        setupUI()
+    }
+
+    private func setupUI() {
+        cardRoot.translatesAutoresizingMaskIntoConstraints = false
+        cardRoot.wantsLayer = true
+        cardRoot.layer?.cornerRadius = DesignTokens.radiusMedium
+        cardRoot.layer?.borderWidth = 1.0
+        cardRoot.layer?.borderColor = NSColor.clear.cgColor
+        view.addSubview(cardRoot)
+
+        artwork.translatesAutoresizingMaskIntoConstraints = false
+        cardRoot.addSubview(artwork)
+
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        titleLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
+        titleLabel.textColor = .labelColor
+        titleLabel.alignment = .center
+        titleLabel.usesSingleLineMode = false
+        titleLabel.cell?.wraps = true
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.maximumNumberOfLines = 2
+        cardRoot.addSubview(titleLabel)
+
+        countLabel.translatesAutoresizingMaskIntoConstraints = false
+        countLabel.font = NSFont.systemFont(ofSize: 10.5, weight: .regular)
+        countLabel.textColor = .secondaryLabelColor
+        countLabel.alignment = .center
+        cardRoot.addSubview(countLabel)
+
+        NSLayoutConstraint.activate([
+            cardRoot.topAnchor.constraint(equalTo: view.topAnchor, constant: 2),
+            cardRoot.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -2),
+            cardRoot.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 2),
+            cardRoot.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -2),
+
+            artwork.topAnchor.constraint(equalTo: cardRoot.topAnchor, constant: 34),
+            artwork.centerXAnchor.constraint(equalTo: cardRoot.centerXAnchor),
+            artwork.widthAnchor.constraint(equalToConstant: 128),
+            artwork.heightAnchor.constraint(equalToConstant: 104),
+
+            titleLabel.topAnchor.constraint(equalTo: artwork.bottomAnchor, constant: 24),
+            titleLabel.leadingAnchor.constraint(equalTo: cardRoot.leadingAnchor, constant: 8),
+            titleLabel.trailingAnchor.constraint(equalTo: cardRoot.trailingAnchor, constant: -8),
+
+            countLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 2),
+            countLabel.leadingAnchor.constraint(equalTo: cardRoot.leadingAnchor, constant: 8),
+            countLabel.trailingAnchor.constraint(equalTo: cardRoot.trailingAnchor, constant: -8)
+        ])
+
+        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self, userInfo: nil)
+        view.addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        isHovered = false
+        representedFolder = nil
+        updateHighlight(animated: false)
+    }
+
+    func configure(folder: FolderItem) {
+        representedFolder = folder
+        titleLabel.stringValue = folder.name
+        countLabel.stringValue = "\(folder.pdfCount) \(folder.pdfCount == 1 ? "document" : "documents")"
+        isHovered = false
+        updateHighlight(animated: false)
+    }
+
+    private func updateHighlight(animated: Bool) {
+        let bg = isHovered ? DesignTokens.nsCardSurface.cgColor : NSColor.clear.cgColor
+        let border = isHovered ? DesignTokens.nsElevatedBorder.cgColor : NSColor.clear.cgColor
+        let apply = {
+            self.cardRoot.layer?.backgroundColor = bg
+            self.cardRoot.layer?.borderColor = border
+        }
+        if animated {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.12
+                apply()
+            }
+        } else {
+            apply()
+        }
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        updateHighlight(animated: true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        updateHighlight(animated: true)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        super.mouseDown(with: event)
+        if let f = representedFolder {
+            onOpen?(f)
+        }
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        super.rightMouseDown(with: event)
+        if let f = representedFolder, let menu = contextMenuProvider?(f) {
+            NSMenu.popUpContextMenu(menu, with: event, for: view)
         }
     }
 }
@@ -58,7 +450,7 @@ private final class MacDocumentGridItem: NSCollectionViewItem {
     private static let docSymbol = NSImage(systemSymbolName: "doc.richtext", accessibilityDescription: "PDF")
 
     override func loadView() {
-        let root = NSView(frame: NSRect(x: 0, y: 0, width: 176, height: 224))
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 174, height: 222))
         self.view = root
         setupUI()
     }
@@ -324,13 +716,12 @@ private final class MacDocumentGridItem: NSCollectionViewItem {
         spineStripe.isHidden = true
         hoboCard.isHidden = true
         coverFrameView.layer?.backgroundColor = NSColor.white.cgColor
-
         if let cached = vault.cachedCoverThumb(for: item) {
             applyAspectFit(for: cached.size)
             coverImageView.imageScaling = .scaleProportionallyUpOrDown
             coverImageView.image = cached
         } else {
-            applyAspectFit(for: NSSize(width: 74, height: 100))
+            applyAspectFit(for: NSSize(width: 595, height: 842))
             coverImageView.imageScaling = .scaleNone
             coverImageView.contentTintColor = .tertiaryLabelColor
             coverImageView.image = Self.docSymbol
@@ -345,19 +736,89 @@ private final class MacDocumentGridItem: NSCollectionViewItem {
     }
 }
 
-/// Spacious native macOS document row for List View mode.
+/// Compact List row for inline Folders.
+private final class MacFolderRowCell: NSTableCellView {
+    private let iconView = NSImageView()
+    private let nameLabel = NSTextField(labelWithString: "")
+    private let metaLabel = NSTextField(labelWithString: "")
+    private let chevron = NSImageView()
+
+    private static let folderIcon = NSImage(systemSymbolName: "folder.fill", accessibilityDescription: "Folder")
+    private static let chevronIcon = NSImage(systemSymbolName: "chevron.right", accessibilityDescription: nil)
+    private static let folderTint = NSColor(
+        red: DesignTokens.skyFolderTopRGB.r,
+        green: DesignTokens.skyFolderTopRGB.g,
+        blue: DesignTokens.skyFolderTopRGB.b,
+        alpha: 1.0
+    )
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        iconView.image = Self.folderIcon
+        iconView.contentTintColor = Self.folderTint
+        iconView.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 22, weight: .regular)
+        addSubview(iconView)
+
+        nameLabel.translatesAutoresizingMaskIntoConstraints = false
+        nameLabel.font = NSFont.systemFont(ofSize: 13.5, weight: .semibold)
+        nameLabel.textColor = .labelColor
+        nameLabel.lineBreakMode = .byTruncatingTail
+        addSubview(nameLabel)
+
+        metaLabel.translatesAutoresizingMaskIntoConstraints = false
+        metaLabel.font = NSFont.systemFont(ofSize: 11.5)
+        metaLabel.textColor = .secondaryLabelColor
+        addSubview(metaLabel)
+
+        chevron.translatesAutoresizingMaskIntoConstraints = false
+        chevron.image = Self.chevronIcon
+        chevron.contentTintColor = .tertiaryLabelColor
+        addSubview(chevron)
+
+        NSLayoutConstraint.activate([
+            iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
+            iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            iconView.widthAnchor.constraint(equalToConstant: 32),
+            iconView.heightAnchor.constraint(equalToConstant: 28),
+
+            nameLabel.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 12),
+            nameLabel.topAnchor.constraint(equalTo: topAnchor, constant: 11),
+            nameLabel.trailingAnchor.constraint(lessThanOrEqualTo: chevron.leadingAnchor, constant: -10),
+
+            metaLabel.leadingAnchor.constraint(equalTo: nameLabel.leadingAnchor),
+            metaLabel.topAnchor.constraint(equalTo: nameLabel.bottomAnchor, constant: 2),
+
+            chevron.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -18),
+            chevron.centerYAnchor.constraint(equalTo: centerYAnchor),
+            chevron.widthAnchor.constraint(equalToConstant: 12),
+            chevron.heightAnchor.constraint(equalToConstant: 12)
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func configure(folder: FolderItem) {
+        nameLabel.stringValue = folder.name
+        metaLabel.stringValue = "\(folder.pdfCount) \(folder.pdfCount == 1 ? "document" : "documents")"
+    }
+}
+
+/// Compact List row with Studio Craft thumbnail, Ink pill badge, Favorite star, and folder subtitle.
 private final class MacDocumentRowCell: NSTableCellView {
-    let thumbBox = NSView()
-    let thumbImageView = NSImageView()
-    let titleLabel = NSTextField(labelWithString: "")
-    let subtitleLabel = NSTextField(labelWithString: "")
-    let inkBadge = NSTextField(labelWithString: "Annotated")
-    let starImageView = NSImageView()
+    private let thumbBox = NSView()
+    private let thumbImageView = NSImageView()
+    private let titleLabel = NSTextField(labelWithString: "")
+    private let metaLabel = NSTextField(labelWithString: "")
+    private let inkBadge = NSTextField(labelWithString: "Ink")
+    private let starImageView = NSImageView()
     var representedItemID: String = ""
 
     private static let titleFont = NSFont.systemFont(ofSize: 13.5, weight: .semibold)
-    private static let subFont = NSFont.systemFont(ofSize: 11.5, weight: .regular)
-    private static let badgeFont = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
+    private static let metaFont = NSFont.systemFont(ofSize: 11.5, weight: .regular)
+    private static let badgeFont = NSFont.systemFont(ofSize: 10, weight: .semibold)
     private static let starIcon = NSImage(systemSymbolName: "star.fill", accessibilityDescription: "Favorite")
     private static let docPlaceholder = NSImage(systemSymbolName: "doc.richtext", accessibilityDescription: "PDF")
     private static let calendarIcon = NSImage(systemSymbolName: "calendar", accessibilityDescription: "Journal")
@@ -376,9 +837,8 @@ private final class MacDocumentRowCell: NSTableCellView {
         thumbBox.wantsLayer = true
         thumbBox.layer?.cornerRadius = 5
         thumbBox.layer?.masksToBounds = true
-        thumbBox.layer?.borderWidth = 0.6
+        thumbBox.layer?.borderWidth = 0.7
         thumbBox.layer?.borderColor = DesignTokens.nsPageBorder.cgColor
-        thumbBox.layer?.backgroundColor = NSColor.white.cgColor
         addSubview(thumbBox)
 
         thumbImageView.translatesAutoresizingMaskIntoConstraints = false
@@ -391,18 +851,18 @@ private final class MacDocumentRowCell: NSTableCellView {
         titleLabel.lineBreakMode = .byTruncatingTail
         addSubview(titleLabel)
 
-        subtitleLabel.translatesAutoresizingMaskIntoConstraints = false
-        subtitleLabel.font = Self.subFont
-        subtitleLabel.textColor = .secondaryLabelColor
-        subtitleLabel.lineBreakMode = .byTruncatingTail
-        addSubview(subtitleLabel)
+        metaLabel.translatesAutoresizingMaskIntoConstraints = false
+        metaLabel.font = Self.metaFont
+        metaLabel.textColor = .secondaryLabelColor
+        metaLabel.lineBreakMode = .byTruncatingTail
+        addSubview(metaLabel)
 
         inkBadge.translatesAutoresizingMaskIntoConstraints = false
         inkBadge.font = Self.badgeFont
         inkBadge.textColor = DesignTokens.nsAccent
         inkBadge.alignment = .center
         inkBadge.wantsLayer = true
-        inkBadge.layer?.cornerRadius = 9
+        inkBadge.layer?.cornerRadius = 7
         inkBadge.layer?.backgroundColor = DesignTokens.nsAccent.withAlphaComponent(0.14).cgColor
         addSubview(inkBadge)
 
@@ -412,41 +872,41 @@ private final class MacDocumentRowCell: NSTableCellView {
         addSubview(starImageView)
 
         NSLayoutConstraint.activate([
-            thumbBox.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            thumbBox.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
             thumbBox.centerYAnchor.constraint(equalTo: centerYAnchor),
-            thumbBox.widthAnchor.constraint(equalToConstant: 36),
-            thumbBox.heightAnchor.constraint(equalToConstant: 46),
+            thumbBox.widthAnchor.constraint(equalToConstant: 32),
+            thumbBox.heightAnchor.constraint(equalToConstant: 42),
 
             thumbImageView.topAnchor.constraint(equalTo: thumbBox.topAnchor),
             thumbImageView.bottomAnchor.constraint(equalTo: thumbBox.bottomAnchor),
             thumbImageView.leadingAnchor.constraint(equalTo: thumbBox.leadingAnchor),
             thumbImageView.trailingAnchor.constraint(equalTo: thumbBox.trailingAnchor),
 
-            titleLabel.topAnchor.constraint(equalTo: topAnchor, constant: 10),
             titleLabel.leadingAnchor.constraint(equalTo: thumbBox.trailingAnchor, constant: 12),
-            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: starImageView.leadingAnchor, constant: -8),
+            titleLabel.topAnchor.constraint(equalTo: topAnchor, constant: 10),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: inkBadge.leadingAnchor, constant: -10),
 
-            subtitleLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 3),
-            subtitleLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
-            subtitleLabel.trailingAnchor.constraint(lessThanOrEqualTo: inkBadge.leadingAnchor, constant: -10),
+            metaLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
+            metaLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 2),
+            metaLabel.trailingAnchor.constraint(lessThanOrEqualTo: inkBadge.leadingAnchor, constant: -10),
 
-            inkBadge.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
-            inkBadge.centerYAnchor.constraint(equalTo: centerYAnchor),
-            inkBadge.widthAnchor.constraint(equalToConstant: 70),
-            inkBadge.heightAnchor.constraint(equalToConstant: 19),
-
-            starImageView.trailingAnchor.constraint(equalTo: inkBadge.leadingAnchor, constant: -8),
+            starImageView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
             starImageView.centerYAnchor.constraint(equalTo: centerYAnchor),
             starImageView.widthAnchor.constraint(equalToConstant: 13),
-            starImageView.heightAnchor.constraint(equalToConstant: 13)
+            starImageView.heightAnchor.constraint(equalToConstant: 13),
+
+            inkBadge.trailingAnchor.constraint(equalTo: starImageView.leadingAnchor, constant: -8),
+            inkBadge.centerYAnchor.constraint(equalTo: centerYAnchor),
+            inkBadge.widthAnchor.constraint(equalToConstant: 34),
+            inkBadge.heightAnchor.constraint(equalToConstant: 17)
         ])
     }
 
     func configure(item: PDFItem, isFavorite: Bool, dateString: String, vault: VaultManager) {
         representedItemID = item.id
         titleLabel.stringValue = item.name
-        let folderText = item.relativeFolder.isEmpty ? "Vault Root" : item.relativeFolder
-        subtitleLabel.stringValue = "\(folderText)  ·  \(dateString)"
+        let folderPart = item.relativeFolder.isEmpty ? "Vault Root" : item.relativeFolder
+        metaLabel.stringValue = "\(folderPart)  ·  \(dateString)"
         inkBadge.isHidden = !item.hasInk
         starImageView.isHidden = !isFavorite
 
@@ -486,14 +946,16 @@ private final class MacThemeObserverView: NSView {
     }
 }
 
-/// Studio Craft 2-Pane Library view controller mounted inside Tab 0 of `MacWorkspaceWindowController`.
-/// Features Grid Cover Shelf (`NSCollectionView`) + Compact List View (`NSTableView`), Sort, + New creation,
-/// Hobonichi Journals section, & live Drive sync status — 100% pure AppKit with 0% idle CPU!
+/// Unified iPad-Style macOS Home Screen mounted inside Tab 0 of `MacWorkspaceWindowController`.
+/// Mirrors iPadOS `LibraryView` cleanly in 100% pure AppKit (0% SwiftUI, 0% idle CPU):
+/// - Full-width Studio Craft canvas with `Documents | Journals` segmented switcher, Vault Pill, Quick Filter pills,
+///   clickable Breadcrumb bar, inline Sky-Blue Folder cards + dashed `+ New…` tile, and Grid/List toggle.
+/// - Native 2-finger & 3-finger horizontal trackpad swipe Back/Forward through folder history & `Documents <-> Journals`!
 @MainActor
 final class MacLibraryViewController: NSViewController,
     NSTableViewDataSource, NSTableViewDelegate,
     NSCollectionViewDataSource, NSCollectionViewDelegate,
-    NSSearchFieldDelegate, NSMenuDelegate {
+    NSSearchFieldDelegate {
 
     let vault: VaultManager
     let syncManager: DriveSyncManager
@@ -503,28 +965,29 @@ final class MacLibraryViewController: NSViewController,
     var onWillRelocatePath: ((String) -> Void)?
     var onDidRelocateDocument: ((String, URL, String, String) -> Void)?
 
-    private let splitView = NSSplitView()
-    private let leftPane = NSView()
-    private let sidebarScroll = NSScrollView()
-    private let sidebarTable = NSTableView()
-    private let vaultFooterBar = NSView()
-    private let vaultNameLabel = NSTextField(labelWithString: "No Vault Selected")
-    private let chooseVaultBtn = NSButton()
-
-    private let rightPane = NSView()
+    // Unified Full-Width Chrome
     private let headerBar = NSView()
-    private let sectionTitleLabel = NSTextField(labelWithString: "All Documents")
-    private let countPillLabel = NSTextField(labelWithString: "0")
-    private let newBtn = NSButton()
-    private let sortPopup = NSPopUpButton()
-    private let viewModeSegment = NSSegmentedControl()
+    private let sectionTitleLabel = NSTextField(labelWithString: "Documents")
+    private let countPillLabel = NSTextField(labelWithString: " 0 ")
+    private let vaultPillBtn = NSButton()
+    private let sectionSegment = NSSegmentedControl()
     private let syncDotView = NSView()
     private let syncNowBtn = NSButton(title: "Sync", target: nil, action: nil)
+    private let sortPopup = NSPopUpButton()
+    private let viewModeSegment = NSSegmentedControl()
     private let searchField = NSSearchField()
 
-    private let gridScroll = NSScrollView()
+    private let subBar = NSView()
+    private let filterStack = NSStackView()
+    private var filterButtons: [NSButton] = []
+    private let breadcrumbRow = NSStackView()
+    private let navBackBtn = NSButton()
+    private let navFwdBtn = NSButton()
+    private let breadcrumbItemsStack = NSStackView()
+
+    private let gridScroll = MacSwipeableLibraryScrollView()
     private let gridView = NSCollectionView()
-    private let docScroll = NSScrollView()
+    private let docScroll = MacSwipeableLibraryScrollView()
     private let docTable = NSTableView()
 
     private let emptyCard = NSView()
@@ -536,30 +999,23 @@ final class MacLibraryViewController: NSViewController,
     private let footerProgressBar = NSProgressIndicator()
     private let footerCancelSyncBtn = NSButton()
 
-    private var sidebarEntries: [MacLibrarySidebarEntry] = []
-    private var selectedSidebarIndex: Int = 1
-    private var selectedSidebarKey: String = "all"
-    private var filteredItems: [PDFItem] = []
-    private var cachedAnnotatedCount: Int = 0
-    private var cachedJournalCount: Int = 0
+    // Unified Home Navigation State
+    private var activeSection: MacLibrarySection = .documents
+    private var quickFilter: MacLibraryQuickFilter = .all
+    private var currentFolder: String = ""
+    private var folderBackStack: [String] = []
+    private var folderForwardStack: [String] = []
+
+    private var gridEntries: [MacLibraryGridEntry] = []
+    private var listRows: [MacLibraryListRow] = []
+    private var visibleDocumentCount: Int = 0
     private var isActiveTab = true
     private var needsReloadWhenShown = false
     private var searchDebounce: DispatchWorkItem?
     private var cancellables = Set<AnyCancellable>()
 
-    // Static cached SF Symbols (zero per-row allocations on scroll!)
-    private static let iconBooks = NSImage(systemSymbolName: "books.vertical", accessibilityDescription: nil)
-    private static let iconClock = NSImage(systemSymbolName: "clock", accessibilityDescription: nil)
-    private static let iconStar = NSImage(systemSymbolName: "star", accessibilityDescription: nil)
-    private static let iconHighlighter = NSImage(systemSymbolName: "highlighter", accessibilityDescription: nil)
-    private static let iconCalendar = NSImage(systemSymbolName: "calendar", accessibilityDescription: nil)
-    private static let iconFolder = NSImage(systemSymbolName: "folder.fill", accessibilityDescription: nil)
-    private static let folderTint = NSColor(
-        red: DesignTokens.skyFolderTopRGB.r,
-        green: DesignTokens.skyFolderTopRGB.g,
-        blue: DesignTokens.skyFolderTopRGB.b,
-        alpha: 1.0
-    )
+    private var activeContextItem: PDFItem?
+    private var activeContextFolder: FolderItem?
 
     private let dateFormatter: DateFormatter = {
         let df = DateFormatter()
@@ -586,7 +1042,7 @@ final class MacLibraryViewController: NSViewController,
     }
 
     override func loadView() {
-        let root = MacThemeObserverView(frame: NSRect(x: 0, y: 0, width: 960, height: 640))
+        let root = MacThemeObserverView(frame: NSRect(x: 0, y: 0, width: 1080, height: 680))
         root.wantsLayer = true
         root.onAppearanceChanged = { [weak self] in
             self?.applyThemeColors()
@@ -595,131 +1051,31 @@ final class MacLibraryViewController: NSViewController,
         setupUI(in: root)
         applyThemeColors()
         bindPublishers()
-        rebuildSidebarAndList()
+        rebuildVisibleEntries()
         applyDisplayMode(animated: false)
     }
 
     private func applyThemeColors() {
-        leftPane.layer?.backgroundColor = DesignTokens.nsSidebarBg.cgColor
-        rightPane.layer?.backgroundColor = DesignTokens.nsCanvasBackdrop.cgColor
+        view.layer?.backgroundColor = DesignTokens.nsCanvasBackdrop.cgColor
         headerBar.layer?.backgroundColor = DesignTokens.nsChromePrimary.cgColor
-        vaultFooterBar.layer?.backgroundColor = DesignTokens.nsSidebarBg.cgColor
+        subBar.layer?.backgroundColor = DesignTokens.nsChromeSecondary.cgColor
         gridScroll.backgroundColor = DesignTokens.nsCanvasBackdrop
         docScroll.backgroundColor = DesignTokens.nsChromePrimary
         docTable.gridColor = DesignTokens.nsHairline
         countPillLabel.layer?.backgroundColor = DesignTokens.nsAccent.withAlphaComponent(0.13).cgColor
         emptyCard.layer?.backgroundColor = DesignTokens.nsCardSurface.cgColor
         emptyCard.layer?.borderColor = DesignTokens.nsElevatedBorder.cgColor
+        refreshFilterPillStyles()
     }
 
     private func setupUI(in root: NSView) {
-        splitView.isVertical = true
-        splitView.dividerStyle = .thin
-        splitView.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(splitView)
-
-        NSLayoutConstraint.activate([
-            splitView.topAnchor.constraint(equalTo: root.topAnchor),
-            splitView.bottomAnchor.constraint(equalTo: root.bottomAnchor),
-            splitView.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            splitView.trailingAnchor.constraint(equalTo: root.trailingAnchor)
-        ])
-
-        // MARK: Left Pane — Studio Sidebar + Vault Footer
-        leftPane.frame = NSRect(x: 0, y: 0, width: 224, height: 640)
-        leftPane.wantsLayer = true
-
-        let sCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("sidebar"))
-        sCol.resizingMask = .autoresizingMask
-        sidebarTable.addTableColumn(sCol)
-        sidebarTable.headerView = nil
-        sidebarTable.style = .sourceList
-        sidebarTable.rowHeight = 28
-        sidebarTable.dataSource = self
-        sidebarTable.delegate = self
-        sidebarTable.menu = makeSidebarContextMenu()
-
-        sidebarScroll.translatesAutoresizingMaskIntoConstraints = false
-        sidebarScroll.documentView = sidebarTable
-        sidebarScroll.hasVerticalScroller = true
-        sidebarScroll.drawsBackground = false
-        leftPane.addSubview(sidebarScroll)
-
-        let vaultSep = NSBox()
-        vaultSep.boxType = .separator
-        vaultSep.translatesAutoresizingMaskIntoConstraints = false
-        leftPane.addSubview(vaultSep)
-
-        vaultFooterBar.translatesAutoresizingMaskIntoConstraints = false
-        vaultFooterBar.wantsLayer = true
-        leftPane.addSubview(vaultFooterBar)
-
-        let folderIcon = NSImageView()
-        folderIcon.translatesAutoresizingMaskIntoConstraints = false
-        folderIcon.image = Self.iconFolder
-        folderIcon.contentTintColor = DesignTokens.nsAccent
-        vaultFooterBar.addSubview(folderIcon)
-
-        vaultNameLabel.translatesAutoresizingMaskIntoConstraints = false
-        vaultNameLabel.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
-        vaultNameLabel.textColor = .labelColor
-        vaultNameLabel.lineBreakMode = .byTruncatingTail
-        vaultNameLabel.stringValue = vault.vaultURL?.lastPathComponent ?? "No Vault Selected"
-        vaultFooterBar.addSubview(vaultNameLabel)
-
-        chooseVaultBtn.translatesAutoresizingMaskIntoConstraints = false
-        chooseVaultBtn.image = NSImage(systemSymbolName: "arrow.triangle.2.circlepath", accessibilityDescription: "Change Vault")
-        chooseVaultBtn.bezelStyle = .recessed
-        chooseVaultBtn.isBordered = false
-        chooseVaultBtn.contentTintColor = .secondaryLabelColor
-        chooseVaultBtn.toolTip = "Choose Vault Folder…"
-        chooseVaultBtn.target = self
-        chooseVaultBtn.action = #selector(chooseVaultFolder)
-        vaultFooterBar.addSubview(chooseVaultBtn)
-
-        NSLayoutConstraint.activate([
-            leftPane.widthAnchor.constraint(greaterThanOrEqualToConstant: 204),
-            leftPane.widthAnchor.constraint(lessThanOrEqualToConstant: 280),
-
-            sidebarScroll.topAnchor.constraint(equalTo: leftPane.topAnchor, constant: 6),
-            sidebarScroll.leadingAnchor.constraint(equalTo: leftPane.leadingAnchor),
-            sidebarScroll.trailingAnchor.constraint(equalTo: leftPane.trailingAnchor),
-            sidebarScroll.bottomAnchor.constraint(equalTo: vaultSep.topAnchor),
-
-            vaultSep.leadingAnchor.constraint(equalTo: leftPane.leadingAnchor),
-            vaultSep.trailingAnchor.constraint(equalTo: leftPane.trailingAnchor),
-            vaultSep.bottomAnchor.constraint(equalTo: vaultFooterBar.topAnchor),
-
-            vaultFooterBar.leadingAnchor.constraint(equalTo: leftPane.leadingAnchor),
-            vaultFooterBar.trailingAnchor.constraint(equalTo: leftPane.trailingAnchor),
-            vaultFooterBar.bottomAnchor.constraint(equalTo: leftPane.bottomAnchor),
-            vaultFooterBar.heightAnchor.constraint(equalToConstant: 40),
-
-            folderIcon.leadingAnchor.constraint(equalTo: vaultFooterBar.leadingAnchor, constant: 12),
-            folderIcon.centerYAnchor.constraint(equalTo: vaultFooterBar.centerYAnchor),
-            folderIcon.widthAnchor.constraint(equalToConstant: 15),
-            folderIcon.heightAnchor.constraint(equalToConstant: 15),
-
-            vaultNameLabel.leadingAnchor.constraint(equalTo: folderIcon.trailingAnchor, constant: 7),
-            vaultNameLabel.centerYAnchor.constraint(equalTo: vaultFooterBar.centerYAnchor),
-            vaultNameLabel.trailingAnchor.constraint(lessThanOrEqualTo: chooseVaultBtn.leadingAnchor, constant: -6),
-
-            chooseVaultBtn.trailingAnchor.constraint(equalTo: vaultFooterBar.trailingAnchor, constant: -10),
-            chooseVaultBtn.centerYAnchor.constraint(equalTo: vaultFooterBar.centerYAnchor),
-            chooseVaultBtn.widthAnchor.constraint(equalToConstant: 24),
-            chooseVaultBtn.heightAnchor.constraint(equalToConstant: 24)
-        ])
-
-        // MARK: Right Pane — Header Bar + Grid Cover Shelf / List View + Status Footer
-        rightPane.frame = NSRect(x: 0, y: 0, width: 736, height: 640)
-        rightPane.wantsLayer = true
-
+        // MARK: Row 1 — Unified Studio Craft Header Bar
         headerBar.translatesAutoresizingMaskIntoConstraints = false
         headerBar.wantsLayer = true
-        rightPane.addSubview(headerBar)
+        root.addSubview(headerBar)
 
         sectionTitleLabel.translatesAutoresizingMaskIntoConstraints = false
-        sectionTitleLabel.font = NSFont.systemFont(ofSize: 15, weight: .bold)
+        sectionTitleLabel.font = NSFont.systemFont(ofSize: 17, weight: .bold)
         sectionTitleLabel.textColor = .labelColor
         sectionTitleLabel.lineBreakMode = .byTruncatingTail
 
@@ -730,15 +1086,38 @@ final class MacLibraryViewController: NSViewController,
         countPillLabel.wantsLayer = true
         countPillLabel.layer?.cornerRadius = 9
 
-        newBtn.translatesAutoresizingMaskIntoConstraints = false
-        newBtn.title = "New"
-        newBtn.image = NSImage(systemSymbolName: "plus", accessibilityDescription: "New")
-        newBtn.imagePosition = .imageLeading
-        newBtn.bezelStyle = .rounded
-        newBtn.bezelColor = DesignTokens.nsAccent
-        newBtn.controlSize = .small
-        newBtn.target = self
-        newBtn.action = #selector(showNewCreationMenu(_:))
+        vaultPillBtn.translatesAutoresizingMaskIntoConstraints = false
+        vaultPillBtn.title = vault.vaultURL?.lastPathComponent ?? "Choose Vault…"
+        vaultPillBtn.image = NSImage(systemSymbolName: "folder.fill", accessibilityDescription: "Vault")
+        vaultPillBtn.imagePosition = .imageLeading
+        vaultPillBtn.bezelStyle = .rounded
+        vaultPillBtn.controlSize = .small
+        vaultPillBtn.toolTip = "Click to change Obsidian Vault folder (⇧⌘O)"
+        vaultPillBtn.target = self
+        vaultPillBtn.action = #selector(chooseVaultFolder)
+
+        sectionSegment.translatesAutoresizingMaskIntoConstraints = false
+        sectionSegment.segmentCount = 2
+        sectionSegment.trackingMode = .selectOne
+        sectionSegment.controlSize = .regular
+        sectionSegment.setLabel("Documents", forSegment: 0)
+        sectionSegment.setLabel("Journals", forSegment: 1)
+        sectionSegment.setWidth(96, forSegment: 0)
+        sectionSegment.setWidth(84, forSegment: 1)
+        sectionSegment.selectedSegment = 0
+        sectionSegment.target = self
+        sectionSegment.action = #selector(sectionSegmentChanged)
+
+        syncDotView.translatesAutoresizingMaskIntoConstraints = false
+        syncDotView.wantsLayer = true
+        syncDotView.layer?.cornerRadius = 4
+        syncDotView.layer?.backgroundColor = NSColor.systemGray.cgColor
+
+        syncNowBtn.translatesAutoresizingMaskIntoConstraints = false
+        syncNowBtn.bezelStyle = .rounded
+        syncNowBtn.controlSize = .small
+        syncNowBtn.target = self
+        syncNowBtn.action = #selector(handleSyncButton)
 
         sortPopup.translatesAutoresizingMaskIntoConstraints = false
         sortPopup.controlSize = .small
@@ -762,19 +1141,8 @@ final class MacLibraryViewController: NSViewController,
         viewModeSegment.target = self
         viewModeSegment.action = #selector(viewModeSegmentChanged)
 
-        syncDotView.translatesAutoresizingMaskIntoConstraints = false
-        syncDotView.wantsLayer = true
-        syncDotView.layer?.cornerRadius = 4
-        syncDotView.layer?.backgroundColor = NSColor.systemGray.cgColor
-
-        syncNowBtn.translatesAutoresizingMaskIntoConstraints = false
-        syncNowBtn.bezelStyle = .rounded
-        syncNowBtn.controlSize = .small
-        syncNowBtn.target = self
-        syncNowBtn.action = #selector(handleSyncButton)
-
         searchField.translatesAutoresizingMaskIntoConstraints = false
-        searchField.placeholderString = "Search documents…"
+        searchField.placeholderString = "Search documents & folders…"
         searchField.controlSize = .regular
         searchField.delegate = self
 
@@ -782,26 +1150,102 @@ final class MacLibraryViewController: NSViewController,
         headerSep.boxType = .separator
         headerSep.translatesAutoresizingMaskIntoConstraints = false
 
+        sectionTitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        vaultPillBtn.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
         headerBar.addSubview(sectionTitleLabel)
         headerBar.addSubview(countPillLabel)
-        headerBar.addSubview(newBtn)
-        headerBar.addSubview(sortPopup)
-        headerBar.addSubview(viewModeSegment)
+        headerBar.addSubview(vaultPillBtn)
         headerBar.addSubview(syncDotView)
         headerBar.addSubview(syncNowBtn)
         headerBar.addSubview(searchField)
         headerBar.addSubview(headerSep)
 
-        // Grid Cover Shelf (NSCollectionViewFlowLayout)
+        // MARK: Row 2 — Documents | Journals Switcher + Filter Pills / Breadcrumbs + Sort & Grid/List
+        subBar.translatesAutoresizingMaskIntoConstraints = false
+        subBar.wantsLayer = true
+        root.addSubview(subBar)
+
+        sectionSegment.controlSize = .small
+        sectionSegment.setWidth(88, forSegment: 0)
+        sectionSegment.setWidth(76, forSegment: 1)
+        subBar.addSubview(sectionSegment)
+
+        let subVDiv = NSBox()
+        subVDiv.boxType = .separator
+        subVDiv.translatesAutoresizingMaskIntoConstraints = false
+        subBar.addSubview(subVDiv)
+        subBar.addSubview(sortPopup)
+        subBar.addSubview(viewModeSegment)
+
+        filterStack.orientation = .horizontal
+        filterStack.alignment = .centerY
+        filterStack.spacing = 6
+        filterStack.translatesAutoresizingMaskIntoConstraints = false
+        for f in MacLibraryQuickFilter.allCases {
+            let btn = NSButton(title: " \(f.title) ", target: self, action: #selector(filterPillClicked(_:)))
+            btn.tag = f.rawValue
+            btn.isBordered = false
+            btn.wantsLayer = true
+            btn.layer?.cornerRadius = 12
+            btn.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+            btn.image = NSImage(systemSymbolName: f.symbolName, accessibilityDescription: f.title)
+            btn.imagePosition = .imageLeading
+            btn.contentTintColor = .secondaryLabelColor
+            btn.translatesAutoresizingMaskIntoConstraints = false
+            btn.heightAnchor.constraint(equalToConstant: 24).isActive = true
+            filterButtons.append(btn)
+            filterStack.addArrangedSubview(btn)
+        }
+        subBar.addSubview(filterStack)
+
+        breadcrumbRow.orientation = .horizontal
+        breadcrumbRow.alignment = .centerY
+        breadcrumbRow.spacing = 6
+        breadcrumbRow.translatesAutoresizingMaskIntoConstraints = false
+        breadcrumbRow.isHidden = true
+
+        navBackBtn.image = NSImage(systemSymbolName: "chevron.left", accessibilityDescription: "Back")
+        navBackBtn.bezelStyle = .rounded
+        navBackBtn.controlSize = .small
+        navBackBtn.toolTip = "Back Folder (⌘[ or Swipe Right)"
+        navBackBtn.target = self
+        navBackBtn.action = #selector(backFolderClicked)
+
+        navFwdBtn.image = NSImage(systemSymbolName: "chevron.right", accessibilityDescription: "Forward")
+        navFwdBtn.bezelStyle = .rounded
+        navFwdBtn.controlSize = .small
+        navFwdBtn.toolTip = "Forward Folder (⌘] or Swipe Left)"
+        navFwdBtn.target = self
+        navFwdBtn.action = #selector(forwardFolderClicked)
+
+        breadcrumbItemsStack.orientation = .horizontal
+        breadcrumbItemsStack.alignment = .centerY
+        breadcrumbItemsStack.spacing = 4
+        breadcrumbItemsStack.translatesAutoresizingMaskIntoConstraints = false
+
+        breadcrumbRow.addArrangedSubview(navBackBtn)
+        breadcrumbRow.addArrangedSubview(navFwdBtn)
+        breadcrumbRow.addArrangedSubview(breadcrumbItemsStack)
+        subBar.addSubview(breadcrumbRow)
+
+        let subSep = NSBox()
+        subSep.boxType = .separator
+        subSep.translatesAutoresizingMaskIntoConstraints = false
+        subBar.addSubview(subSep)
+
+        // MARK: Unified Grid Cover Shelf (`NSCollectionView`)
         let flow = NSCollectionViewFlowLayout()
         flow.itemSize = NSSize(width: 174, height: 222)
-        flow.minimumInteritemSpacing = 14
-        flow.minimumLineSpacing = 18
-        flow.sectionInset = NSEdgeInsets(top: 18, left: 20, bottom: 26, right: 20)
+        flow.minimumInteritemSpacing = 16
+        flow.minimumLineSpacing = 20
+        flow.sectionInset = NSEdgeInsets(top: 20, left: 26, bottom: 28, right: 26)
         gridView.collectionViewLayout = flow
         gridView.isSelectable = true
         gridView.allowsMultipleSelection = false
         gridView.backgroundColors = [.clear]
+        gridView.register(MacNewTileGridItem.self, forItemWithIdentifier: MacNewTileGridItem.reuseID)
+        gridView.register(MacFolderGridItem.self, forItemWithIdentifier: MacFolderGridItem.reuseID)
         gridView.register(MacDocumentGridItem.self, forItemWithIdentifier: MacDocumentGridItem.reuseID)
         gridView.dataSource = self
         gridView.delegate = self
@@ -809,11 +1253,15 @@ final class MacLibraryViewController: NSViewController,
         gridScroll.translatesAutoresizingMaskIntoConstraints = false
         gridScroll.documentView = gridView
         gridScroll.hasVerticalScroller = true
+        gridScroll.wantsLayer = true
+        gridScroll.contentView.wantsLayer = true
         gridScroll.drawsBackground = true
         gridScroll.borderType = .noBorder
-        rightPane.addSubview(gridScroll)
+        gridScroll.canSwipeDelta = { [weak self] delta in self?.canSwipeHorizontal(delta: delta) ?? false }
+        gridScroll.onSwipeDelta = { [weak self] delta in self?.handleHorizontalSwipe(delta: delta) }
+        root.addSubview(gridScroll)
 
-        // List View (NSTableView)
+        // MARK: Compact List View (`NSTableView`)
         let dCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("doc"))
         dCol.resizingMask = .autoresizingMask
         docTable.addTableColumn(dCol)
@@ -832,20 +1280,25 @@ final class MacLibraryViewController: NSViewController,
         docScroll.translatesAutoresizingMaskIntoConstraints = false
         docScroll.documentView = docTable
         docScroll.hasVerticalScroller = true
+        docScroll.wantsLayer = true
+        docScroll.contentView.wantsLayer = true
         docScroll.drawsBackground = true
         docScroll.borderType = .noBorder
-        rightPane.addSubview(docScroll)
+        docScroll.canSwipeDelta = { [weak self] delta in self?.canSwipeHorizontal(delta: delta) ?? false }
+        docScroll.onSwipeDelta = { [weak self] delta in self?.handleHorizontalSwipe(delta: delta) }
+        root.addSubview(docScroll)
 
+        // MARK: Footer Strip + Empty Card
         let footerSep = NSBox()
         footerSep.boxType = .separator
         footerSep.translatesAutoresizingMaskIntoConstraints = false
-        rightPane.addSubview(footerSep)
+        root.addSubview(footerSep)
 
         statusFooter.translatesAutoresizingMaskIntoConstraints = false
         statusFooter.font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
         statusFooter.textColor = .secondaryLabelColor
         statusFooter.lineBreakMode = .byTruncatingTail
-        rightPane.addSubview(statusFooter)
+        root.addSubview(statusFooter)
 
         footerProgressBar.translatesAutoresizingMaskIntoConstraints = false
         footerProgressBar.style = .bar
@@ -854,7 +1307,7 @@ final class MacLibraryViewController: NSViewController,
         footerProgressBar.maxValue = 1
         footerProgressBar.isIndeterminate = false
         footerProgressBar.isHidden = true
-        rightPane.addSubview(footerProgressBar)
+        root.addSubview(footerProgressBar)
 
         footerCancelSyncBtn.translatesAutoresizingMaskIntoConstraints = false
         footerCancelSyncBtn.image = NSImage(systemSymbolName: "pause.circle.fill", accessibilityDescription: "Pause Sync")
@@ -864,14 +1317,13 @@ final class MacLibraryViewController: NSViewController,
         footerCancelSyncBtn.target = self
         footerCancelSyncBtn.action = #selector(cancelFooterSyncAction)
         footerCancelSyncBtn.isHidden = true
-        rightPane.addSubview(footerCancelSyncBtn)
+        root.addSubview(footerCancelSyncBtn)
 
-        // Polished Studio Empty Card
         emptyCard.translatesAutoresizingMaskIntoConstraints = false
         emptyCard.wantsLayer = true
         emptyCard.layer?.cornerRadius = DesignTokens.radiusLarge
         emptyCard.layer?.borderWidth = 0.8
-        rightPane.addSubview(emptyCard)
+        root.addSubview(emptyCard)
 
         emptyIcon.translatesAutoresizingMaskIntoConstraints = false
         emptyIcon.image = NSImage(systemSymbolName: "books.vertical.fill", accessibilityDescription: nil)
@@ -901,12 +1353,12 @@ final class MacLibraryViewController: NSViewController,
         emptyCard.addSubview(emptyChooseBtn)
 
         NSLayoutConstraint.activate([
-            headerBar.topAnchor.constraint(equalTo: rightPane.topAnchor),
-            headerBar.leadingAnchor.constraint(equalTo: rightPane.leadingAnchor),
-            headerBar.trailingAnchor.constraint(equalTo: rightPane.trailingAnchor),
-            headerBar.heightAnchor.constraint(equalToConstant: 48),
+            headerBar.topAnchor.constraint(equalTo: root.topAnchor),
+            headerBar.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            headerBar.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            headerBar.heightAnchor.constraint(equalToConstant: 50),
 
-            sectionTitleLabel.leadingAnchor.constraint(equalTo: headerBar.leadingAnchor, constant: 18),
+            sectionTitleLabel.leadingAnchor.constraint(equalTo: headerBar.leadingAnchor, constant: 22),
             sectionTitleLabel.centerYAnchor.constraint(equalTo: headerBar.centerYAnchor),
 
             countPillLabel.leadingAnchor.constraint(equalTo: sectionTitleLabel.trailingAnchor, constant: 8),
@@ -914,52 +1366,75 @@ final class MacLibraryViewController: NSViewController,
             countPillLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 26),
             countPillLabel.heightAnchor.constraint(equalToConstant: 18),
 
-            searchField.trailingAnchor.constraint(equalTo: headerBar.trailingAnchor, constant: -16),
+            vaultPillBtn.leadingAnchor.constraint(equalTo: countPillLabel.trailingAnchor, constant: 12),
+            vaultPillBtn.centerYAnchor.constraint(equalTo: headerBar.centerYAnchor),
+            vaultPillBtn.trailingAnchor.constraint(lessThanOrEqualTo: syncDotView.leadingAnchor, constant: -14),
+
+            searchField.trailingAnchor.constraint(equalTo: headerBar.trailingAnchor, constant: -20),
             searchField.centerYAnchor.constraint(equalTo: headerBar.centerYAnchor),
-            searchField.widthAnchor.constraint(equalToConstant: 200),
+            searchField.widthAnchor.constraint(equalToConstant: 210),
 
-            viewModeSegment.trailingAnchor.constraint(equalTo: searchField.leadingAnchor, constant: -8),
-            viewModeSegment.centerYAnchor.constraint(equalTo: headerBar.centerYAnchor),
-
-            sortPopup.trailingAnchor.constraint(equalTo: viewModeSegment.leadingAnchor, constant: -8),
-            sortPopup.centerYAnchor.constraint(equalTo: headerBar.centerYAnchor),
-
-            newBtn.trailingAnchor.constraint(equalTo: sortPopup.leadingAnchor, constant: -8),
-            newBtn.centerYAnchor.constraint(equalTo: headerBar.centerYAnchor),
-
-            syncNowBtn.trailingAnchor.constraint(equalTo: newBtn.leadingAnchor, constant: -8),
+            syncNowBtn.trailingAnchor.constraint(equalTo: searchField.leadingAnchor, constant: -10),
             syncNowBtn.centerYAnchor.constraint(equalTo: headerBar.centerYAnchor),
 
-            syncDotView.trailingAnchor.constraint(equalTo: syncNowBtn.leadingAnchor, constant: -5),
+            syncDotView.trailingAnchor.constraint(equalTo: syncNowBtn.leadingAnchor, constant: -6),
             syncDotView.centerYAnchor.constraint(equalTo: headerBar.centerYAnchor),
             syncDotView.widthAnchor.constraint(equalToConstant: 8),
             syncDotView.heightAnchor.constraint(equalToConstant: 8),
-
-            countPillLabel.trailingAnchor.constraint(lessThanOrEqualTo: syncDotView.leadingAnchor, constant: -10),
 
             headerSep.leadingAnchor.constraint(equalTo: headerBar.leadingAnchor),
             headerSep.trailingAnchor.constraint(equalTo: headerBar.trailingAnchor),
             headerSep.bottomAnchor.constraint(equalTo: headerBar.bottomAnchor),
 
-            gridScroll.topAnchor.constraint(equalTo: headerBar.bottomAnchor),
-            gridScroll.leadingAnchor.constraint(equalTo: rightPane.leadingAnchor),
-            gridScroll.trailingAnchor.constraint(equalTo: rightPane.trailingAnchor),
+            subBar.topAnchor.constraint(equalTo: headerBar.bottomAnchor),
+            subBar.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            subBar.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            subBar.heightAnchor.constraint(equalToConstant: 40),
+
+            sectionSegment.leadingAnchor.constraint(equalTo: subBar.leadingAnchor, constant: 20),
+            sectionSegment.centerYAnchor.constraint(equalTo: subBar.centerYAnchor),
+
+            subVDiv.leadingAnchor.constraint(equalTo: sectionSegment.trailingAnchor, constant: 12),
+            subVDiv.centerYAnchor.constraint(equalTo: subBar.centerYAnchor),
+            subVDiv.heightAnchor.constraint(equalToConstant: 18),
+
+            filterStack.leadingAnchor.constraint(equalTo: subVDiv.trailingAnchor, constant: 12),
+            filterStack.centerYAnchor.constraint(equalTo: subBar.centerYAnchor),
+            filterStack.trailingAnchor.constraint(lessThanOrEqualTo: sortPopup.leadingAnchor, constant: -10),
+
+            breadcrumbRow.leadingAnchor.constraint(equalTo: subVDiv.trailingAnchor, constant: 12),
+            breadcrumbRow.centerYAnchor.constraint(equalTo: subBar.centerYAnchor),
+            breadcrumbRow.trailingAnchor.constraint(lessThanOrEqualTo: sortPopup.leadingAnchor, constant: -10),
+
+            viewModeSegment.trailingAnchor.constraint(equalTo: subBar.trailingAnchor, constant: -20),
+            viewModeSegment.centerYAnchor.constraint(equalTo: subBar.centerYAnchor),
+
+            sortPopup.trailingAnchor.constraint(equalTo: viewModeSegment.leadingAnchor, constant: -8),
+            sortPopup.centerYAnchor.constraint(equalTo: subBar.centerYAnchor),
+
+            subSep.leadingAnchor.constraint(equalTo: subBar.leadingAnchor),
+            subSep.trailingAnchor.constraint(equalTo: subBar.trailingAnchor),
+            subSep.bottomAnchor.constraint(equalTo: subBar.bottomAnchor),
+
+            gridScroll.topAnchor.constraint(equalTo: subBar.bottomAnchor),
+            gridScroll.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            gridScroll.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             gridScroll.bottomAnchor.constraint(equalTo: footerSep.topAnchor),
 
-            docScroll.topAnchor.constraint(equalTo: headerBar.bottomAnchor),
-            docScroll.leadingAnchor.constraint(equalTo: rightPane.leadingAnchor),
-            docScroll.trailingAnchor.constraint(equalTo: rightPane.trailingAnchor),
+            docScroll.topAnchor.constraint(equalTo: subBar.bottomAnchor),
+            docScroll.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            docScroll.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             docScroll.bottomAnchor.constraint(equalTo: footerSep.topAnchor),
 
-            footerSep.leadingAnchor.constraint(equalTo: rightPane.leadingAnchor),
-            footerSep.trailingAnchor.constraint(equalTo: rightPane.trailingAnchor),
+            footerSep.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            footerSep.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             footerSep.bottomAnchor.constraint(equalTo: statusFooter.topAnchor, constant: -4),
 
-            statusFooter.leadingAnchor.constraint(equalTo: rightPane.leadingAnchor, constant: 16),
+            statusFooter.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
             statusFooter.trailingAnchor.constraint(lessThanOrEqualTo: footerProgressBar.leadingAnchor, constant: -10),
-            statusFooter.bottomAnchor.constraint(equalTo: rightPane.bottomAnchor, constant: -5),
+            statusFooter.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -5),
 
-            footerCancelSyncBtn.trailingAnchor.constraint(equalTo: rightPane.trailingAnchor, constant: -12),
+            footerCancelSyncBtn.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
             footerCancelSyncBtn.centerYAnchor.constraint(equalTo: statusFooter.centerYAnchor),
             footerCancelSyncBtn.widthAnchor.constraint(equalToConstant: 18),
             footerCancelSyncBtn.heightAnchor.constraint(equalToConstant: 18),
@@ -987,18 +1462,15 @@ final class MacLibraryViewController: NSViewController,
             emptyChooseBtn.centerXAnchor.constraint(equalTo: emptyCard.centerXAnchor),
             emptyChooseBtn.bottomAnchor.constraint(equalTo: emptyCard.bottomAnchor, constant: -24)
         ])
-
-        splitView.addArrangedSubview(leftPane)
-        splitView.addArrangedSubview(rightPane)
-        splitView.setHoldingPriority(.defaultHigh, forSubviewAt: 0)
-        splitView.setHoldingPriority(.defaultLow, forSubviewAt: 1)
     }
+
+    // MARK: - Public Workspace Hooks & Natural Trackpad Folder Navigation
 
     func setTabActive(_ active: Bool) {
         isActiveTab = active
         if active && needsReloadWhenShown {
             needsReloadWhenShown = false
-            rebuildSidebarAndList()
+            rebuildVisibleEntries()
         }
     }
 
@@ -1010,6 +1482,75 @@ final class MacLibraryViewController: NSViewController,
         MacPreferences.shared.libraryDisplayMode = mode
         viewModeSegment.selectedSegment = (mode == .grid) ? 0 : 1
         applyDisplayMode(animated: true)
+    }
+
+    func navigateBackFolder() {
+        if activeSection == .journals {
+            setActiveSection(.documents)
+            return
+        }
+        if let prev = folderBackStack.popLast() {
+            folderForwardStack.append(currentFolder)
+            currentFolder = prev
+            rebuildVisibleEntries()
+        } else if !currentFolder.isEmpty {
+            folderForwardStack.append(currentFolder)
+            let parent = (currentFolder as NSString).deletingLastPathComponent
+            currentFolder = (parent == "." || parent == "/") ? "" : parent
+            rebuildVisibleEntries()
+        }
+    }
+
+    func navigateForwardFolder() {
+        if activeSection == .documents {
+            if let next = folderForwardStack.popLast() {
+                folderBackStack.append(currentFolder)
+                currentFolder = next
+                rebuildVisibleEntries()
+                return
+            }
+            if currentFolder.isEmpty {
+                setActiveSection(.journals)
+            }
+        }
+    }
+
+    private func openFolder(_ relativePath: String) {
+        let norm = relativePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard norm != currentFolder else { return }
+        folderBackStack.append(currentFolder)
+        folderForwardStack.removeAll()
+        quickFilter = .all
+        currentFolder = norm
+        rebuildVisibleEntries()
+    }
+
+    private func canSwipeHorizontal(delta: Int) -> Bool {
+        if delta < 0 {
+            if activeSection == .journals { return true }
+            return !currentFolder.isEmpty || !folderBackStack.isEmpty
+        } else {
+            if activeSection == .documents {
+                return !folderForwardStack.isEmpty || currentFolder.isEmpty
+            }
+            return false
+        }
+    }
+
+    private func handleHorizontalSwipe(delta: Int) {
+        if delta < 0 {
+            navigateBackFolder()
+        } else if delta > 0 {
+            navigateForwardFolder()
+        }
+    }
+
+    private func setActiveSection(_ section: MacLibrarySection) {
+        guard activeSection != section else { return }
+        activeSection = section
+        sectionSegment.selectedSegment = section.rawValue
+        searchField.placeholderString = (section == .journals) ? "Search journals…" : "Search documents & folders…"
+        rebuildVisibleEntries()
     }
 
     private func applyDisplayMode(animated: Bool) {
@@ -1040,7 +1581,7 @@ final class MacLibraryViewController: NSViewController,
             .sink { [weak self] _, _ in
                 guard let self else { return }
                 if self.isActiveTab {
-                    self.rebuildSidebarAndList()
+                    self.rebuildVisibleEntries()
                 } else {
                     self.needsReloadWhenShown = true
                 }
@@ -1050,7 +1591,7 @@ final class MacLibraryViewController: NSViewController,
         vault.$vaultURL
             .receive(on: DispatchQueue.main)
             .sink { [weak self] url in
-                self?.vaultNameLabel.stringValue = url?.lastPathComponent ?? "No Vault Selected"
+                self?.vaultPillBtn.title = url?.lastPathComponent ?? "Choose Vault…"
             }
             .store(in: &cancellables)
 
@@ -1067,8 +1608,177 @@ final class MacLibraryViewController: NSViewController,
             .store(in: &cancellables)
     }
 
+    private func refreshFilterPillStyles() {
+        for btn in filterButtons {
+            let selected = (btn.tag == quickFilter.rawValue)
+            btn.layer?.backgroundColor = selected ? DesignTokens.nsAccent.cgColor : DesignTokens.nsControlFill.cgColor
+            btn.contentTintColor = selected ? .white : .secondaryLabelColor
+            btn.font = NSFont.systemFont(ofSize: 12, weight: selected ? .semibold : .medium)
+            let attrs: [NSAttributedString.Key: Any] = [
+                .foregroundColor: selected ? NSColor.white : NSColor.secondaryLabelColor,
+                .font: NSFont.systemFont(ofSize: 12, weight: selected ? .semibold : .medium)
+            ]
+            if let f = MacLibraryQuickFilter(rawValue: btn.tag) {
+                btn.attributedTitle = NSAttributedString(string: " \(f.title)  ", attributes: attrs)
+            }
+        }
+    }
+
+    private func rebuildBreadcrumbs() {
+        for v in breadcrumbItemsStack.arrangedSubviews {
+            breadcrumbItemsStack.removeArrangedSubview(v)
+            v.removeFromSuperview()
+        }
+        navBackBtn.isEnabled = !currentFolder.isEmpty || !folderBackStack.isEmpty
+        navFwdBtn.isEnabled = !folderForwardStack.isEmpty
+
+        let rootBtn = NSButton(title: "Documents", target: self, action: #selector(breadcrumbRootClicked))
+        rootBtn.isBordered = false
+        rootBtn.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
+        rootBtn.contentTintColor = DesignTokens.nsAccent
+        breadcrumbItemsStack.addArrangedSubview(rootBtn)
+
+        let parts = currentFolder.split(separator: "/").map(String.init)
+        var acc = ""
+        for (idx, part) in parts.enumerated() {
+            acc = acc.isEmpty ? part : "\(acc)/\(part)"
+            let sep = NSTextField(labelWithString: "›")
+            sep.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
+            sep.textColor = .tertiaryLabelColor
+            breadcrumbItemsStack.addArrangedSubview(sep)
+
+            let isLast = (idx == parts.count - 1)
+            let segBtn = NSButton(title: part, target: self, action: #selector(breadcrumbSegmentClicked(_:)))
+            segBtn.isBordered = false
+            segBtn.identifier = NSUserInterfaceItemIdentifier(acc)
+            segBtn.font = NSFont.systemFont(ofSize: 12.5, weight: isLast ? .bold : .medium)
+            segBtn.contentTintColor = isLast ? .labelColor : DesignTokens.nsAccent
+            breadcrumbItemsStack.addArrangedSubview(segBtn)
+        }
+    }
+
+    private func rebuildVisibleEntries() {
+        let q = searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isSearching = !q.isEmpty
+
+        // Validate currentFolder still exists if vault changed
+        if !currentFolder.isEmpty && !vault.allFolders.contains(where: { $0.relativePath == currentFolder }) {
+            currentFolder = ""
+            folderBackStack.removeAll()
+            folderForwardStack.removeAll()
+        }
+
+        // Sub-bar visibility: Quick Filter pills at Documents root; Breadcrumb bar inside subfolders
+        let showBreadcrumbs = (activeSection == .documents && !currentFolder.isEmpty)
+        let showFilters = (activeSection == .documents && currentFolder.isEmpty && !isSearching)
+        filterStack.isHidden = !showFilters
+        breadcrumbRow.isHidden = !showBreadcrumbs
+        if showBreadcrumbs { rebuildBreadcrumbs() }
+        if showFilters { refreshFilterPillStyles() }
+
+        // Section Title (identical to iPadOS navigationHeaderTitle)
+        if activeSection == .journals {
+            sectionTitleLabel.stringValue = "Journals"
+        } else if !currentFolder.isEmpty {
+            sectionTitleLabel.stringValue = (currentFolder as NSString).lastPathComponent
+        } else {
+            sectionTitleLabel.stringValue = "Documents"
+        }
+
+        // 1. Folders visible at current depth (exact match to iPadOS LibraryView!)
+        var visibleFolders: [FolderItem] = []
+        if activeSection == .documents && quickFilter == .all {
+            if isSearching {
+                visibleFolders = vault.allFolders.filter { $0.name.lowercased().contains(q) }
+            } else {
+                visibleFolders = vault.allFolders.filter { folder in
+                    let parent = (folder.relativePath as NSString).deletingLastPathComponent
+                    let normParent = (parent == "." || parent == "/") ? "" : parent
+                    if currentFolder.isEmpty && folder.relativePath == "Journals" { return false }
+                    return normParent == currentFolder
+                }
+            }
+        }
+
+        // 2. Documents visible in current scope
+        let filteredPDFs: [PDFItem]
+        if activeSection == .journals {
+            let journals = vault.pdfs.filter { $0.isHobonichi }
+            filteredPDFs = isSearching ? journals.filter { $0.name.lowercased().contains(q) } : journals
+        } else if isSearching {
+            filteredPDFs = vault.pdfs.filter {
+                $0.name.lowercased().contains(q) || $0.relativeFolder.lowercased().contains(q)
+            }
+        } else if quickFilter == .recent {
+            let byRel = Dictionary(uniqueKeysWithValues: vault.pdfs.map { ($0.relativePath, $0) })
+            filteredPDFs = vault.recentPaths.compactMap { byRel[$0] }
+        } else if quickFilter == .favorites {
+            filteredPDFs = vault.pdfs.filter { vault.favoritePaths.contains($0.relativePath) }
+        } else if quickFilter == .annotated {
+            filteredPDFs = vault.pdfs.filter { $0.hasInk }
+        } else {
+            filteredPDFs = vault.pdfs.filter { item in
+                let folder = (item.relativeFolder == "." || item.relativeFolder == "/") ? "" : item.relativeFolder
+                if currentFolder.isEmpty && item.isHobonichi { return false }
+                return folder == currentFolder
+            }
+        }
+
+        let sortedPDFs: [PDFItem]
+        if quickFilter == .recent && !isSearching && activeSection == .documents {
+            sortedPDFs = filteredPDFs
+        } else {
+            switch MacPreferences.shared.librarySortMode {
+            case .date:
+                sortedPDFs = filteredPDFs.sorted { $0.modifiedAt > $1.modifiedAt }
+            case .name:
+                sortedPDFs = filteredPDFs.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+            case .annotated:
+                sortedPDFs = filteredPDFs.sorted {
+                    if $0.hasInk != $1.hasInk { return $0.hasInk && !$1.hasInk }
+                    return $0.modifiedAt > $1.modifiedAt
+                }
+            }
+        }
+
+        visibleDocumentCount = sortedPDFs.count
+        countPillLabel.stringValue = " \(sortedPDFs.count) "
+
+        var nextGrid: [MacLibraryGridEntry] = []
+        if vault.vaultURL != nil && !isSearching {
+            nextGrid.append(.newTile(isJournals: activeSection == .journals))
+        }
+        for f in visibleFolders { nextGrid.append(.folder(f)) }
+        for p in sortedPDFs { nextGrid.append(.document(p)) }
+        gridEntries = nextGrid
+
+        var nextList: [MacLibraryListRow] = []
+        for f in visibleFolders { nextList.append(.folder(f)) }
+        for p in sortedPDFs { nextList.append(.document(p)) }
+        listRows = nextList
+
+        if MacPreferences.shared.libraryDisplayMode == .grid {
+            gridView.reloadData()
+        } else {
+            docTable.reloadData()
+        }
+
+        let showEmptyCard = (vault.vaultURL == nil) || (isSearching && visibleFolders.isEmpty && sortedPDFs.isEmpty)
+        emptyCard.isHidden = !showEmptyCard
+        emptyChooseBtn.isHidden = (vault.vaultURL != nil)
+        if vault.vaultURL == nil {
+            emptyTitle.stringValue = "Connect Your Obsidian Vault"
+            emptySub.stringValue = "Choose your vault folder to browse PDFs, view iPad notes, and sync with Google Drive."
+        } else if isSearching {
+            emptyTitle.stringValue = "No Matches Found"
+            emptySub.stringValue = "No PDFs or folders matching \"\(searchField.stringValue)\"."
+        }
+
+        updateFooterAndSyncUI(status: syncManager.statusText, progress: syncManager.syncProgressText)
+    }
+
     private func updateFooterAndSyncUI(status: String, progress: String) {
-        let countLabel = "\(filteredItems.count) document\(filteredItems.count == 1 ? "" : "s")"
+        let countLabel = "\(visibleDocumentCount) document\(visibleDocumentCount == 1 ? "" : "s")"
         let active = syncManager.isTransferActive
         let frac = syncManager.syncProgressFraction
         let speed = syncManager.syncSpeedText
@@ -1112,125 +1822,40 @@ final class MacLibraryViewController: NSViewController,
         }
     }
 
+    // MARK: - Actions
+
+    @objc private func sectionSegmentChanged() {
+        setActiveSection(MacLibrarySection(rawValue: sectionSegment.selectedSegment) ?? .documents)
+    }
+
+    @objc private func filterPillClicked(_ sender: NSButton) {
+        quickFilter = MacLibraryQuickFilter(rawValue: sender.tag) ?? .all
+        rebuildVisibleEntries()
+    }
+
+    @objc private func backFolderClicked() {
+        navigateBackFolder()
+    }
+
+    @objc private func forwardFolderClicked() {
+        navigateForwardFolder()
+    }
+
+    @objc private func breadcrumbRootClicked() {
+        openFolder("")
+    }
+
+    @objc private func breadcrumbSegmentClicked(_ sender: NSButton) {
+        if let path = sender.identifier?.rawValue {
+            openFolder(path)
+        }
+    }
+
     @objc private func cancelFooterSyncAction() {
         syncManager.cancelActiveTransfer()
     }
 
-    private func currentFolderPath() -> String {
-        guard selectedSidebarIndex >= 0 && selectedSidebarIndex < sidebarEntries.count else { return "" }
-        if case .folder(let f) = sidebarEntries[selectedSidebarIndex] { return f.relativePath }
-        return ""
-    }
-
-    private func rebuildSidebarAndList() {
-        var annCount = 0
-        var jourCount = 0
-        for item in vault.pdfs {
-            if item.hasInk { annCount += 1 }
-            if item.isHobonichi { jourCount += 1 }
-        }
-        cachedAnnotatedCount = annCount
-        cachedJournalCount = jourCount
-
-        var entries: [MacLibrarySidebarEntry] = [
-            .header("LIBRARY"),
-            .allPDFs,
-            .recent,
-            .favorites,
-            .annotated,
-            .journals
-        ]
-        if !vault.allFolders.isEmpty {
-            entries.append(.header("FOLDERS"))
-            for folder in vault.allFolders {
-                entries.append(.folder(folder))
-            }
-        }
-        sidebarEntries = entries
-        if let matchedIdx = sidebarEntries.firstIndex(where: { $0.selectionKey == selectedSidebarKey }) {
-            selectedSidebarIndex = matchedIdx
-        } else if selectedSidebarIndex < 0 || selectedSidebarIndex >= sidebarEntries.count {
-            selectedSidebarIndex = 1
-            selectedSidebarKey = "all"
-        }
-        sidebarTable.reloadData()
-        sidebarTable.selectRowIndexes(IndexSet(integer: selectedSidebarIndex), byExtendingSelection: false)
-        rebuildFilteredList()
-    }
-
-    private func rebuildFilteredList() {
-        let q = searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let base: [PDFItem]
-        let entry = (selectedSidebarIndex >= 0 && selectedSidebarIndex < sidebarEntries.count)
-            ? sidebarEntries[selectedSidebarIndex]
-            : .allPDFs
-
-        switch entry {
-        case .recent:
-            sectionTitleLabel.stringValue = "Recent"
-            let byRel = Dictionary(uniqueKeysWithValues: vault.pdfs.map { ($0.relativePath, $0) })
-            base = vault.recentPaths.compactMap { byRel[$0] }
-        case .favorites:
-            sectionTitleLabel.stringValue = "Favorites"
-            base = vault.pdfs.filter { vault.favoritePaths.contains($0.relativePath) }
-        case .annotated:
-            sectionTitleLabel.stringValue = "Annotated"
-            base = vault.pdfs.filter { $0.hasInk }
-        case .journals:
-            sectionTitleLabel.stringValue = "Hobonichi Journals"
-            base = vault.pdfs.filter { $0.isHobonichi }
-        case .folder(let f):
-            sectionTitleLabel.stringValue = f.relativePath.replacingOccurrences(of: "/", with: " › ")
-            let prefix = f.relativePath + "/"
-            base = vault.pdfs.filter { $0.relativeFolder == f.relativePath || $0.relativeFolder.hasPrefix(prefix) }
-        default:
-            sectionTitleLabel.stringValue = "All Documents"
-            base = vault.pdfs
-        }
-
-        let matched: [PDFItem] = q.isEmpty ? base : base.filter {
-            $0.name.lowercased().contains(q) || $0.relativeFolder.lowercased().contains(q)
-        }
-
-        switch MacPreferences.shared.librarySortMode {
-        case .date:
-            filteredItems = matched.sorted { $0.modifiedAt > $1.modifiedAt }
-        case .name:
-            filteredItems = matched.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-        case .annotated:
-            filteredItems = matched.sorted {
-                if $0.hasInk != $1.hasInk { return $0.hasInk && !$1.hasInk }
-                return $0.modifiedAt > $1.modifiedAt
-            }
-        }
-
-        countPillLabel.stringValue = " \(filteredItems.count) "
-        if MacPreferences.shared.libraryDisplayMode == .grid {
-            gridView.reloadData()
-        } else {
-            docTable.reloadData()
-        }
-
-        let isEmpty = filteredItems.isEmpty
-        emptyCard.isHidden = !isEmpty
-        emptyChooseBtn.isHidden = (vault.vaultURL != nil)
-
-        if vault.vaultURL == nil {
-            emptyTitle.stringValue = "Connect Your Obsidian Vault"
-            emptySub.stringValue = "Choose your vault folder to browse PDFs, view iPad notes, and sync with Google Drive."
-        } else if !q.isEmpty {
-            emptyTitle.stringValue = "No Matches Found"
-            emptySub.stringValue = "No PDFs matching \"\(searchField.stringValue)\"."
-        } else {
-            emptyTitle.stringValue = "No Documents Here"
-            emptySub.stringValue = "Click + New to create a notebook, journal, or import a PDF."
-        }
-        updateFooterAndSyncUI(status: syncManager.statusText, progress: syncManager.syncProgressText)
-    }
-
-    // MARK: - Actions (+ New Creation, Sort, View Mode, Vault, Context Menu)
-
-    @objc private func showNewCreationMenu(_ sender: NSButton) {
+    private func showNewCreationMenu(anchoredTo view: NSView) {
         let m = NSMenu()
         m.addItem(withTitle: "New Ruled Notebook…", action: #selector(createNotebookAction), keyEquivalent: "")
         m.addItem(withTitle: "New Hobonichi Journal…", action: #selector(createJournalAction), keyEquivalent: "")
@@ -1238,8 +1863,7 @@ final class MacLibraryViewController: NSViewController,
         m.addItem(.separator())
         m.addItem(withTitle: "Import PDF into Vault…", action: #selector(importPDFAction), keyEquivalent: "")
         for item in m.items { item.target = self }
-        let pt = NSPoint(x: 0, y: sender.bounds.height + 4)
-        m.popUp(positioning: nil, at: pt, in: sender)
+        m.popUp(positioning: nil, at: NSPoint(x: view.bounds.midX, y: view.bounds.midY), in: view)
     }
 
     @objc private func createNotebookAction() {
@@ -1254,9 +1878,9 @@ final class MacLibraryViewController: NSViewController,
         alert.addButton(withTitle: "Cancel")
         if alert.runModal() == .alertFirstButtonReturn {
             let title = tf.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let res = try? vault.createNotebook(title: title.isEmpty ? "Untitled Notebook" : title, template: .lined, coverID: 0, inFolder: currentFolderPath()) {
+            if let res = try? vault.createNotebook(title: title.isEmpty ? "Untitled Notebook" : title, template: .lined, coverID: 0, inFolder: currentFolder) {
                 syncManager.uploadNewBookToDrive(pdfURL: res.url, relativePath: res.relPath)
-                let item = PDFItem(id: res.url.standardizedFileURL.path, url: res.url, name: res.url.deletingPathExtension().lastPathComponent, relativeFolder: currentFolderPath(), relativePath: res.relPath, modifiedAt: Date(), hasInk: false, isHobonichi: false)
+                let item = PDFItem(id: res.url.standardizedFileURL.path, url: res.url, name: res.url.deletingPathExtension().lastPathComponent, relativeFolder: currentFolder, relativePath: res.relPath, modifiedAt: Date(), hasInk: false, isHobonichi: false)
                 onOpenPDF?(item)
             }
         }
@@ -1293,8 +1917,7 @@ final class MacLibraryViewController: NSViewController,
         alert.addButton(withTitle: "Create")
         alert.addButton(withTitle: "Cancel")
         if alert.runModal() == .alertFirstButtonReturn {
-            let parent = currentFolderPath()
-            try? vault.createFolder(name: tf.stringValue, inFolder: parent)
+            try? vault.createFolder(name: tf.stringValue, inFolder: currentFolder)
             if syncManager.config.isConnected && syncManager.config.autoSync {
                 Task { _ = await syncManager.syncVault(vault: vault, force: true) }
             }
@@ -1309,7 +1932,7 @@ final class MacLibraryViewController: NSViewController,
         panel.canChooseDirectories = false
         if panel.runModal() == .OK {
             for url in panel.urls {
-                if let res = try? vault.importPDFCopy(from: url, intoFolder: currentFolderPath()) {
+                if let res = try? vault.importPDFCopy(from: url, intoFolder: currentFolder) {
                     syncManager.uploadNewBookToDrive(pdfURL: res.url, relativePath: res.relPath)
                 }
             }
@@ -1319,7 +1942,7 @@ final class MacLibraryViewController: NSViewController,
     @objc private func sortModeChanged() {
         let idx = max(0, min(MacLibrarySortMode.allCases.count - 1, sortPopup.indexOfSelectedItem))
         MacPreferences.shared.librarySortMode = MacLibrarySortMode.allCases[idx]
-        rebuildFilteredList()
+        rebuildVisibleEntries()
     }
 
     @objc private func viewModeSegmentChanged() {
@@ -1335,6 +1958,9 @@ final class MacLibraryViewController: NSViewController,
         panel.prompt = "Select Vault"
         panel.message = "Select your Obsidian Vault folder (or folder containing your PDFs)."
         if panel.runModal() == .OK, let url = panel.url {
+            currentFolder = ""
+            folderBackStack.removeAll()
+            folderForwardStack.removeAll()
             vault.setVaultFolder(url)
             if syncManager.config.isConnected {
                 Task { _ = await syncManager.syncVault(vault: vault, force: true) }
@@ -1355,11 +1981,11 @@ final class MacLibraryViewController: NSViewController,
     func controlTextDidChange(_ obj: Notification) {
         searchDebounce?.cancel()
         if vault.pdfs.count < 80 {
-            rebuildFilteredList()
+            rebuildVisibleEntries()
             return
         }
         let work = DispatchWorkItem { [weak self] in
-            self?.rebuildFilteredList()
+            self?.rebuildVisibleEntries()
         }
         searchDebounce = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: work)
@@ -1367,8 +1993,11 @@ final class MacLibraryViewController: NSViewController,
 
     @objc private func tableDoubleClicked() {
         let row = docTable.selectedRow
-        guard row >= 0, row < filteredItems.count else { return }
-        openPDFItem(filteredItems[row])
+        guard row >= 0, row < listRows.count else { return }
+        switch listRows[row] {
+        case .folder(let f): openFolder(f.relativePath)
+        case .document(let item): openPDFItem(item)
+        }
     }
 
     private func openPDFItem(_ item: PDFItem) {
@@ -1376,7 +2005,7 @@ final class MacLibraryViewController: NSViewController,
         onOpenPDF?(item)
     }
 
-    private var activeContextItem: PDFItem?
+    // MARK: - Context Menus (Documents & Folders)
 
     private func makeMenu(for item: PDFItem) -> NSMenu {
         activeContextItem = item
@@ -1391,6 +2020,16 @@ final class MacLibraryViewController: NSViewController,
         m.addItem(withTitle: "Move to Folder…", action: #selector(ctxMovePDF), keyEquivalent: "")
         m.addItem(.separator())
         m.addItem(withTitle: "Move to Trash", action: #selector(ctxDeletePDF), keyEquivalent: "")
+        for mi in m.items { mi.target = self }
+        return m
+    }
+
+    private func makeFolderMenu(for folder: FolderItem) -> NSMenu {
+        activeContextFolder = folder
+        let m = NSMenu()
+        m.addItem(withTitle: "Open Folder", action: #selector(ctxOpenFolder), keyEquivalent: "")
+        m.addItem(.separator())
+        m.addItem(withTitle: "Move Folder to Trash…", action: #selector(ctxDeleteFolder), keyEquivalent: "")
         for mi in m.items { mi.target = self }
         return m
     }
@@ -1416,8 +2055,37 @@ final class MacLibraryViewController: NSViewController,
             return item
         }
         let row = docTable.clickedRow >= 0 ? docTable.clickedRow : docTable.selectedRow
-        guard row >= 0, row < filteredItems.count else { return activeContextItem }
-        return filteredItems[row]
+        if row >= 0, row < listRows.count, case .document(let item) = listRows[row] {
+            return item
+        }
+        return activeContextItem
+    }
+
+    @objc private func ctxOpenFolder() {
+        guard let f = activeContextFolder else { return }
+        openFolder(f.relativePath)
+    }
+
+    @objc private func ctxDeleteFolder() {
+        guard let folder = activeContextFolder else { return }
+        let alert = NSAlert()
+        alert.messageText = "Move Folder \"\(folder.name)\" to Trash?"
+        let countDesc = folder.pdfCount > 0 ? " (including \(folder.pdfCount) document\(folder.pdfCount == 1 ? "" : "s"))" : ""
+        alert.informativeText = syncManager.config.isConnected
+            ? "Removes this folder\(countDesc) locally and moves it to .PencilInk-Trash on Google Drive (auto-deleted after 120 days)."
+            : "Removes this folder\(countDesc) from your vault."
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Move to Trash")
+        alert.addButton(withTitle: "Cancel")
+        if alert.runModal() == .alertFirstButtonReturn {
+            let relFolder = folder.relativePath
+            let prefix = relFolder + "/"
+            let contained = vault.pdfs.filter { $0.relativeFolder == relFolder || $0.relativePath.hasPrefix(prefix) }.map { $0.relativePath }
+            onWillDeletePaths?(contained)
+            let deletedPaths = (try? vault.deleteFolder(folder)) ?? contained
+            rebuildVisibleEntries()
+            Task { _ = await syncManager.deleteFolderOnDrive(relativeFolderPath: relFolder, containedPDFRelativePaths: deletedPaths) }
+        }
     }
 
     @objc private func ctxOpenPDF() {
@@ -1428,13 +2096,13 @@ final class MacLibraryViewController: NSViewController,
     @objc private func ctxToggleFavorite() {
         guard let item = resolveContextItem() else { return }
         vault.toggleFavorite(item.relativePath)
-        rebuildFilteredList()
+        rebuildVisibleEntries()
     }
 
     @objc private func ctxCycleColor() {
         guard let item = resolveContextItem() else { return }
         vault.cycleCoverColor(for: item)
-        rebuildFilteredList()
+        rebuildVisibleEntries()
     }
 
     @objc private func ctxDuplicatePDF() {
@@ -1545,227 +2213,90 @@ final class MacLibraryViewController: NSViewController,
         }
     }
 
-    private func makeSidebarContextMenu() -> NSMenu {
-        let m = NSMenu()
-        m.delegate = self
-        return m
-    }
-
-    func menuNeedsUpdate(_ menu: NSMenu) {
-        guard menu === sidebarTable.menu else { return }
-        menu.removeAllItems()
-        let row = sidebarTable.clickedRow
-        guard row >= 0 && row < sidebarEntries.count, case .folder(let f) = sidebarEntries[row] else {
-            return
-        }
-        let del = NSMenuItem(title: "Move \"\(f.name)\" to Trash…", action: #selector(ctxDeleteSidebarFolder), keyEquivalent: "")
-        del.target = self
-        menu.addItem(del)
-    }
-
-    @objc private func ctxDeleteSidebarFolder() {
-        let row = sidebarTable.clickedRow >= 0 ? sidebarTable.clickedRow : sidebarTable.selectedRow
-        guard row >= 0 && row < sidebarEntries.count else { return }
-        guard case .folder(let folder) = sidebarEntries[row] else { return }
-
-        let alert = NSAlert()
-        alert.messageText = "Move Folder \"\(folder.name)\" to Trash?"
-        let countDesc = folder.pdfCount > 0 ? " (including \(folder.pdfCount) document\(folder.pdfCount == 1 ? "" : "s"))" : ""
-        alert.informativeText = syncManager.config.isConnected
-            ? "Removes this folder\(countDesc) locally and moves it to .PencilInk-Trash on Google Drive (auto-deleted after 120 days)."
-            : "Removes this folder\(countDesc) from your vault."
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: "Move to Trash")
-        alert.addButton(withTitle: "Cancel")
-        if alert.runModal() == .alertFirstButtonReturn {
-            let relFolder = folder.relativePath
-            let prefix = relFolder + "/"
-            let contained = vault.pdfs.filter { $0.relativeFolder == relFolder || $0.relativePath.hasPrefix(prefix) }.map { $0.relativePath }
-            onWillDeletePaths?(contained)
-            let deletedPaths = (try? vault.deleteFolder(folder)) ?? contained
-            selectedSidebarIndex = 1
-            selectedSidebarKey = "all"
-            rebuildSidebarAndList()
-            Task { _ = await syncManager.deleteFolderOnDrive(relativeFolderPath: relFolder, containedPDFRelativePaths: deletedPaths) }
-        }
-    }
-
-    // MARK: - NSCollectionViewDataSource & Delegate (Grid Cover Shelf)
+    // MARK: - NSCollectionViewDataSource & Delegate (Unified Mixed Grid)
 
     func collectionView(_ collectionView: NSCollectionView, numberOfItemsInSection section: Int) -> Int {
-        filteredItems.count
+        gridEntries.count
     }
 
     func collectionView(_ collectionView: NSCollectionView, itemForRepresentedObjectAt indexPath: IndexPath) -> NSCollectionViewItem {
-        let itemView = collectionView.makeItem(withIdentifier: MacDocumentGridItem.reuseID, for: indexPath)
-        guard let card = itemView as? MacDocumentGridItem, indexPath.item < filteredItems.count else {
+        guard indexPath.item < gridEntries.count else {
+            return collectionView.makeItem(withIdentifier: MacDocumentGridItem.reuseID, for: indexPath)
+        }
+        switch gridEntries[indexPath.item] {
+        case .newTile(let isJournals):
+            let itemView = collectionView.makeItem(withIdentifier: MacNewTileGridItem.reuseID, for: indexPath)
+            if let tile = itemView as? MacNewTileGridItem {
+                tile.configure(isJournals: isJournals)
+                tile.onTrigger = { [weak self] anchorView in
+                    guard let self else { return }
+                    if isJournals {
+                        self.createJournalAction()
+                    } else {
+                        self.showNewCreationMenu(anchoredTo: anchorView)
+                    }
+                }
+            }
+            return itemView
+
+        case .folder(let folder):
+            let itemView = collectionView.makeItem(withIdentifier: MacFolderGridItem.reuseID, for: indexPath)
+            if let card = itemView as? MacFolderGridItem {
+                card.configure(folder: folder)
+                card.onOpen = { [weak self] f in self?.openFolder(f.relativePath) }
+                card.contextMenuProvider = { [weak self] f in self?.makeFolderMenu(for: f) ?? NSMenu() }
+            }
+            return itemView
+
+        case .document(let pdf):
+            let itemView = collectionView.makeItem(withIdentifier: MacDocumentGridItem.reuseID, for: indexPath)
+            if let card = itemView as? MacDocumentGridItem {
+                card.configure(
+                    item: pdf,
+                    isFavorite: vault.isFavorite(pdf.relativePath),
+                    dateString: dateFormatter.string(from: pdf.modifiedAt),
+                    vault: vault
+                )
+                card.onOpen = { [weak self] item in self?.openPDFItem(item) }
+                card.contextMenuProvider = { [weak self] item in self?.makeMenu(for: item) ?? NSMenu() }
+            }
             return itemView
         }
-        let pdf = filteredItems[indexPath.item]
-        card.configure(
-            item: pdf,
-            isFavorite: vault.isFavorite(pdf.relativePath),
-            dateString: dateFormatter.string(from: pdf.modifiedAt),
-            vault: vault
-        )
-        card.onOpen = { [weak self] item in
-            self?.openPDFItem(item)
-        }
-        card.contextMenuProvider = { [weak self] item in
-            self?.makeMenu(for: item) ?? NSMenu()
-        }
-        return card
     }
 
-    // MARK: - NSTableViewDataSource & Delegate (Sidebar + List View)
+    // MARK: - NSTableViewDataSource & Delegate (Unified List View)
 
     func numberOfRows(in tableView: NSTableView) -> Int {
-        if tableView === sidebarTable { return sidebarEntries.count }
-        return filteredItems.count
-    }
-
-    func tableView(_ tableView: NSTableView, isGroupRow row: Int) -> Bool {
-        guard tableView === sidebarTable, row < sidebarEntries.count else { return false }
-        if case .header = sidebarEntries[row] { return true }
-        return false
-    }
-
-    func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool {
-        if tableView === sidebarTable {
-            if case .header = sidebarEntries[row] { return false }
-        }
-        return true
-    }
-
-    func tableViewSelectionDidChange(_ notification: Notification) {
-        guard let tv = notification.object as? NSTableView, tv === sidebarTable else { return }
-        let row = sidebarTable.selectedRow
-        if row >= 0 && row < sidebarEntries.count {
-            if case .header = sidebarEntries[row] { return }
-            selectedSidebarIndex = row
-            selectedSidebarKey = sidebarEntries[row].selectionKey
-            rebuildFilteredList()
-        }
+        listRows.count
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        if tableView === sidebarTable {
-            guard row < sidebarEntries.count else { return nil }
-            let entry = sidebarEntries[row]
-            if case .header(let title) = entry {
-                let id = NSUserInterfaceItemIdentifier("SidebarHeader")
-                let cell = (tableView.makeView(withIdentifier: id, owner: self) as? NSTableCellView) ?? {
-                    let c = NSTableCellView()
-                    c.identifier = id
-                    let tf = NSTextField(labelWithString: "")
-                    tf.translatesAutoresizingMaskIntoConstraints = false
-                    tf.font = NSFont.systemFont(ofSize: 10, weight: .bold)
-                    tf.textColor = .tertiaryLabelColor
-                    c.addSubview(tf)
-                    c.textField = tf
-                    NSLayoutConstraint.activate([
-                        tf.leadingAnchor.constraint(equalTo: c.leadingAnchor, constant: 8),
-                        tf.centerYAnchor.constraint(equalTo: c.centerYAnchor)
-                    ])
-                    return c
-                }()
-                cell.textField?.stringValue = title
-                return cell
-            }
-
-            let id = NSUserInterfaceItemIdentifier("SidebarNav")
-            let cell = (tableView.makeView(withIdentifier: id, owner: self) as? NSTableCellView) ?? {
-                let c = NSTableCellView()
+        guard row < listRows.count else { return nil }
+        switch listRows[row] {
+        case .folder(let folder):
+            let id = NSUserInterfaceItemIdentifier("FolderRowCell")
+            let cell = (tableView.makeView(withIdentifier: id, owner: self) as? MacFolderRowCell) ?? {
+                let c = MacFolderRowCell()
                 c.identifier = id
-                let iv = NSImageView()
-                iv.translatesAutoresizingMaskIntoConstraints = false
-                c.addSubview(iv)
-                c.imageView = iv
-                let tf = NSTextField(labelWithString: "")
-                tf.translatesAutoresizingMaskIntoConstraints = false
-                tf.font = NSFont.systemFont(ofSize: 13, weight: .medium)
-                tf.lineBreakMode = .byTruncatingTail
-                c.addSubview(tf)
-                c.textField = tf
-                let cnt = NSTextField(labelWithString: "")
-                cnt.translatesAutoresizingMaskIntoConstraints = false
-                cnt.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
-                cnt.textColor = .tertiaryLabelColor
-                cnt.alignment = .right
-                cnt.tag = 77
-                c.addSubview(cnt)
-                let leadC = iv.leadingAnchor.constraint(equalTo: c.leadingAnchor, constant: 6)
-                leadC.identifier = "sidebarIconLeading"
-                NSLayoutConstraint.activate([
-                    leadC,
-                    iv.centerYAnchor.constraint(equalTo: c.centerYAnchor),
-                    iv.widthAnchor.constraint(equalToConstant: 16),
-                    iv.heightAnchor.constraint(equalToConstant: 16),
-                    tf.leadingAnchor.constraint(equalTo: iv.trailingAnchor, constant: 8),
-                    tf.centerYAnchor.constraint(equalTo: c.centerYAnchor),
-                    tf.trailingAnchor.constraint(lessThanOrEqualTo: cnt.leadingAnchor, constant: -6),
-                    cnt.trailingAnchor.constraint(equalTo: c.trailingAnchor, constant: -8),
-                    cnt.centerYAnchor.constraint(equalTo: c.centerYAnchor)
-                ])
                 return c
             }()
+            cell.configure(folder: folder)
+            return cell
 
-            let cntLabel = cell.viewWithTag(77) as? NSTextField
-            let iconLead = cell.constraints.first(where: { $0.identifier == "sidebarIconLeading" })
-            iconLead?.constant = 6
-            switch entry {
-            case .allPDFs:
-                cell.imageView?.image = Self.iconBooks
-                cell.imageView?.contentTintColor = DesignTokens.nsAccent
-                cell.textField?.stringValue = "All Documents"
-                cntLabel?.stringValue = "\(vault.pdfs.count)"
-            case .recent:
-                cell.imageView?.image = Self.iconClock
-                cell.imageView?.contentTintColor = .systemBlue
-                cell.textField?.stringValue = "Recent"
-                cntLabel?.stringValue = "\(vault.recentPaths.count)"
-            case .favorites:
-                cell.imageView?.image = Self.iconStar
-                cell.imageView?.contentTintColor = DesignTokens.nsWarmGold
-                cell.textField?.stringValue = "Favorites"
-                cntLabel?.stringValue = "\(vault.favoritePaths.count)"
-            case .annotated:
-                cell.imageView?.image = Self.iconHighlighter
-                cell.imageView?.contentTintColor = .systemPurple
-                cell.textField?.stringValue = "Annotated"
-                cntLabel?.stringValue = "\(cachedAnnotatedCount)"
-            case .journals:
-                cell.imageView?.image = Self.iconCalendar
-                cell.imageView?.contentTintColor = DesignTokens.nsWarmGold
-                cell.textField?.stringValue = "Journals"
-                cntLabel?.stringValue = "\(cachedJournalCount)"
-            case .folder(let f):
-                let depth = min(4, max(0, f.relativePath.split(separator: "/").count - 1))
-                iconLead?.constant = 6 + CGFloat(depth) * 14.0
-                cell.imageView?.image = Self.iconFolder
-                cell.imageView?.contentTintColor = Self.folderTint
-                cell.textField?.stringValue = f.name
-                cntLabel?.stringValue = f.pdfCount > 0 ? "\(f.pdfCount)" : ""
-            case .header:
-                break
-            }
+        case .document(let item):
+            let id = NSUserInterfaceItemIdentifier("DocRowCell")
+            let cell = (tableView.makeView(withIdentifier: id, owner: self) as? MacDocumentRowCell) ?? {
+                let c = MacDocumentRowCell()
+                c.identifier = id
+                return c
+            }()
+            cell.configure(
+                item: item,
+                isFavorite: vault.isFavorite(item.relativePath),
+                dateString: listDateFormatter.string(from: item.modifiedAt),
+                vault: vault
+            )
             return cell
         }
-
-        guard row < filteredItems.count else { return nil }
-        let item = filteredItems[row]
-        let id = NSUserInterfaceItemIdentifier("DocRowCell")
-        let cell = (tableView.makeView(withIdentifier: id, owner: self) as? MacDocumentRowCell) ?? {
-            let c = MacDocumentRowCell()
-            c.identifier = id
-            return c
-        }()
-        cell.configure(
-            item: item,
-            isFavorite: vault.isFavorite(item.relativePath),
-            dateString: listDateFormatter.string(from: item.modifiedAt),
-            vault: vault
-        )
-        return cell
     }
 }

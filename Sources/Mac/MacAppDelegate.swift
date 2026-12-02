@@ -215,12 +215,15 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidatio
         case #selector(menuHighlightSelection):
             return workspaceController?.hasTextSelection ?? false
         case #selector(menuExportAnnotatedPDF), #selector(menuToggleSidebar),
-             #selector(menuModeRead), #selector(menuModeHighlight), #selector(menuModeTextBox),
+             #selector(menuModeRead), #selector(menuModePen), #selector(menuModeHighlight), #selector(menuModeEraser), #selector(menuModeTextBox),
              #selector(menuToggleBookmark), #selector(menuZoomIn), #selector(menuZoomOut),
              #selector(menuZoomFit), #selector(menuToggleTwoUp):
             return hasReader
         case #selector(menuToggleHighQualityImages):
             menuItem.state = MacPreferences.shared.highQualityImages ? .on : .off
+            return true
+        case #selector(menuToggleAutoHideChrome):
+            menuItem.state = MacPreferences.shared.autoHideChromeInReadMode ? .on : .off
             return true
         case #selector(menuPaperOriginal):
             menuItem.state = (MacPreferences.shared.paperMode == .original) ? .on : .off
@@ -247,14 +250,19 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidatio
     @objc private func menuFind() { workspaceController?.focusSearchAction() }
     @objc private func menuHighlightSelection() { workspaceController?.highlightSelectionAction() }
     @objc private func menuModeRead() { workspaceController?.setToolMode(.read) }
+    @objc private func menuModePen() { workspaceController?.setToolMode(.pen) }
     @objc private func menuModeHighlight() { workspaceController?.setToolMode(.highlighter) }
+    @objc private func menuModeEraser() { workspaceController?.setToolMode(.eraser) }
     @objc private func menuModeTextBox() { workspaceController?.setToolMode(.textBox) }
+    @objc private func menuLibraryBack() { workspaceController?.navigateLibraryBack() }
+    @objc private func menuLibraryForward() { workspaceController?.navigateLibraryForward() }
     @objc private func menuToggleBookmark() { workspaceController?.toggleBookmarkAction() }
     @objc private func menuZoomIn() { workspaceController?.zoomInAction() }
     @objc private func menuZoomOut() { workspaceController?.zoomOutAction() }
     @objc private func menuZoomFit() { workspaceController?.zoomToFitAction() }
     @objc private func menuToggleTwoUp() { workspaceController?.toggleTwoUpAction() }
     @objc private func menuToggleHighQualityImages() { MacPreferences.shared.highQualityImages.toggle() }
+    @objc private func menuToggleAutoHideChrome() { MacPreferences.shared.autoHideChromeInReadMode.toggle() }
     @objc private func menuPaperOriginal() { MacPreferences.shared.paperMode = .original }
     @objc private func menuPaperSepia() { MacPreferences.shared.paperMode = .sepia }
     @objc private func menuLibraryGrid() { workspaceController?.setLibraryDisplayMode(.grid) }
@@ -322,9 +330,15 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidatio
         let rItem = NSMenuItem(title: "Read Mode", action: #selector(menuModeRead), keyEquivalent: "r")
         rItem.keyEquivalentModifierMask = [.command, .option]
         toolsMenu.addItem(rItem)
+        let pItem = NSMenuItem(title: "Pen Tool", action: #selector(menuModePen), keyEquivalent: "p")
+        pItem.keyEquivalentModifierMask = [.command, .option]
+        toolsMenu.addItem(pItem)
         let hItem = NSMenuItem(title: "Highlighter Mode", action: #selector(menuModeHighlight), keyEquivalent: "h")
         hItem.keyEquivalentModifierMask = [.command, .option]
         toolsMenu.addItem(hItem)
+        let eItem = NSMenuItem(title: "Eraser Tool", action: #selector(menuModeEraser), keyEquivalent: "e")
+        eItem.keyEquivalentModifierMask = [.command, .option]
+        toolsMenu.addItem(eItem)
         let tItem = NSMenuItem(title: "Text Box Mode", action: #selector(menuModeTextBox), keyEquivalent: "t")
         tItem.keyEquivalentModifierMask = [.command, .option]
         toolsMenu.addItem(tItem)
@@ -363,7 +377,10 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidatio
         viewMenu.addItem(.separator())
         viewMenu.addItem(withTitle: "Library Cover Grid", action: #selector(menuLibraryGrid), keyEquivalent: "")
         viewMenu.addItem(withTitle: "Library Compact List", action: #selector(menuLibraryList), keyEquivalent: "")
+        viewMenu.addItem(withTitle: "Back Folder", action: #selector(menuLibraryBack), keyEquivalent: "[")
+        viewMenu.addItem(withTitle: "Forward Folder", action: #selector(menuLibraryForward), keyEquivalent: "]")
         viewMenu.addItem(.separator())
+        viewMenu.addItem(withTitle: "Auto-Hide Tab Bar When Scrolling", action: #selector(menuToggleAutoHideChrome), keyEquivalent: "")
         viewMenu.addItem(withTitle: "High-Quality Image Resampling", action: #selector(menuToggleHighQualityImages), keyEquivalent: "")
         viewItem.submenu = viewMenu
         mainMenu.addItem(viewItem)

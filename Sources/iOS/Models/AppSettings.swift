@@ -115,41 +115,43 @@ enum PDFRenderQuality: String, CaseIterable, Identifiable, Codable {
         #if targetEnvironment(macCatalyst)
         return .eco
         #else
-        return .retina
+        // Balanced delivers crisp 1.95 MP base pages (~35% less pixel/RAM/LZ4 traffic than 3.2 MP)
+        // while viewport-clipped zoom crops still sharpen to full 2.0x Retina whenever zooming > 1.32x!
+        return .balanced
         #endif
     }
 
     var baseMaxPixels: CGFloat {
         switch self {
-        case .eco: return 1_200_000
-        case .balanced: return 1_850_000
-        case .retina: return 3_200_000
+        case .eco: return 1_150_000
+        case .balanced: return 1_950_000
+        case .retina: return 2_800_000
         }
     }
 
     var zoomedMaxPixels: CGFloat {
         switch self {
-        case .eco: return 2_200_000
-        case .balanced: return 2_900_000
-        case .retina: return 4_200_000
+        case .eco: return 2_000_000
+        case .balanced: return 2_600_000
+        case .retina: return 3_600_000
         }
     }
 
     var displayScaleCap: CGFloat {
         switch self {
         case .eco: return 1.35
-        case .balanced: return 1.65
+        case .balanced: return 1.70
         case .retina: return 2.0
         }
     }
 
-    /// Eco uses `.none` to eliminate CoreGraphics `argb32_sample_argb32` CPU bilinear filtering
-    /// on embedded PDF images (~70% less render CPU!) while keeping vector PDF text 100% antialiased.
+    /// Eco uses `.none` and Balanced/Retina use `.low` to avoid heavy bicubic image resampling
+    /// while keeping vector CoreText PDF glyphs 100% antialiased.
     var interpolationQuality: CGInterpolationQuality {
         switch self {
         case .eco: return .none
         case .balanced: return .low
-        case .retina: return .medium
+        case .retina: return .low
         }
     }
 }
@@ -173,6 +175,7 @@ final class AppSettings: ObservableObject {
     @Published var showTabBar: Bool = true { didSet { persist() } }
     @Published var restoreTabsOnLaunch: Bool = true { didSet { persist() } }
     @Published var startInHandMode: Bool = false { didSet { persist() } }
+    @Published var autoHideToolbarInScrollMode: Bool = true { didSet { persist() } }
     @Published var toolbarPosition: ToolbarPosition = .top { didSet { persist() } }
     @Published var toolOrder: [String] = AppSettings.defaultToolOrderRaw { didSet { persist() } }
     @Published var hiddenTools: Set<String> = [] { didSet { persist() } }
@@ -257,6 +260,7 @@ final class AppSettings: ObservableObject {
         var showTabBar: Bool?
         var restoreTabsOnLaunch: Bool?
         var startInHandMode: Bool?
+        var autoHideToolbarInScrollMode: Bool?
         var toolbarPosition: ToolbarPosition?
         var toolOrder: [String]?
         var hiddenTools: [String]?
@@ -288,6 +292,7 @@ final class AppSettings: ObservableObject {
         if let v = s.showTabBar { showTabBar = v }
         if let v = s.restoreTabsOnLaunch { restoreTabsOnLaunch = v }
         if let v = s.startInHandMode { startInHandMode = v }
+        if let v = s.autoHideToolbarInScrollMode { autoHideToolbarInScrollMode = v }
         if let v = s.toolbarPosition { toolbarPosition = v }
         if let v = s.toolOrder, !v.isEmpty { toolOrder = v }
         if let v = s.hiddenTools { hiddenTools = Set(v) }
@@ -324,6 +329,7 @@ final class AppSettings: ObservableObject {
             showTabBar: showTabBar,
             restoreTabsOnLaunch: restoreTabsOnLaunch,
             startInHandMode: startInHandMode,
+            autoHideToolbarInScrollMode: autoHideToolbarInScrollMode,
             toolbarPosition: toolbarPosition,
             toolOrder: toolOrder,
             hiddenTools: Array(hiddenTools),

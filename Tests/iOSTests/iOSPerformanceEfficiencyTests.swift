@@ -43,6 +43,7 @@ final class iOSPerformanceEfficiencyTests: XCTestCase {
 
         let stats = PageRasterCache.shared.snapshotTelemetry()
         XCTAssertGreaterThanOrEqual(stats.poolHitRatePercent, 70.0, "Expected high FIFO IOSurface reuse rate")
+        PageRasterCache.shared.markIdleSurfacesVolatile()
         PageRasterCache.shared.purgeSurfacePool()
         XCTAssertEqual(PageRasterCache.shared.snapshotTelemetry().pooledSurfaceCount, 0)
     }

@@ -57,6 +57,8 @@ struct RemoteVaultTree: Sendable {
     /// Relative paths (without `.ink.d`, e.g. `Folder/Book.pdf`) that have a remote `.ink.d` folder on Drive.
     let annotatedPDFPaths: Set<String>
     let folderIDByPath: [String: String]
+    /// Direct Drive `.ink.d` folder ID -> remote PDF relative path (e.g. `Folder/Book.pdf`) for O(1) targeted sync!
+    let inkFolderIDToPDFPath: [String: String]
 }
 
 struct DriveChangeDelta: Sendable {
@@ -64,6 +66,14 @@ struct DriveChangeDelta: Sendable {
     let hasVaultStructureChanges: Bool
     let changedFileIDs: Set<String>
     let changedParentIDs: Set<String>
+    /// Exact `.ink.d` parent folder IDs whose `log_*` or `txt_*` shards changed (excluding own device echoes).
+    let changedInkParentIDs: Set<String>
+    /// Structural file/folder metadata entries (PDFs, folders, `.ink.d` folders, `.trash-manifest.json`, trashed items).
+    let changedStructureFiles: [DriveFileMeta]
+    /// Permanently removed file IDs where `removed == true` (Drive omits `file` metadata on hard removals).
+    let removedFileIDs: Set<String>
+    /// True if pagination hit the safety cap before reaching the end of the changes stream (triggers full scan).
+    let hitPageCap: Bool
     let newStartPageToken: String
 }
 
@@ -434,8 +444,12 @@ actor GoogleDriveClient {
         var latestStartToken = pageToken
         var changedIDs = Set<String>()
         var changedParentIDs = Set<String>()
+        var changedInkParentIDs = Set<String>()
+        var changedStructureFiles: [DriveFileMeta] = []
+        var removedFileIDs = Set<String>()
         var hasChanges = false
         var hasStructureChanges = false
+        var hitPageCap = false
         var pagesFetched = 0
 
         while pagesFetched < 10 {
@@ -443,7 +457,9 @@ actor GoogleDriveClient {
             var comps = URLComponents(string: "\(Self.apiBase)/changes")!
             comps.queryItems = [
                 URLQueryItem(name: "pageToken", value: token),
-                URLQueryItem(name: "pageSize", value: "200"),
+                URLQueryItem(name: "pageSize", value: "500"),
+                URLQueryItem(name: "spaces", value: "drive"),
+                URLQueryItem(name: "includeRemoved", value: "true"),
                 URLQueryItem(name: "restrictToMyDrive", value: "true"),
                 URLQueryItem(name: "fields", value: "nextPageToken,newStartPageToken,changes(fileId,removed,file(id,name,mimeType,trashed,parents))")
             ]
@@ -454,6 +470,15 @@ actor GoogleDriveClient {
             }
             if let list = decoded.changes, !list.isEmpty {
                 for c in list {
+                    if c.removed == true {
+                        if let fid = c.fileId ?? c.file?.id {
+                            changedIDs.insert(fid)
+                            removedFileIDs.insert(fid)
+                        }
+                        hasChanges = true
+                        hasStructureChanges = true
+                        continue
+                    }
                     if let f = c.file {
                         metaCache[f.id] = f
                         let nm = f.name.lowercased()
@@ -467,17 +492,17 @@ actor GoogleDriveClient {
                         }
                         if nm.hasPrefix("log_") || nm.hasPrefix("txt_") {
                             hasChanges = true
+                            if let ps = f.parents {
+                                for p in ps { changedInkParentIDs.insert(p) }
+                            }
                         } else if f.mimeType == Self.folderMime
                             || nm.hasSuffix(".pdf")
                             || nm == ".trash-manifest.json"
                             || f.trashed == true {
                             hasChanges = true
                             hasStructureChanges = true
+                            changedStructureFiles.append(f)
                         }
-                    } else if c.removed == true {
-                        if let fid = c.fileId { changedIDs.insert(fid) }
-                        hasChanges = true
-                        hasStructureChanges = true
                     }
                 }
             }
@@ -486,6 +511,9 @@ actor GoogleDriveClient {
             }
             if let next = decoded.nextPageToken, !next.isEmpty {
                 token = next
+                if pagesFetched == 10 {
+                    hitPageCap = true
+                }
             } else {
                 break
             }
@@ -495,6 +523,10 @@ actor GoogleDriveClient {
             hasVaultStructureChanges: hasStructureChanges,
             changedFileIDs: changedIDs,
             changedParentIDs: changedParentIDs,
+            changedInkParentIDs: changedInkParentIDs,
+            changedStructureFiles: changedStructureFiles,
+            removedFileIDs: removedFileIDs,
+            hitPageCap: hitPageCap,
             newStartPageToken: latestStartToken
         )
     }
@@ -952,6 +984,7 @@ actor GoogleDriveClient {
         var pdfs: [RemotePDFFile] = []
         var annotatedPDFPaths = Set<String>()
         var folderIDByPath: [String: String] = ["": rootID]
+        var inkFolderIDToPDFPath: [String: String] = [:]
 
         while !queue.isEmpty {
             try Task.checkCancellation()
@@ -973,6 +1006,7 @@ actor GoogleDriveClient {
                     if child.name.hasSuffix(".ink.d") {
                         let pdfRel = String(childRel.dropLast(6))
                         annotatedPDFPaths.insert(pdfRel)
+                        inkFolderIDToPDFPath[child.id] = pdfRel
                         continue
                     }
                     if child.name.hasPrefix(".") || ignoredFolders.contains(child.name) {
@@ -1008,7 +1042,8 @@ actor GoogleDriveClient {
         return RemoteVaultTree(
             pdfs: sortedPDFs,
             annotatedPDFPaths: annotatedPDFPaths,
-            folderIDByPath: folderIDByPath
+            folderIDByPath: folderIDByPath,
+            inkFolderIDToPDFPath: inkFolderIDToPDFPath
         )
     }
 

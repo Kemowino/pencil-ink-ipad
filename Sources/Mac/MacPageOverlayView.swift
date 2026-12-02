@@ -305,6 +305,12 @@ final class MacPageOverlayView: NSView {
     }
 
     func updateLiveHighlight(points: [InkPoint], colorHex: String, size: CGFloat, straight: Bool) {
+        updateLiveStroke(points: points, colorHex: colorHex, size: size, tool: "highlighter", style: "ball", straight: straight)
+    }
+
+    /// 100% GPU `CAShapeLayer` live stroke preview for BOTH Pen (ballpoint & variable-width fountain ribbon)
+    /// and Highlighter — zero bitmap redraws during active mouse/trackpad drawing!
+    func updateLiveStroke(points: [InkPoint], colorHex: String, size: CGFloat, tool: String, style: String, straight: Bool) {
         guard !points.isEmpty else {
             clearLiveHighlight()
             return
@@ -312,27 +318,34 @@ final class MacPageOverlayView: NSView {
         let lsl = ensureLiveShapeLayer()
         let sx = bounds.width / max(1.0, slot.size.width)
         let sy = bounds.height / max(1.0, slot.size.height)
-        let path = CGMutablePath()
-        path.move(to: CGPoint(x: points[0].x * sx, y: points[0].y * sy))
-        if straight || points.count == 2 {
-            let last = points[points.count - 1]
-            path.addLine(to: CGPoint(x: last.x * sx, y: last.y * sy))
-        } else if points.count == 1 {
-            path.addLine(to: CGPoint(x: points[0].x * sx + 0.5, y: points[0].y * sy))
-        } else {
-            for i in 1..<points.count {
-                path.addLine(to: CGPoint(x: points[i].x * sx, y: points[i].y * sy))
-            }
-        }
+        let avgScale = (sx + sy) * 0.5
+        let isHL = (tool == "highlighter")
+        let isUniform = isHL || straight || (style == "ball")
+
         let col = NSColor.cached(hex: colorHex)
+        var xform = CGAffineTransform(scaleX: sx, y: sy)
+
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         lsl.frame = bounds
         lsl.isHidden = false
-        lsl.strokeColor = col.cgColor
-        lsl.lineWidth = size * ((sx + sy) * 0.5)
-        lsl.opacity = 0.38
-        lsl.path = path
+
+        if isUniform {
+            let pagePath = StrokeGeometry.buildLiveUniformPath(committed: points, predicted: [], straight: straight)
+            lsl.fillColor = nil
+            lsl.strokeColor = col.cgColor
+            lsl.lineWidth = size * avgScale
+            lsl.opacity = isHL ? 0.38 : 1.0
+            lsl.path = pagePath.copy(using: &xform) ?? pagePath
+        } else {
+            let pageRibbon = StrokeGeometry.buildLiveVariableRibbonPath(committed: points, predicted: [], baseSize: size, style: style)
+            lsl.strokeColor = nil
+            lsl.lineWidth = 0
+            lsl.fillColor = col.cgColor
+            lsl.fillRule = .nonZero
+            lsl.opacity = 1.0
+            lsl.path = pageRibbon.copy(using: &xform) ?? pageRibbon
+        }
         CATransaction.commit()
     }
 

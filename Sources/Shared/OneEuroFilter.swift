@@ -6,7 +6,11 @@ import UIKit
 import AppKit
 #endif
 
-/// Stabilization levels 0..5 tuned for Noteful-like responsiveness (crisp fast strokes, silky curves, zero rubber-banding).
+/// Corner-aware, velocity-adaptive One-Euro stabilizer (levels 0..5):
+/// - Eliminates 3rd-party stylus & hand tremor on flowing curves and straight strokes.
+/// - Detects acute direction changes (`M`, `W`, `V`, `4`, `7`, `z`) and momentarily lifts cutoff frequency
+///   + releases filter lag so sharp vertices stay crisp instead of rounding into sluggish blobs.
+/// - Normalizes coalesced 240 Hz burst timestamps so duplicate touch timestamps never stall velocity.
 final class OneEuroSmoother {
     private let level: Int
     private let minCut: Double
@@ -17,15 +21,23 @@ final class OneEuroSmoother {
     private var dx: Double = 0
     private var dy: Double = 0
     private var lastT: Double = 0
+    private var rawPrevX: Double = 0
+    private var rawPrevY: Double = 0
+    private var prevStepX: Double = 0
+    private var prevStepY: Double = 0
+    private var hasPrevStep = false
     private var initialized = false
+
+    /// True when the stylus is currently executing a sharp corner (> ~70° turn) — used to dampen touch prediction overshoot.
+    private(set) var isTurningSharply: Bool = false
 
     static func params(for level: Int) -> (minCut: Double, beta: Double)? {
         switch level {
-        case 1: return (9.5, 0.12)   // Ultra-responsive light polish
-        case 2: return (6.8, 0.07)   // Crisp everyday notes
-        case 3: return (4.8, 0.045)  // Noteful sweet spot: silky curves + minimal lag
-        case 4: return (3.3, 0.026)  // Smooth calligraphy / neat print
-        case 5: return (2.3, 0.015)  // Maximum architectural steadiness
+        case 1: return (10.5, 0.14)  // Ultra-responsive light polish
+        case 2: return (7.4, 0.082)  // Crisp everyday notes
+        case 3: return (5.2, 0.052)  // Sweet spot: silky curves + razor-sharp corners
+        case 4: return (3.6, 0.032)  // Smooth calligraphy / neat print
+        case 5: return (2.5, 0.019)  // Maximum architectural steadiness
         default: return nil
         }
     }
@@ -37,8 +49,8 @@ final class OneEuroSmoother {
             self.minCut = p.minCut
             self.beta = p.beta
         } else {
-            self.minCut = 4.8
-            self.beta = 0.045
+            self.minCut = 5.2
+            self.beta = 0.052
         }
     }
 
@@ -48,7 +60,10 @@ final class OneEuroSmoother {
     }
 
     func filter(_ pt: InkPoint) -> InkPoint {
-        if level == 0 { return pt }
+        if level == 0 {
+            isTurningSharply = false
+            return pt
+        }
         let x = Double(pt.x) * scale
         let y = Double(pt.y) * scale
         let t = pt.t
@@ -56,21 +71,71 @@ final class OneEuroSmoother {
             initialized = true
             sx = x
             sy = y
+            rawPrevX = x
+            rawPrevY = y
             dx = 0
             dy = 0
             lastT = t
+            hasPrevStep = false
+            isTurningSharply = false
             return pt
         }
-        // Floor dt at 1/240s (4.16ms hardware Pencil scan rate) so coalesced identical timestamps never explode velocity!
-        let dt = max(1.0 / 240.0, min(0.05, t - lastT))
-        let ad = alpha(cutHz: 1.2, dt: dt)
-        dx = ad * ((x - sx) / dt) + (1.0 - ad) * dx
-        dy = ad * ((y - sy) / dt) + (1.0 - ad) * dy
+
+        // Normalize coalesced 240 Hz timestamps: identical burst timestamps advance cleanly by 1/240 s
+        let rawDT = t - lastT
+        let dt: Double
+        if rawDT < (1.0 / 300.0) {
+            dt = 1.0 / 240.0
+            lastT += dt
+        } else {
+            dt = min(0.05, rawDT)
+            lastT = t
+        }
+
+        // Corner detection on raw stylus displacement (ignores sub-pixel sensor noise < 0.65 pt scaled)
+        let stepX = x - rawPrevX
+        let stepY = y - rawPrevY
+        let stepLen = hypot(stepX, stepY)
+        var cornerFactor = 0.0
+        if stepLen >= 0.65 {
+            if hasPrevStep {
+                let prevLen = hypot(prevStepX, prevStepY)
+                if prevLen >= 0.65 {
+                    let cosTurn = (prevStepX * stepX + prevStepY * stepY) / (prevLen * stepLen)
+                    if cosTurn < 0.35 {
+                        // Smoothly ramp corner response from ~70° (0.0) to hairpin 180° (1.0)
+                        cornerFactor = min(1.0, (0.35 - cosTurn) / 1.15)
+                    }
+                }
+            }
+            prevStepX = stepX
+            prevStepY = stepY
+            hasPrevStep = true
+            rawPrevX = x
+            rawPrevY = y
+        }
+        isTurningSharply = (cornerFactor > 0.25)
+
+        // Faster derivative cutoff (1.8 Hz) prevents sluggish velocity decay entering/exiting corners
+        let ad = alpha(cutHz: 1.8, dt: dt)
+        let instVX = (x - sx) / dt
+        let instVY = (y - sy) / dt
+        dx = ad * instVX + (1.0 - ad) * dx
+        dy = ad * instVY + (1.0 - ad) * dy
         let speed = hypot(dx, dy)
-        let a = alpha(cutHz: minCut + beta * speed, dt: dt)
+
+        // Boost cutoff frequency & gently release lag right at sharp corners so acute vertices stay crisp!
+        let baseCut = minCut + beta * speed
+        let effectiveCut = baseCut * (1.0 + cornerFactor * 3.8)
+        let a = alpha(cutHz: effectiveCut, dt: dt)
         sx = a * x + (1.0 - a) * sx
         sy = a * y + (1.0 - a) * sy
-        lastT = max(lastT + 1e-4, t)
+        if cornerFactor > 0.05 {
+            let release = cornerFactor * 0.32
+            sx += (x - sx) * release
+            sy += (y - sy) * release
+        }
+
         return InkPoint(x: CGFloat(sx / scale), y: CGFloat(sy / scale), p: pt.p, t: pt.t)
     }
 
@@ -79,8 +144,8 @@ final class OneEuroSmoother {
         if level == 0 || !initialized { return raw }
         let fx = CGFloat(sx / scale)
         let fy = CGFloat(sy / scale)
-        // Blend 55% toward actual tip position to eliminate stabilization lag tail without snapping raw jitter
-        let blend: CGFloat = 0.55
+        // Blend 65% toward actual tip position to eliminate stabilization lag tail without snapping raw jitter
+        let blend: CGFloat = 0.65
         let outX = fx + (raw.x - fx) * blend
         let outY = fy + (raw.y - fy) * blend
         return InkPoint(x: outX, y: outY, p: raw.p, t: raw.t)
@@ -88,6 +153,19 @@ final class OneEuroSmoother {
 }
 
 enum StrokeGeometry {
+    /// Returns true if the turn at `b` between `a -> b` and `b -> c` is a genuine sharp corner (> ~83°)
+    /// that must be preserved crisply rather than rounded off by midpoint curve averaging.
+    @inline(__always)
+    static func isSharpCorner(ax: CGFloat, ay: CGFloat, bx: CGFloat, by: CGFloat, cx: CGFloat, cy: CGFloat, thresholdCos: CGFloat = 0.12) -> Bool {
+        let ux = bx - ax, uy = by - ay
+        let vx = cx - bx, vy = cy - by
+        let luSq = ux * ux + uy * uy
+        let lvSq = vx * vx + vy * vy
+        guard luSq >= 0.36 && lvSq >= 0.36 else { return false }
+        let cosTurn = (ux * vx + uy * vy) / sqrt(luSq * lvSq)
+        return cosTurn < thresholdCos
+    }
+
     static func pointWidth(pressure rawP: CGFloat, baseSize: CGFloat, style: String, sensitivity: Double = 1.0) -> CGFloat {
         if style == "ball" { return baseSize }
         let clamped = max(0.05, min(1.0, rawP))
@@ -96,40 +174,84 @@ enum StrokeGeometry {
         if style == "brush" {
             return baseSize * (0.30 + 1.38 * p)
         }
-        // "fountain": Noteful-inspired organic thickness range
+        // "fountain": organic nib thickness modulation
         return baseSize * (0.50 + 0.96 * p)
     }
 
-    /// Post-stroke polish + lossless-grade pressure-aware Ramer-Douglas-Peucker simplification (`epsilon = 0.14 pt`):
-    /// - Smooths fountain/brush pressure (`[0.25, 0.50, 0.25]`) with organic exit nib taper.
-    /// - Strips redundant collinear 240 Hz points while preserving every curve, corner, & pressure inflection
-    ///   (shrinks `.ink.json` & Drive shards by ~35–55% with zero visible difference!).
+    /// Post-stroke polish + corner-pinning, pressure-aware Ramer-Douglas-Peucker simplification (`epsilon = 0.09 pt`):
+    /// - Smooths fountain/brush pressure (`[0.25, 0.50, 0.25]`) with subtle exit nib taper.
+    /// - Gently polishes non-corner flowing segments (`[0.15, 0.70, 0.15]`) while keeping every sharp corner pinned!
+    /// - Strips redundant collinear 240 Hz points with zero visual pop on pen-up!
     static func smoothCommittedPoints(_ points: [InkPoint], isVariableWidth: Bool) -> [InkPoint] {
         let n = points.count
         guard n >= 3 else { return points }
         var working = points
+
+        // Pre-detect sharp corners so neither micro-polish nor RDP ever dulls a letter's vertex
+        var cornerPins = [Bool](repeating: false, count: n)
+        cornerPins[0] = true
+        cornerPins[n - 1] = true
+        for i in 1..<(n - 1) {
+            let a = points[i - 1], b = points[i], c = points[i + 1]
+            if isSharpCorner(ax: a.x, ay: a.y, bx: b.x, by: b.y, cx: c.x, cy: c.y, thresholdCos: 0.25) {
+                cornerPins[i] = true
+            }
+        }
+
+        // Ultra-light spatial micro-polish strictly on smooth flowing runs (cosTurn > 0.55) to erase 3rd-party stylus quantization
+        if n >= 5 {
+            for i in 1..<(n - 1) where !cornerPins[i] {
+                let a = points[i - 1], b = points[i], c = points[i + 1]
+                let ux = b.x - a.x, uy = b.y - a.y
+                let vx = c.x - b.x, vy = c.y - b.y
+                let luSq = ux * ux + uy * uy
+                let lvSq = vx * vx + vy * vy
+                if luSq >= 0.16 && lvSq >= 0.16 {
+                    let cosTurn = (ux * vx + uy * vy) / sqrt(luSq * lvSq)
+                    if cosTurn > 0.55 {
+                        working[i].x = a.x * 0.14 + b.x * 0.72 + c.x * 0.14
+                        working[i].y = a.y * 0.14 + b.y * 0.72 + c.y * 0.14
+                    }
+                }
+            }
+        }
+
         if isVariableWidth && n >= 4 {
             for i in 1..<(n - 1) {
                 working[i].p = points[i - 1].p * 0.25 + points[i].p * 0.50 + points[i + 1].p * 0.25
             }
             if n >= 6 {
-                working[n - 2].p = max(0.10, working[n - 2].p * 0.88)
-                working[n - 1].p = max(0.08, working[n - 1].p * 0.68)
+                working[n - 2].p = max(0.10, working[n - 2].p * 0.90)
+                working[n - 1].p = max(0.08, working[n - 1].p * 0.72)
             }
         }
         guard working.count >= 5 else { return working }
-        return simplifyRDP(working, epsilon: 0.14, preservePressure: isVariableWidth)
+        return simplifyRDP(working, epsilon: 0.09, preservePressure: isVariableWidth, pinnedCorners: cornerPins)
     }
 
-    private static func simplifyRDP(_ pts: [InkPoint], epsilon: CGFloat, preservePressure: Bool) -> [InkPoint] {
+    private static func simplifyRDP(_ pts: [InkPoint], epsilon: CGFloat, preservePressure: Bool, pinnedCorners: [Bool]? = nil) -> [InkPoint] {
         let n = pts.count
         guard n > 2 else { return pts }
         var keep = [Bool](repeating: false, count: n)
         keep[0] = true
         keep[n - 1] = true
-        var stack: [(Int, Int)] = [(0, n - 1)]
+
+        // Build initial sub-ranges split at every pinned sharp corner so corners are 100% preserved
+        var stack: [(Int, Int)] = []
+        if let pins = pinnedCorners, pins.count == n {
+            var segStart = 0
+            for i in 1..<(n - 1) where pins[i] {
+                keep[i] = true
+                if i - segStart > 1 { stack.append((segStart, i)) }
+                segStart = i
+            }
+            if (n - 1) - segStart > 1 { stack.append((segStart, n - 1)) }
+        } else {
+            stack.append((0, n - 1))
+        }
+
         let epsSq = epsilon * epsilon
-        let pTol: CGFloat = 0.055
+        let pTol: CGFloat = 0.05
 
         while let (first, last) = stack.popLast() {
             guard last - first > 1 else { continue }
@@ -151,7 +273,6 @@ enum StrokeGeometry {
                     let interpP = a.p + (b.p - a.p) * t
                     let dp = abs(p.p - interpP)
                     if dp > pTol {
-                        // Weight pressure inflection above spatial epsilon so calligraphy swells never flatten
                         let pEquiv = (dp / pTol) * epsilon
                         distSq = max(distSq, pEquiv * pEquiv)
                     }
@@ -205,64 +326,257 @@ enum StrokeGeometry {
         return path
     }
 
+    /// Corner-preserving $C^1$ quadratic midpoint spline: silky on flowing curves, crisp & exact on sharp corners!
     static func buildSmoothPath(from flatPts: [Double]) -> CGPath {
-        let path = CGMutablePath()
         let n = flatPts.count / 3
-        guard n > 0 else { return path }
-        let x0 = CGFloat(flatPts[0])
-        let y0 = CGFloat(flatPts[1])
-        path.move(to: CGPoint(x: x0, y: y0))
-        if n == 1 {
-            path.addLine(to: CGPoint(x: x0 + 0.05, y: y0))
-            return path
+        guard n > 0 else { return CGMutablePath() }
+        return buildCornerPreservingSmoothPath(count: n) { i in
+            CGPoint(x: CGFloat(flatPts[i * 3]), y: CGFloat(flatPts[i * 3 + 1]))
         }
-        if n == 2 {
-            path.addLine(to: CGPoint(x: CGFloat(flatPts[3]), y: CGFloat(flatPts[4])))
-            return path
-        }
-        let m0 = CGPoint(
-            x: (x0 + CGFloat(flatPts[3])) * 0.5,
-            y: (y0 + CGFloat(flatPts[4])) * 0.5
-        )
-        path.addLine(to: m0)
-        for i in 1..<(n - 1) {
-            let cx = CGFloat(flatPts[i * 3])
-            let cy = CGFloat(flatPts[i * 3 + 1])
-            let nx = CGFloat(flatPts[(i + 1) * 3])
-            let ny = CGFloat(flatPts[(i + 1) * 3 + 1])
-            let mid = CGPoint(x: (cx + nx) * 0.5, y: (cy + ny) * 0.5)
-            path.addQuadCurve(to: mid, control: CGPoint(x: cx, y: cy))
-        }
-        path.addLine(to: CGPoint(x: CGFloat(flatPts[(n - 1) * 3]), y: CGFloat(flatPts[(n - 1) * 3 + 1])))
-        return path
     }
 
     static func buildSmoothPath(from pts: [InkPoint]) -> CGPath {
+        guard !pts.isEmpty else { return CGMutablePath() }
+        return buildCornerPreservingSmoothPath(count: pts.count) { i in
+            CGPoint(x: pts[i].x, y: pts[i].y)
+        }
+    }
+
+    private static func buildCornerPreservingSmoothPath(count n: Int, pointAt: (Int) -> CGPoint) -> CGPath {
         let path = CGMutablePath()
-        let n = pts.count
         guard n > 0 else { return path }
-        path.move(to: CGPoint(x: pts[0].x, y: pts[0].y))
+        let p0 = pointAt(0)
+        path.move(to: p0)
         if n == 1 {
-            path.addLine(to: CGPoint(x: pts[0].x + 0.05, y: pts[0].y))
+            path.addLine(to: CGPoint(x: p0.x + 0.05, y: p0.y))
             return path
         }
         if n == 2 {
-            path.addLine(to: CGPoint(x: pts[1].x, y: pts[1].y))
+            path.addLine(to: pointAt(1))
             return path
         }
-        let m0 = CGPoint(x: (pts[0].x + pts[1].x) * 0.5, y: (pts[0].y + pts[1].y) * 0.5)
-        path.addLine(to: m0)
+
+        let p1 = pointAt(1)
+        path.addLine(to: CGPoint(x: (p0.x + p1.x) * 0.5, y: (p0.y + p1.y) * 0.5))
+
         for i in 1..<(n - 1) {
-            let cur = pts[i]
-            let nxt = pts[i + 1]
-            let mid = CGPoint(x: (cur.x + nxt.x) * 0.5, y: (cur.y + nxt.y) * 0.5)
-            path.addQuadCurve(to: mid, control: CGPoint(x: cur.x, y: cur.y))
+            let prev = pointAt(i - 1)
+            let cur = pointAt(i)
+            let nxt = pointAt(i + 1)
+            let midNext = CGPoint(x: (cur.x + nxt.x) * 0.5, y: (cur.y + nxt.y) * 0.5)
+
+            if isSharpCorner(ax: prev.x, ay: prev.y, bx: cur.x, by: cur.y, cx: nxt.x, cy: nxt.y) {
+                // Terminate cleanly at the sharp vertex, then leave cleanly toward the next midpoint!
+                path.addLine(to: cur)
+                path.addLine(to: midNext)
+            } else {
+                path.addQuadCurve(to: midNext, control: cur)
+            }
         }
-        path.addLine(to: CGPoint(x: pts[n - 1].x, y: pts[n - 1].y))
+        path.addLine(to: pointAt(n - 1))
         return path
     }
 
-    // MARK: - Continuous Filled Variable-Width Ribbon Engine (Noteful-Grade Vector Silk!)
+    // MARK: - O(1) Incremental Chunked Vector Geometry (Tight-Bounds, Zero Re-Tessellation!)
+
+    struct TightVectorPath {
+        let path: CGPath
+        let frame: CGRect
+    }
+
+    /// Builds a $C^1$-continuous uniform-width stroke chunk strictly for `startIndex..<endIndex` inside `points`,
+    /// translated to local `(0, 0)` origin with an exact tight `frame` so `CAShapeLayer` rasterizes ONLY that tiny tile!
+    static func buildUniformChunk(
+        points: [InkPoint],
+        startIndex: Int,
+        endIndex: Int,
+        strokeWidth: CGFloat,
+        straight: Bool
+    ) -> TightVectorPath? {
+        let n = points.count
+        let lo = max(0, startIndex)
+        let hi = min(n, endIndex)
+        guard hi > lo else { return nil }
+
+        let rawPath = CGMutablePath()
+        var minX = CGFloat.greatestFiniteMagnitude
+        var minY = CGFloat.greatestFiniteMagnitude
+        var maxX = -CGFloat.greatestFiniteMagnitude
+        var maxY = -CGFloat.greatestFiniteMagnitude
+
+        @inline(__always)
+        func includePt(_ p: CGPoint) {
+            if p.x < minX { minX = p.x }
+            if p.x > maxX { maxX = p.x }
+            if p.y < minY { minY = p.y }
+            if p.y > maxY { maxY = p.y }
+        }
+
+        if straight || n <= 2 {
+            let pFirst = CGPoint(x: points[lo].x, y: points[lo].y)
+            rawPath.move(to: pFirst)
+            includePt(pFirst)
+            if hi - lo == 1 {
+                let pDot = CGPoint(x: pFirst.x + 0.05, y: pFirst.y)
+                rawPath.addLine(to: pDot)
+                includePt(pDot)
+            } else {
+                for i in (lo + 1)..<hi {
+                    let p = CGPoint(x: points[i].x, y: points[i].y)
+                    rawPath.addLine(to: p)
+                    includePt(p)
+                }
+            }
+        } else {
+            // Exact midpoint splice at chunk boundaries so frozen chunks & active tail join with 100% C1 continuity!
+            if lo == 0 {
+                let p0 = CGPoint(x: points[0].x, y: points[0].y)
+                let p1 = CGPoint(x: points[1].x, y: points[1].y)
+                let m0 = CGPoint(x: (p0.x + p1.x) * 0.5, y: (p0.y + p1.y) * 0.5)
+                rawPath.move(to: p0)
+                rawPath.addLine(to: m0)
+                includePt(p0); includePt(m0)
+            } else {
+                let pPrev = points[lo - 1]
+                let pCur = points[lo]
+                let startMid = CGPoint(x: (pPrev.x + pCur.x) * 0.5, y: (pPrev.y + pCur.y) * 0.5)
+                rawPath.move(to: startMid)
+                includePt(startMid)
+            }
+
+            let curveStart = max(1, lo)
+            let curveEnd = min(n - 1, hi)
+            if curveStart < curveEnd {
+                for i in curveStart..<curveEnd {
+                    let prev = CGPoint(x: points[i - 1].x, y: points[i - 1].y)
+                    let cur = CGPoint(x: points[i].x, y: points[i].y)
+                    let nxt = CGPoint(x: points[i + 1].x, y: points[i + 1].y)
+                    let midNext = CGPoint(x: (cur.x + nxt.x) * 0.5, y: (cur.y + nxt.y) * 0.5)
+                    includePt(cur); includePt(midNext)
+                    if isSharpCorner(ax: prev.x, ay: prev.y, bx: cur.x, by: cur.y, cx: nxt.x, cy: nxt.y) {
+                        rawPath.addLine(to: cur)
+                        rawPath.addLine(to: midNext)
+                    } else {
+                        rawPath.addQuadCurve(to: midNext, control: cur)
+                    }
+                }
+            }
+
+            if hi == n {
+                let last = CGPoint(x: points[n - 1].x, y: points[n - 1].y)
+                rawPath.addLine(to: last)
+                includePt(last)
+            }
+        }
+
+        return localizePath(rawPath, minX: minX, minY: minY, maxX: maxX, maxY: maxY, pad: strokeWidth * 0.85 + 3.0)
+    }
+
+    /// Builds a tight-bounds ephemeral predicted-tip extension starting cleanly at `anchor` (+ optional previous point for tangent).
+    static func buildPredictedTipUniform(
+        anchorPrev: InkPoint?,
+        anchor: InkPoint,
+        predicted: [InkPoint],
+        strokeWidth: CGFloat
+    ) -> TightVectorPath? {
+        guard !predicted.isEmpty else { return nil }
+        var pts: [InkPoint] = []
+        pts.reserveCapacity(predicted.count + 2)
+        if let prev = anchorPrev { pts.append(prev) }
+        pts.append(anchor)
+        pts.append(contentsOf: predicted)
+        let startIdx = (anchorPrev != nil) ? 1 : 0
+        return buildUniformChunk(points: pts, startIndex: startIdx, endIndex: pts.count, strokeWidth: strokeWidth, straight: false)
+    }
+
+    /// Builds a tight-bounds variable-width filled ribbon strictly for slice `startIndex..<endIndex` of `points`
+    /// with 1-point neighbor context on both sides so adjacent chunks splice cleanly with zero visible seams!
+    static func buildVariableRibbonChunk(
+        points: [InkPoint],
+        startIndex: Int,
+        endIndex: Int,
+        baseSize: CGFloat,
+        style: String,
+        sensitivity: Double = 1.0,
+        applyEntryTaper: Bool,
+        applyExitTaper: Bool
+    ) -> TightVectorPath? {
+        let n = points.count
+        let lo = max(0, startIndex)
+        let hi = min(n, endIndex)
+        guard hi > lo else { return nil }
+
+        // Overlap 1 sample behind chunk boundary so semicircular cap welds seamlessly inside the opaque ribbon!
+        let sliceLo = max(0, lo - 1)
+        let sliceHi = min(n, hi)
+        let count = sliceHi - sliceLo
+        guard count > 0 else { return nil }
+
+        let ribbon = buildVariableRibbonPath(
+            count: count,
+            baseSize: baseSize,
+            style: style,
+            sensitivity: sensitivity,
+            applyEntryTaper: applyEntryTaper && (sliceLo == 0) && (n >= 6),
+            applyExitTaper: applyExitTaper && (sliceHi == n) && (n >= 6),
+            pointAt: { localIdx in
+                let pt = points[sliceLo + localIdx]
+                return (pt.x, pt.y, pt.p)
+            }
+        )
+        let box = ribbon.boundingBoxOfPath
+        guard !box.isNull, !box.isEmpty else { return nil }
+        return localizePath(ribbon, minX: box.minX, minY: box.minY, maxX: box.maxX, maxY: box.maxY, pad: 2.0)
+    }
+
+    /// Builds the exact tight-bounds committed `CGPath` for an `InkStroke` (used by zero-stutter coalesced pen-up layers!).
+    static func buildCommittedTightPath(for stroke: InkStroke) -> (path: CGPath, frame: CGRect, isFilled: Bool)? {
+        let n = stroke.pointCount
+        guard n > 0 else { return nil }
+        let isLinear = (stroke.straight == true)
+        let style = stroke.tool == "highlighter" ? "ball" : (stroke.style ?? "ball")
+        let baseSize = CGFloat(stroke.size)
+
+        if style == "ball" || isLinear || stroke._smartShape != nil {
+            if n == 1 {
+                let r = baseSize * 0.5 * 1.15
+                let x = CGFloat(stroke.pts[0])
+                let y = CGFloat(stroke.pts[1])
+                let frame = CGRect(x: floor(x - r - 2), y: floor(y - r - 2), width: ceil(r * 2 + 4), height: ceil(r * 2 + 4))
+                let localDot = CGPath(ellipseIn: CGRect(x: x - r - frame.minX, y: y - r - frame.minY, width: r * 2, height: r * 2), transform: nil)
+                return (localDot, frame, true)
+            }
+            let raw = isLinear ? buildLinearPath(from: stroke.pts) : buildSmoothPath(from: stroke.pts)
+            let box = stroke.boundingBox()
+            guard let tight = localizePath(raw, minX: box.minX, minY: box.minY, maxX: box.maxX, maxY: box.maxY, pad: baseSize * 0.85 + 3.0) else {
+                return nil
+            }
+            return (tight.path, tight.frame, false)
+        }
+
+        let sens = stroke._sens ?? 1.0
+        let ribbon = buildCommittedVariableRibbonPath(flatPts: stroke.pts, baseSize: baseSize, style: style, sensitivity: sens)
+        let box = ribbon.boundingBoxOfPath
+        guard !box.isNull, !box.isEmpty,
+              let tight = localizePath(ribbon, minX: box.minX, minY: box.minY, maxX: box.maxX, maxY: box.maxY, pad: 2.0) else {
+            return nil
+        }
+        return (tight.path, tight.frame, true)
+    }
+
+    private static func localizePath(_ path: CGPath, minX: CGFloat, minY: CGFloat, maxX: CGFloat, maxY: CGFloat, pad: CGFloat) -> TightVectorPath? {
+        guard minX.isFinite && minY.isFinite && maxX.isFinite && maxY.isFinite else { return nil }
+        let fx = floor(minX - pad)
+        let fy = floor(minY - pad)
+        let fw = max(2.0, ceil(maxX + pad) - fx)
+        let fh = max(2.0, ceil(maxY + pad) - fy)
+        let frame = CGRect(x: fx, y: fy, width: fw, height: fh)
+        var tx = CGAffineTransform(translationX: -fx, y: -fy)
+        guard let local = path.copy(using: &tx) else { return nil }
+        return TightVectorPath(path: local, frame: frame)
+    }
+
+    // MARK: - Continuous Filled Variable-Width Ribbon Engine (Vector Silk + Sharp Corners!)
 
     private struct SpineSample {
         let x: CGFloat
@@ -271,8 +585,7 @@ enum StrokeGeometry {
     }
 
     /// Builds a single closed, non-zero-winding `CGPath` ribbon for variable-width (`fountain` / `brush`) strokes
-    /// directly across `committed` + ephemeral `predicted` points — renders 100% on GPU via `CAShapeLayer` AND
-    /// matches CoreGraphics committed ink pixel-for-pixel with ZERO segmented joints or caterpillar bumps!
+    /// directly across `committed` + ephemeral `predicted` points.
     static func buildLiveVariableRibbonPath(
         committed: [InkPoint],
         predicted: [InkPoint],
@@ -290,6 +603,8 @@ enum StrokeGeometry {
             baseSize: baseSize,
             style: style,
             sensitivity: sensitivity,
+            applyEntryTaper: total >= 6,
+            applyExitTaper: false,
             pointAt: { idx in
                 let pt = idx < cCount ? committed[idx] : predicted[idx - cCount]
                 return (pt.x, pt.y, pt.p)
@@ -312,6 +627,8 @@ enum StrokeGeometry {
             baseSize: baseSize,
             style: style,
             sensitivity: sensitivity,
+            applyEntryTaper: total >= 6,
+            applyExitTaper: total >= 6,
             pointAt: { idx in
                 let base = idx * 3
                 return (CGFloat(flatPts[base]), CGFloat(flatPts[base + 1]), CGFloat(flatPts[base + 2]))
@@ -324,6 +641,8 @@ enum StrokeGeometry {
         baseSize: CGFloat,
         style: String,
         sensitivity: Double,
+        applyEntryTaper: Bool,
+        applyExitTaper: Bool,
         pointAt: (Int) -> (x: CGFloat, y: CGFloat, p: CGFloat)
     ) -> CGPath {
         let path = CGMutablePath()
@@ -332,15 +651,13 @@ enum StrokeGeometry {
         @inline(__always)
         func radiusFor(index i: Int, pressure p: CGFloat) -> CGFloat {
             var w = pointWidth(pressure: p, baseSize: baseSize, style: style, sensitivity: sensitivity)
-            // Organic Noteful entry & exit nib taper when stroke has >= 6 samples
-            if n >= 6 {
-                if i < 2 {
-                    let frac = CGFloat(i) / 2.0
-                    w *= (0.76 + 0.24 * frac)
-                } else if i >= n - 2 {
-                    let distEnd = CGFloat(n - 1 - i)
-                    w *= (0.68 + 0.32 * (distEnd / 2.0))
-                }
+            if applyEntryTaper && i < 2 {
+                let frac = CGFloat(i) / 2.0
+                w *= (0.78 + 0.22 * frac)
+            }
+            if applyExitTaper && i >= n - 2 {
+                let distEnd = CGFloat(n - 1 - i)
+                w *= (0.72 + 0.28 * (distEnd / 2.0))
             }
             return max(0.22, w * 0.5)
         }
@@ -353,12 +670,12 @@ enum StrokeGeometry {
             return path
         }
 
-        // 1. Subdivide the quadratic midpoint spline adaptively into dense (x, y, r) spine samples
+        // 1. Subdivide the corner-preserving quadratic spline adaptively into dense (x, y, r) spine samples
         var spine: [SpineSample] = []
         spine.reserveCapacity(min(2048, n * 3))
         spine.append(SpineSample(x: p0.x, y: p0.y, r: r0))
 
-        let targetStep = max(0.9, baseSize * 0.55)
+        let targetStep = max(0.85, baseSize * 0.52)
 
         @inline(__always)
         func appendSpine(_ x: CGFloat, _ y: CGFloat, _ r: CGFloat) {
@@ -388,6 +705,7 @@ enum StrokeGeometry {
             appendSpine(prevX, prevY, prevR)
 
             for i in 1..<(n - 1) {
+                let prv = pointAt(i - 1)
                 let cur = pointAt(i)
                 let nxt = pointAt(i + 1)
                 let curR = radiusFor(index: i, pressure: cur.p)
@@ -396,15 +714,21 @@ enum StrokeGeometry {
                 let midY = (cur.y + nxt.y) * 0.5
                 let midR = (curR + nxtR) * 0.5
 
-                let segLen = hypot(cur.x - prevX, cur.y - prevY) + hypot(midX - cur.x, midY - cur.y)
-                let steps = max(1, min(6, Int(ceil(segLen / targetStep))))
-                for s in 1...steps {
-                    let u = CGFloat(s) / CGFloat(steps)
-                    let omt = 1.0 - u
-                    let qx = omt * omt * prevX + 2.0 * omt * u * cur.x + u * u * midX
-                    let qy = omt * omt * prevY + 2.0 * omt * u * cur.y + u * u * midY
-                    let qr = omt * omt * prevR + 2.0 * omt * u * curR + u * u * midR
-                    appendSpine(qx, qy, qr)
+                if isSharpCorner(ax: prv.x, ay: prv.y, bx: cur.x, by: cur.y, cx: nxt.x, cy: nxt.y) {
+                    // Crisp vertex preservation: pass directly through the corner apex!
+                    appendSpine(cur.x, cur.y, curR)
+                    appendSpine(midX, midY, midR)
+                } else {
+                    let segLen = hypot(cur.x - prevX, cur.y - prevY) + hypot(midX - cur.x, midY - cur.y)
+                    let steps = max(1, min(6, Int(ceil(segLen / targetStep))))
+                    for s in 1...steps {
+                        let u = CGFloat(s) / CGFloat(steps)
+                        let omt = 1.0 - u
+                        let qx = omt * omt * prevX + 2.0 * omt * u * cur.x + u * u * midX
+                        let qy = omt * omt * prevY + 2.0 * omt * u * cur.y + u * u * midY
+                        let qr = omt * omt * prevR + 2.0 * omt * u * curR + u * u * midR
+                        appendSpine(qx, qy, qr)
+                    }
                 }
                 prevX = midX
                 prevY = midY
@@ -448,21 +772,19 @@ enum StrokeGeometry {
                 tx = lastTX
                 ty = lastTY
             }
-            // Left normal = (-ty, tx), Right normal = (ty, -tx)
             let nx = -ty
             let ny = tx
             leftPts.append(CGPoint(x: s.x + nx * s.r, y: s.y + ny * s.r))
             rightPts.append(CGPoint(x: s.x - nx * s.r, y: s.y - ny * s.r))
         }
 
-        // 3. Assemble ONE closed smooth outline with exact outward semicircular caps (100% immune to Y-up/Y-down arc conventions!)
+        // 3. Assemble ONE closed smooth outline with exact outward semicircular caps
         let s0 = spine[0]
         let sEnd = spine[m - 1]
         let startRightAngle = atan2(rightPts[0].y - s0.y, rightPts[0].x - s0.x)
         let endLeftAngle = atan2(leftPts[m - 1].y - sEnd.y, leftPts[m - 1].x - sEnd.x)
         let capSteps = 6
 
-        // Start cap: sweep outward behind tail from right edge -> -T -> left edge
         path.move(to: rightPts[0])
         for k in 1..<capSteps {
             let a = startRightAngle - (.pi * CGFloat(k) / CGFloat(capSteps))
@@ -470,25 +792,22 @@ enum StrokeGeometry {
         }
         path.addLine(to: leftPts[0])
 
-        // Forward left rail
         for i in 1..<m {
             path.addLine(to: leftPts[i])
         }
 
-        // End cap: sweep outward ahead of tip from left edge -> +T -> right edge
         for k in 1..<capSteps {
             let a = endLeftAngle - (.pi * CGFloat(k) / CGFloat(capSteps))
             path.addLine(to: CGPoint(x: sEnd.x + cos(a) * sEnd.r, y: sEnd.y + sin(a) * sEnd.r))
         }
         path.addLine(to: rightPts[m - 1])
 
-        // Backward right rail
         for i in stride(from: m - 2, through: 0, by: -1) {
             path.addLine(to: rightPts[i])
         }
         path.closeSubpath()
 
-        // Add subtle round nib joint fills at sharp hairpin reversals (> 110 deg) so "M"/"W"/"v" corners stay 100% solid!
+        // Add subtle round nib joint fills at sharp reversals (> 105°) so "M"/"W"/"v" corners stay 100% solid!
         if m >= 3 {
             for i in 1..<(m - 1) {
                 let a = spine[i - 1], b = spine[i], c = spine[i + 1]
@@ -497,7 +816,7 @@ enum StrokeGeometry {
                 let lu = hypot(ux, uy), lv = hypot(vx, vy)
                 if lu > 0.15 && lv > 0.15 {
                     let cosTurn = (ux * vx + uy * vy) / (lu * lv)
-                    if cosTurn < -0.35 {
+                    if cosTurn < -0.25 {
                         let r = b.r
                         path.addEllipse(in: CGRect(x: b.x - r, y: b.y - r, width: r * 2, height: r * 2))
                     }
@@ -543,7 +862,6 @@ enum StrokeGeometry {
             return
         }
 
-        // Single-pass filled variable-width ribbon (zero segmented beads, 100% vector silk!)
         let ribbon = buildLiveVariableRibbonPath(
             committed: pts,
             predicted: [],
@@ -556,7 +874,7 @@ enum StrokeGeometry {
     }
 
     /// Builds a GPU-ready `CGPath` for uniform-width strokes (ballpoint, highlighter, straight shapes)
-    /// directly across `committed` + ephemeral `predicted` touches with ZERO temporary array copy at 240Hz!
+    /// directly across `committed` + ephemeral `predicted` touches with corner preservation!
     static func buildLiveUniformPath(committed: [InkPoint], predicted: [InkPoint], straight: Bool) -> CGPath {
         let cCount = committed.count
         let pCount = predicted.count
@@ -565,35 +883,20 @@ enum StrokeGeometry {
         if pCount == 0 {
             return straight ? buildLinearPath(from: committed) : buildSmoothPath(from: committed)
         }
-        @inline(__always)
-        func ptAt(_ idx: Int) -> InkPoint {
-            idx < cCount ? committed[idx] : predicted[idx - cCount]
-        }
-        let path = CGMutablePath()
-        let p0 = ptAt(0)
-        path.move(to: CGPoint(x: p0.x, y: p0.y))
-        if total == 1 {
-            path.addLine(to: CGPoint(x: p0.x + 0.05, y: p0.y))
-            return path
-        }
-        if straight || total == 2 {
+        if straight {
+            let path = CGMutablePath()
+            let p0 = committed[0]
+            path.move(to: CGPoint(x: p0.x, y: p0.y))
             for i in 1..<total {
-                let p = ptAt(i)
+                let p = i < cCount ? committed[i] : predicted[i - cCount]
                 path.addLine(to: CGPoint(x: p.x, y: p.y))
             }
             return path
         }
-        let p1 = ptAt(1)
-        path.addLine(to: CGPoint(x: (p0.x + p1.x) * 0.5, y: (p0.y + p1.y) * 0.5))
-        for i in 1..<(total - 1) {
-            let cur = ptAt(i)
-            let nxt = ptAt(i + 1)
-            let mid = CGPoint(x: (cur.x + nxt.x) * 0.5, y: (cur.y + nxt.y) * 0.5)
-            path.addQuadCurve(to: mid, control: CGPoint(x: cur.x, y: cur.y))
+        return buildCornerPreservingSmoothPath(count: total) { idx in
+            let pt = idx < cCount ? committed[idx] : predicted[idx - cCount]
+            return CGPoint(x: pt.x, y: pt.y)
         }
-        let last = ptAt(total - 1)
-        path.addLine(to: CGPoint(x: last.x, y: last.y))
-        return path
     }
 
     static func dirtyRect(for points: [InkPoint], baseSize: CGFloat, extraPad: CGFloat = 6.0) -> CGRect {
@@ -646,7 +949,6 @@ enum StrokeGeometry {
             return
         }
 
-        // Check if pressure is completely flat (e.g. legacy imported constant-pressure stroke)
         var pMin: CGFloat = 1.0
         var pMax: CGFloat = 0.0
         for i in 0..<n {

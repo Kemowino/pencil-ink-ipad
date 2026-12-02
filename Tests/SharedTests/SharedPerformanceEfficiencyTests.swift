@@ -110,4 +110,271 @@ final class SharedPerformanceEfficiencyTests: XCTestCase {
             XCTAssertEqual(reloaded.pages["1"]?.count, 250)
         }
     }
+
+    func testPersistedVaultIndexAndTargetedDeltaRouting() throws {
+        let index = PersistedVaultIndex(
+            v: 1,
+            driveFolder: "Obsidian Vault",
+            rootFolderID: "root-1",
+            trashFolderID: "trash-1",
+            knownRemotePDFPathsLower: ["anatomy/ch1.pdf", "cardiology/ecg.pdf"],
+            inkFolderIDToPDFPath: [
+                "ink-ch1": "Anatomy/Ch1.pdf",
+                "ink-ecg": "Cardiology/ECG.pdf"
+            ],
+            vaultFolderIDToPath: [
+                "root-1": "",
+                "dir-anat": "Anatomy",
+                "dir-card": "Cardiology"
+            ],
+            pendingRemoteInkPathsLower: [],
+            pendingOfflineInkPathsLower: [],
+            needsStructureScan: false,
+            remoteStripPrefix: "",
+            localExtraPrefix: "",
+            lastFullScanAtMs: 1_730_000_000_000
+        )
+
+        // 1. Codable round-trip
+        let data = try JSONEncoder().encode(index)
+        let decoded = try JSONDecoder().decode(PersistedVaultIndex.self, from: data)
+        XCTAssertEqual(decoded, index)
+
+        let localSet: Set<String> = ["anatomy/ch1.pdf", "cardiology/ecg.pdf"]
+
+        // 2. Zero changes -> 0 full scans, 0 targeted books
+        let emptyDelta = DriveChangeDelta(
+            hasRelevantChanges: false,
+            hasVaultStructureChanges: false,
+            changedFileIDs: [],
+            changedParentIDs: [],
+            changedInkParentIDs: [],
+            changedStructureFiles: [],
+            removedFileIDs: [],
+            hitPageCap: false,
+            newStartPageToken: "tok-2"
+        )
+        let pEmpty = DriveSyncManager.planTargetedVaultSync(index: decoded, delta: emptyDelta, localPDFPathsLower: localSet, syncPDFs: true)
+        XCTAssertFalse(pEmpty.needsFullVaultScan)
+        XCTAssertTrue(pEmpty.targetedBookPathsLower.isEmpty)
+
+        // 3. Unrelated Google Drive file outside vault -> ignored completely!
+        let unrelatedFile = DriveFileMeta(
+            id: "random-pdf-99",
+            name: "TaxReturn.pdf",
+            mimeType: "application/pdf",
+            md5Checksum: nil,
+            modifiedTime: nil,
+            size: "1234",
+            parents: ["outside-folder-999"],
+            trashed: false,
+            appProperties: nil
+        )
+        let outsideDelta = DriveChangeDelta(
+            hasRelevantChanges: true,
+            hasVaultStructureChanges: true,
+            changedFileIDs: ["random-pdf-99"],
+            changedParentIDs: ["outside-folder-999"],
+            changedInkParentIDs: [],
+            changedStructureFiles: [unrelatedFile],
+            removedFileIDs: [],
+            hitPageCap: false,
+            newStartPageToken: "tok-3"
+        )
+        let pOutside = DriveSyncManager.planTargetedVaultSync(index: decoded, delta: outsideDelta, localPDFPathsLower: localSet, syncPDFs: true)
+        XCTAssertFalse(pOutside.needsFullVaultScan, "Unrelated Drive PDF outside vault must NOT trigger a vault scan")
+        XCTAssertTrue(pOutside.targetedBookPathsLower.isEmpty)
+
+        // 4. Single book shard edited on another device -> targets ONLY that 1 book, 0 tree scans!
+        let singleBookDelta = DriveChangeDelta(
+            hasRelevantChanges: true,
+            hasVaultStructureChanges: false,
+            changedFileIDs: ["shard-123"],
+            changedParentIDs: ["ink-ecg"],
+            changedInkParentIDs: ["ink-ecg"],
+            changedStructureFiles: [],
+            removedFileIDs: [],
+            hitPageCap: false,
+            newStartPageToken: "tok-4"
+        )
+        let pSingle = DriveSyncManager.planTargetedVaultSync(index: decoded, delta: singleBookDelta, localPDFPathsLower: localSet, syncPDFs: true)
+        XCTAssertFalse(pSingle.needsFullVaultScan)
+        XCTAssertEqual(pSingle.targetedBookPathsLower, ["cardiology/ecg.pdf"])
+
+        // 5. Brand-new `.ink.d` folder created inside known vault subfolder -> auto-mapped without full scan!
+        let newInkFolder = DriveFileMeta(
+            id: "ink-new-9",
+            name: "Ch2.pdf.ink.d",
+            mimeType: GoogleDriveClient.folderMime,
+            md5Checksum: nil,
+            modifiedTime: nil,
+            size: nil,
+            parents: ["dir-anat"],
+            trashed: false,
+            appProperties: nil
+        )
+        let newInkDelta = DriveChangeDelta(
+            hasRelevantChanges: true,
+            hasVaultStructureChanges: true,
+            changedFileIDs: ["ink-new-9"],
+            changedParentIDs: ["dir-anat"],
+            changedInkParentIDs: [],
+            changedStructureFiles: [newInkFolder],
+            removedFileIDs: [],
+            hitPageCap: false,
+            newStartPageToken: "tok-5"
+        )
+        let pNewInk = DriveSyncManager.planTargetedVaultSync(index: decoded, delta: newInkDelta, localPDFPathsLower: localSet, syncPDFs: true)
+        XCTAssertFalse(pNewInk.needsFullVaultScan)
+        XCTAssertEqual(pNewInk.newlyDiscoveredInkFolders["ink-new-9"], "Anatomy/Ch2.pdf")
+        XCTAssertTrue(pNewInk.targetedBookPathsLower.contains("anatomy/ch2.pdf"))
+
+        // 6. New PDF added inside vault -> triggers full vault structure reconcile!
+        let newVaultPDF = DriveFileMeta(
+            id: "pdf-new-7",
+            name: "Pharm.pdf",
+            mimeType: "application/pdf",
+            md5Checksum: nil,
+            modifiedTime: nil,
+            size: "9000",
+            parents: ["dir-card"],
+            trashed: false,
+            appProperties: nil
+        )
+        let structDelta = DriveChangeDelta(
+            hasRelevantChanges: true,
+            hasVaultStructureChanges: true,
+            changedFileIDs: ["pdf-new-7"],
+            changedParentIDs: ["dir-card"],
+            changedInkParentIDs: [],
+            changedStructureFiles: [newVaultPDF],
+            removedFileIDs: [],
+            hitPageCap: false,
+            newStartPageToken: "tok-6"
+        )
+        let pStruct = DriveSyncManager.planTargetedVaultSync(index: decoded, delta: structDelta, localPDFPathsLower: localSet, syncPDFs: true)
+        XCTAssertTrue(pStruct.needsFullVaultScan)
+    }
+
+    func testScrollChromeHysteresisBehavior() {
+        var h = ScrollChromeHysteresis(hideThreshold: 44, showThreshold: 26, topRevealZone: 28, bottomBounceGuard: 12)
+        let minY: CGFloat = -90
+        let maxY: CGFloat = 2400
+
+        // Anchor at top of page 1 -> never hides
+        XCTAssertFalse(h.update(offsetY: minY, minY: minY, maxY: maxY, enabled: true))
+        XCTAssertFalse(h.isHidden)
+
+        // Small jitter below threshold -> stays visible
+        XCTAssertFalse(h.update(offsetY: -30, minY: minY, maxY: maxY, enabled: true))
+        XCTAssertFalse(h.update(offsetY: 0, minY: minY, maxY: maxY, enabled: true))
+        XCTAssertFalse(h.isHidden)
+
+        // Scroll forward past hideThreshold -> transitions to hidden ONCE
+        XCTAssertTrue(h.update(offsetY: 50, minY: minY, maxY: maxY, enabled: true))
+        XCTAssertTrue(h.isHidden)
+        // Continued downward scroll emits ZERO extra state transitions!
+        XCTAssertFalse(h.update(offsetY: 200, minY: minY, maxY: maxY, enabled: true))
+        XCTAssertFalse(h.update(offsetY: 600, minY: minY, maxY: maxY, enabled: true))
+
+        // Tiny upward jitter (< 26pt) -> stays hidden (no flicker)
+        XCTAssertFalse(h.update(offsetY: 585, minY: minY, maxY: maxY, enabled: true))
+        XCTAssertTrue(h.isHidden)
+
+        // Intentional swipe up (> 26pt) -> reveals immediately!
+        XCTAssertTrue(h.update(offsetY: 550, minY: minY, maxY: maxY, enabled: true))
+        XCTAssertFalse(h.isHidden)
+
+        // Hide again, then verify bottom rubber-band bounce does NOT accidentally reveal chrome
+        XCTAssertTrue(h.update(offsetY: 610, minY: minY, maxY: maxY, enabled: true))
+        XCTAssertTrue(h.isHidden)
+        XCTAssertFalse(h.update(offsetY: 2395, minY: minY, maxY: maxY, enabled: true))
+        XCTAssertFalse(h.update(offsetY: 2390, minY: minY, maxY: maxY, enabled: true))
+        XCTAssertTrue(h.isHidden, "Bottom overscroll bounce must not flicker chrome open")
+
+        // Reaching Page 1 top reveal zone ALWAYS restores chrome
+        XCTAssertTrue(h.update(offsetY: minY + 10, minY: minY, maxY: maxY, enabled: true))
+        XCTAssertFalse(h.isHidden)
+
+        // Disabling (e.g. switching from Hand Mode to Pen) immediately restores chrome
+        XCTAssertFalse(h.update(offsetY: 400, minY: minY, maxY: maxY, enabled: true))
+        XCTAssertTrue(h.update(offsetY: 460, minY: minY, maxY: maxY, enabled: true))
+        XCTAssertTrue(h.isHidden)
+        XCTAssertTrue(h.update(offsetY: 460, minY: minY, maxY: maxY, enabled: false))
+        XCTAssertFalse(h.isHidden)
+    }
+
+    func testCornerPreservingOneEuroAndIncrementalChunkContinuity() {
+        // 1. Sharp 90-degree "V" corner (e.g. letter M / W / V) with 240 Hz sampling
+        let smoother = OneEuroSmoother(scale: 2.0, level: 3)
+        var rawV: [InkPoint] = []
+        let apex = CGPoint(x: 100, y: 160)
+        for i in 0...20 {
+            let frac = CGFloat(i) / 20.0
+            rawV.append(InkPoint(x: 60 + 40 * frac, y: 80 + 80 * frac, p: 0.65, t: Double(i) / 240.0))
+        }
+        for i in 1...20 {
+            let frac = CGFloat(i) / 20.0
+            rawV.append(InkPoint(x: 100 + 40 * frac, y: 160 - 80 * frac, p: 0.65, t: Double(20 + i) / 240.0))
+        }
+
+        var filtered: [InkPoint] = []
+        var sawSharpTurn = false
+        for pt in rawV {
+            filtered.append(smoother.filter(pt))
+            if smoother.isTurningSharply { sawSharpTurn = true }
+        }
+        XCTAssertTrue(sawSharpTurn, "OneEuroSmoother must detect acute >70deg corner turns")
+
+        // Filtered stroke must stay close to physical apex (no sluggish corner rounding!)
+        let minApexDist = filtered.map { hypot($0.x - apex.x, $0.y - apex.y) }.min() ?? 999
+        XCTAssertLessThan(minApexDist, 4.0, "Corner-aware One-Euro must track sharp apex closely")
+
+        // Post-stroke RDP simplification must pin & keep the sharp corner vertex!
+        let polished = StrokeGeometry.smoothCommittedPoints(filtered, isVariableWidth: true)
+        let polishedApexDist = polished.map { hypot($0.x - apex.x, $0.y - apex.y) }.min() ?? 999
+        XCTAssertLessThan(polishedApexDist, 4.5, "Corner-pinning RDP must never simplify away a sharp vertex")
+
+        // 2. O(1) Incremental 16-pt chunked uniform & variable-width ribbons over a 500-point stroke
+        var longPts: [InkPoint] = []
+        longPts.reserveCapacity(500)
+        for i in 0..<500 {
+            let di = Double(i)
+            let t = di / 240.0
+            let x = CGFloat(20.0 + di * 1.1)
+            let y = CGFloat(140.0 + sin(di * 0.14) * 28.0)
+            let p = CGFloat(0.30 + 0.55 * abs(sin(di * 0.08)))
+            longPts.append(InkPoint(x: x, y: y, p: p, t: t))
+        }
+
+        let t0 = CFAbsoluteTimeGetCurrent()
+        var chunkCount = 0
+        var start = 0
+        while start < longPts.count {
+            let end = min(longPts.count, start + 16)
+            let uChunk = StrokeGeometry.buildUniformChunk(points: longPts, startIndex: start, endIndex: end, strokeWidth: 2.4, straight: false)
+            XCTAssertNotNil(uChunk)
+            XCTAssertFalse(uChunk!.path.isEmpty)
+            XCTAssertLessThan(uChunk!.frame.width, 60.0, "Each frozen uniform chunk must have tight local bounds")
+
+            let rChunk = StrokeGeometry.buildVariableRibbonChunk(
+                points: longPts,
+                startIndex: start,
+                endIndex: end,
+                baseSize: 2.6,
+                style: "fountain",
+                applyEntryTaper: start == 0,
+                applyExitTaper: end == longPts.count
+            )
+            XCTAssertNotNil(rChunk)
+            XCTAssertFalse(rChunk!.path.isEmpty)
+            XCTAssertLessThan(rChunk!.frame.width, 65.0, "Each frozen fountain ribbon chunk must have tight local bounds")
+
+            chunkCount += 1
+            start = end
+        }
+        let elapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+        XCTAssertEqual(chunkCount, 32)
+        XCTAssertLessThan(elapsedMs, 100.0, "All 32 uniform + fountain chunks should build in just a few ms")
+    }
 }

@@ -123,8 +123,22 @@ final class MacToolOptionsBar: NSView {
     var onCommitTextBox: (() -> Void)?
 
     private let bottomDivider = NSBox()
+    private let penStack = NSStackView()
     private let hlStack = NSStackView()
+    private let eraserStack = NSStackView()
     private let textStack = NSStackView()
+
+    // Pen controls
+    private var penSwatchButtons: [MacColorSwatchButton] = []
+    private var penDotButtons: [MacThicknessDotButton] = []
+    private let penStyleSegment = NSSegmentedControl()
+    private let penHintLabel = NSTextField(labelWithString: "Drag to draw  ·  Shift = straight line")
+
+    // Eraser controls
+    private let eraserModeSegment = NSSegmentedControl()
+    private var eraserDotButtons: [MacThicknessDotButton] = []
+    private let eraseHlOnlyBtn = NSButton()
+    private let eraserHintLabel = NSTextField(labelWithString: "Drag across ink or highlights to erase")
 
     // Highlighter controls
     private var hlSwatchButtons: [MacColorSwatchButton] = []
@@ -181,6 +195,92 @@ final class MacToolOptionsBar: NSView {
         bottomDivider.boxType = .separator
         bottomDivider.translatesAutoresizingMaskIntoConstraints = false
         addSubview(bottomDivider)
+
+        // Pen Stack
+        penStack.orientation = .horizontal
+        penStack.alignment = .centerY
+        penStack.spacing = 8
+        penStack.translatesAutoresizingMaskIntoConstraints = false
+
+        for (idx, hex) in MacPreferences.shared.penColors.enumerated() {
+            let sw = MacColorSwatchButton(hex: hex, target: self, action: #selector(penSwatchClicked(_:)))
+            sw.tag = idx
+            penSwatchButtons.append(sw)
+            penStack.addArrangedSubview(sw)
+        }
+        penStack.addArrangedSubview(makeVDivider())
+
+        let penDiameters: [CGFloat] = [4.5, 7.5, 11.5]
+        for (idx, d) in penDiameters.enumerated() {
+            let btn = MacThicknessDotButton(diameter: d, target: self, action: #selector(penDotClicked(_:)))
+            btn.tag = idx
+            penDotButtons.append(btn)
+            penStack.addArrangedSubview(btn)
+        }
+        penStack.addArrangedSubview(makeVDivider())
+
+        penStyleSegment.segmentCount = 2
+        penStyleSegment.trackingMode = .selectOne
+        penStyleSegment.controlSize = .small
+        penStyleSegment.setLabel("Ballpoint", forSegment: 0)
+        penStyleSegment.setLabel("Fountain", forSegment: 1)
+        penStyleSegment.target = self
+        penStyleSegment.action = #selector(penStyleChanged)
+        penStack.addArrangedSubview(penStyleSegment)
+
+        let penSpacer = NSView()
+        penSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        penStack.addArrangedSubview(penSpacer)
+
+        penHintLabel.font = NSFont.systemFont(ofSize: 11)
+        penHintLabel.textColor = .tertiaryLabelColor
+        penStack.addArrangedSubview(penHintLabel)
+        addSubview(penStack)
+
+        // Eraser Stack
+        eraserStack.orientation = .horizontal
+        eraserStack.alignment = .centerY
+        eraserStack.spacing = 8
+        eraserStack.translatesAutoresizingMaskIntoConstraints = false
+
+        eraserModeSegment.segmentCount = 2
+        eraserModeSegment.trackingMode = .selectOne
+        eraserModeSegment.controlSize = .small
+        eraserModeSegment.setLabel("Stroke", forSegment: 0)
+        eraserModeSegment.setLabel("Pixel", forSegment: 1)
+        eraserModeSegment.target = self
+        eraserModeSegment.action = #selector(eraserModeChanged)
+        eraserStack.addArrangedSubview(eraserModeSegment)
+
+        eraserStack.addArrangedSubview(makeVDivider())
+
+        let eraserDiameters: [CGFloat] = [6.5, 10.5, 15.0]
+        for (idx, d) in eraserDiameters.enumerated() {
+            let btn = MacThicknessDotButton(diameter: d, target: self, action: #selector(eraserDotClicked(_:)))
+            btn.tag = idx
+            eraserDotButtons.append(btn)
+            eraserStack.addArrangedSubview(btn)
+        }
+        eraserStack.addArrangedSubview(makeVDivider())
+
+        eraseHlOnlyBtn.title = "Highlighter Only"
+        eraseHlOnlyBtn.image = NSImage(systemSymbolName: "highlighter", accessibilityDescription: "Highlighter Only")
+        eraseHlOnlyBtn.imagePosition = .imageLeading
+        eraseHlOnlyBtn.bezelStyle = .rounded
+        eraseHlOnlyBtn.setButtonType(.pushOnPushOff)
+        eraseHlOnlyBtn.controlSize = .small
+        eraseHlOnlyBtn.target = self
+        eraseHlOnlyBtn.action = #selector(eraseHlOnlyChanged)
+        eraserStack.addArrangedSubview(eraseHlOnlyBtn)
+
+        let erSpacer = NSView()
+        erSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        eraserStack.addArrangedSubview(erSpacer)
+
+        eraserHintLabel.font = NSFont.systemFont(ofSize: 11)
+        eraserHintLabel.textColor = .tertiaryLabelColor
+        eraserStack.addArrangedSubview(eraserHintLabel)
+        addSubview(eraserStack)
 
         // Highlighter Stack
         hlStack.orientation = .horizontal
@@ -313,6 +413,14 @@ final class MacToolOptionsBar: NSView {
             bottomDivider.trailingAnchor.constraint(equalTo: trailingAnchor),
             bottomDivider.bottomAnchor.constraint(equalTo: bottomAnchor),
 
+            penStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+            penStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
+            penStack.centerYAnchor.constraint(equalTo: centerYAnchor),
+
+            eraserStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+            eraserStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
+            eraserStack.centerYAnchor.constraint(equalTo: centerYAnchor),
+
             hlStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
             hlStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
             hlStack.centerYAnchor.constraint(equalTo: centerYAnchor),
@@ -326,8 +434,11 @@ final class MacToolOptionsBar: NSView {
     }
 
     func update(for mode: MacToolMode, hasActiveTextBox: Bool) {
-        hlStack.isHidden = (mode != .highlighter)
-        textStack.isHidden = (mode != .textBox && !hasActiveTextBox)
+        let showText = (mode == .textBox || hasActiveTextBox)
+        penStack.isHidden = showText || (mode != .pen)
+        hlStack.isHidden = showText || (mode != .highlighter)
+        eraserStack.isHidden = showText || (mode != .eraser)
+        textStack.isHidden = !showText
         setActiveTextBoxControlsVisible(hasActiveTextBox)
         syncFromPreferences()
     }
@@ -341,6 +452,19 @@ final class MacToolOptionsBar: NSView {
 
     func syncFromPreferences() {
         let p = MacPreferences.shared
+        for (i, btn) in penSwatchButtons.enumerated() {
+            btn.isSwatchSelected = (i == p.penColorIndex)
+        }
+        for (i, btn) in penDotButtons.enumerated() {
+            btn.isDotSelected = (i == p.penSizeIndex)
+        }
+        penStyleSegment.selectedSegment = (p.penStyle == "fountain") ? 1 : 0
+
+        eraserModeSegment.selectedSegment = (p.eraserMode == "pixel") ? 1 : 0
+        for (i, btn) in eraserDotButtons.enumerated() {
+            btn.isDotSelected = (i == p.eraserSizeIndex)
+        }
+        eraseHlOnlyBtn.state = p.eraseHlOnly ? .on : .off
         for (i, btn) in hlSwatchButtons.enumerated() {
             btn.isSwatchSelected = (i == p.hlColorIndex)
         }
@@ -363,6 +487,33 @@ final class MacToolOptionsBar: NSView {
         boldBtn.state = p.textBold ? .on : .off
         let bgIdx = bgPresets.firstIndex(where: { $0.hex.caseInsensitiveCompare(p.textBgHex) == .orderedSame }) ?? 0
         bgPopup.selectItem(at: bgIdx)
+    }
+
+    @objc private func penSwatchClicked(_ sender: MacColorSwatchButton) {
+        MacPreferences.shared.penColorIndex = sender.tag
+        syncFromPreferences()
+    }
+
+    @objc private func penDotClicked(_ sender: MacThicknessDotButton) {
+        MacPreferences.shared.penSizeIndex = sender.tag
+        syncFromPreferences()
+    }
+
+    @objc private func penStyleChanged() {
+        MacPreferences.shared.penStyle = (penStyleSegment.selectedSegment == 1) ? "fountain" : "ball"
+    }
+
+    @objc private func eraserModeChanged() {
+        MacPreferences.shared.eraserMode = (eraserModeSegment.selectedSegment == 1) ? "pixel" : "stroke"
+    }
+
+    @objc private func eraserDotClicked(_ sender: MacThicknessDotButton) {
+        MacPreferences.shared.eraserSizeIndex = sender.tag
+        syncFromPreferences()
+    }
+
+    @objc private func eraseHlOnlyChanged() {
+        MacPreferences.shared.eraseHlOnly = (eraseHlOnlyBtn.state == .on)
     }
 
     @objc private func hlSwatchClicked(_ sender: MacColorSwatchButton) {

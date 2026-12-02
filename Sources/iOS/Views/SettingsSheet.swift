@@ -22,6 +22,10 @@ struct SettingsSheet: View {
                         Toggle("Start PDFs in Scroll / Hand Mode", isOn: $settings.startInHandMode)
                     }
 
+                    settingsRow(icon: "rectangle.arrowtriangle.2.outward", color: .teal) {
+                        Toggle("Auto-Hide Toolbar When Scrolling", isOn: $settings.autoHideToolbarInScrollMode)
+                    }
+
                     #if !targetEnvironment(macCatalyst)
                     settingsRow(icon: "pencil.tip", color: .blue) {
                         Picker("Apple Pencil Double-Tap", selection: $settings.pencilDoubleTap) {
@@ -253,7 +257,7 @@ struct SettingsSheet: View {
                         Text("Pencil Ink Native")
                             .fontWeight(.medium)
                         Spacer()
-                        Text("v5.2.1")
+                        Text("v5.2.2")
                             .font(.caption.monospaced())
                             .foregroundColor(.secondary)
                     }

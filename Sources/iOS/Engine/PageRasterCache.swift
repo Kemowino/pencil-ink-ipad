@@ -67,6 +67,7 @@ final class PageRasterCache {
         let surface: IOSurfaceRef
         let byteSize: UInt64
         let recycledAt: CFTimeInterval
+        var isVolatile: Bool
     }
 
     private static let diskMagic: UInt32 = 0x50494C5A // "PILZ"
@@ -87,6 +88,8 @@ final class PageRasterCache {
 
     private let poolLock = NSLock()
     private var surfacePool: [PooledSurfaceEntry] = []
+    /// Tracks surfaces currently being read by `storeAsync` on `diskQueue` so `acquireSurface` never overwrites them mid-LZ4!
+    private var inFlightStoreCounts: [ObjectIdentifier: Int] = [:]
     private let maxPooledSurfaces = 12
     private let reuseCooldownSec: CFTimeInterval = 0.15
 
@@ -101,6 +104,9 @@ final class PageRasterCache {
     private let diskDirURL: URL
     private let diskBudgetBytes: Int64
     private var writesSincePrune: Int = 0
+    private let diskIndexLock = NSLock()
+    private var knownDiskFiles: Set<String> = []
+    private var diskIndexLoaded: Bool = false
 
     private init() {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
@@ -112,6 +118,15 @@ final class PageRasterCache {
         self.diskBudgetBytes = 150 * 1024 * 1024
         #endif
         try? FileManager.default.createDirectory(at: diskDirURL, withIntermediateDirectories: true)
+        let dirPath = self.diskDirURL.path
+        diskQueue.async { [weak self] in
+            guard let self else { return }
+            let files = (try? FileManager.default.contentsOfDirectory(atPath: dirPath)) ?? []
+            self.diskIndexLock.lock()
+            self.knownDiskFiles.formUnion(files)
+            self.diskIndexLoaded = true
+            self.diskIndexLock.unlock()
+        }
     }
 
     // MARK: - Kernel-Purgeable FIFO Zero-Copy IOSurface Pool
@@ -131,16 +146,21 @@ final class PageRasterCache {
         var idx = 0
         while idx < surfacePool.count {
             let cand = surfacePool[idx]
-            if cand.key == key && (now - cand.recycledAt) >= reuseCooldownSec && !IOSurfaceIsInUse(cand.surface) {
+            if cand.key == key && (now - cand.recycledAt) >= reuseCooldownSec && inFlightStoreCounts[ObjectIdentifier(cand.surface)] == nil && !IOSurfaceIsInUse(cand.surface) {
                 surfacePool.remove(at: idx)
-                var oldState: UInt32 = 0
-                let kr = IOSurfaceSetPurgeable(cand.surface, UInt32(0) /* kIOSurfacePurgeableNonVolatile */, &oldState)
-                if kr == KERN_SUCCESS && oldState != UInt32(2) /* kIOSurfacePurgeableEmpty */ {
-                    surfacePoolHits &+= 1
-                    poolLock.unlock()
-                    return cand.surface
+                if cand.isVolatile {
+                    var oldState: UInt32 = 0
+                    let kr = IOSurfaceSetPurgeable(cand.surface, UInt32(0) /* kIOSurfacePurgeableNonVolatile */, &oldState)
+                    if kr == KERN_SUCCESS && oldState != UInt32(2) /* kIOSurfacePurgeableEmpty */ {
+                        surfacePoolHits &+= 1
+                        poolLock.unlock()
+                        return cand.surface
+                    }
+                    continue
                 }
-                continue
+                surfacePoolHits &+= 1
+                poolLock.unlock()
+                return cand.surface
             }
             idx += 1
         }
@@ -174,19 +194,29 @@ final class PageRasterCache {
         let bpr = IOSurfaceGetBytesPerRow(surface)
         guard width > 0, height > 0, bpr > 0 else { return }
 
-        var oldState: UInt32 = 0
-        IOSurfaceSetPurgeable(surface, UInt32(1) /* kIOSurfacePurgeableVolatile */, &oldState)
-
         let entry = PooledSurfaceEntry(
             key: SurfaceKey(width: width, height: height),
             surface: surface,
             byteSize: UInt64(bpr * height),
-            recycledAt: CACurrentMediaTime()
+            recycledAt: CACurrentMediaTime(),
+            isVolatile: false
         )
         poolLock.lock()
         surfacePool.append(entry)
         while surfacePool.count > maxPooledSurfaces {
             surfacePool.removeFirst()
+        }
+        poolLock.unlock()
+    }
+
+    /// Marks all resting pooled surfaces `kIOSurfacePurgeableVolatile` once scrolling settles or the app backgrounds
+    /// so iPadOS jetsam can reclaim idle backing memory instantaneously with zero active-scroll syscall overhead!
+    func markIdleSurfacesVolatile() {
+        poolLock.lock()
+        var oldState: UInt32 = 0
+        for i in surfacePool.indices where !surfacePool[i].isVolatile {
+            IOSurfaceSetPurgeable(surfacePool[i].surface, UInt32(1) /* kIOSurfacePurgeableVolatile */, &oldState)
+            surfacePool[i].isVolatile = true
         }
         poolLock.unlock()
     }
@@ -290,6 +320,32 @@ final class PageRasterCache {
         }
     }
 
+    /// Non-blocking off-path store: runs LZ4 compression + SSD persistence strictly on `.background` `diskQueue`
+    /// (Apple Silicon E-cores) AFTER the surface has already been handed to the display layer!
+    func storeAsync(surface: IOSurfaceRef, zoomScale: CGFloat, key: String) {
+        let oid = ObjectIdentifier(surface)
+        poolLock.lock()
+        inFlightStoreCounts[oid, default: 0] += 1
+        poolLock.unlock()
+
+        diskQueue.async { [weak self] in
+            defer {
+                if let self {
+                    self.poolLock.lock()
+                    if let cur = self.inFlightStoreCounts[oid] {
+                        if cur <= 1 { self.inFlightStoreCounts.removeValue(forKey: oid) }
+                        else { self.inFlightStoreCounts[oid] = cur - 1 }
+                    }
+                    self.poolLock.unlock()
+                }
+            }
+            guard let self else { return }
+            guard let blob = Self.compressSurface(surface, zoomScale: zoomScale) else { return }
+            self.ramCache.setObject(blob, forKey: key as NSString, cost: max(1024, blob.lz4Data.count))
+            self.writeBlobToDisk(blob, key: key)
+        }
+    }
+
     func removeAllRAM() {
         ramCache.removeAllObjects()
         purgeSurfacePool()
@@ -322,6 +378,9 @@ final class PageRasterCache {
                     try? fm.removeItem(at: url)
                 }
             }
+            self.diskIndexLock.lock()
+            self.knownDiskFiles.removeAll()
+            self.diskIndexLock.unlock()
             if let completion {
                 DispatchQueue.main.async { completion() }
             }
@@ -451,13 +510,21 @@ final class PageRasterCache {
 
     // MARK: - Tier-2 Binary Disk Storage & LRU Eviction
 
-    private func diskFileURL(for key: String) -> URL {
+    private func diskFileName(for key: String) -> String {
         let hash = WireCodec.md5Hex(Data(key.utf8))
-        return diskDirURL.appendingPathComponent("\(hash).plz4", isDirectory: false)
+        return "\(hash).plz4"
+    }
+
+    private func diskFileMightExist(_ filename: String) -> Bool {
+        diskIndexLock.lock()
+        let ok = !diskIndexLoaded || knownDiskFiles.contains(filename)
+        diskIndexLock.unlock()
+        return ok
     }
 
     private func writeBlobToDisk(_ blob: CompressedPageBlob, key: String) {
-        let url = diskFileURL(for: key)
+        let filename = diskFileName(for: key)
+        let url = diskDirURL.appendingPathComponent(filename, isDirectory: false)
         var data = Data(capacity: Self.headerSize + blob.lz4Data.count)
         appendLE(&data, Self.diskMagic)
         appendLE(&data, Self.diskFormatVersion)
@@ -467,17 +534,23 @@ final class PageRasterCache {
         appendLE(&data, UInt32(blob.rawByteCount))
         appendLE(&data, Float32(blob.zoomScale).bitPattern)
         data.append(blob.lz4Data)
-        try? data.write(to: url, options: .atomic)
+        if (try? data.write(to: url, options: .atomic)) != nil {
+            diskIndexLock.lock()
+            knownDiskFiles.insert(filename)
+            diskIndexLock.unlock()
+        }
 
         writesSincePrune += 1
-        if writesSincePrune >= 12 {
+        if writesSincePrune >= 20 {
             writesSincePrune = 0
             pruneDiskCacheIfNeeded()
         }
     }
 
     private func readBlobFromDisk(key: String) -> CompressedPageBlob? {
-        let url = diskFileURL(for: key)
+        let filename = diskFileName(for: key)
+        guard diskFileMightExist(filename) else { return nil }
+        let url = diskDirURL.appendingPathComponent(filename, isDirectory: false)
         guard let data = try? Data(contentsOf: url),
               data.count > Self.headerSize else { return nil }
 
@@ -531,10 +604,18 @@ final class PageRasterCache {
 
         let target = Int64(Double(diskBudgetBytes) * 0.80)
         entries.sort { $0.mtime < $1.mtime }
+        var removed: [String] = []
         for e in entries {
-            try? fm.removeItem(at: e.url)
+            if (try? fm.removeItem(at: e.url)) != nil {
+                removed.append(e.url.lastPathComponent)
+            }
             total -= e.size
             if total <= target { break }
+        }
+        if !removed.isEmpty {
+            diskIndexLock.lock()
+            for name in removed { knownDiskFiles.remove(name) }
+            diskIndexLock.unlock()
         }
     }
 

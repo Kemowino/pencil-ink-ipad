@@ -49,6 +49,7 @@ final class MacPerformanceEfficiencyTests: XCTestCase {
         let st = MacIOSurfacePool.shared.snapshotStats()
         XCTAssertGreaterThanOrEqual(st.poolHits, 6, "Expected steady FIFO pool reuse after cooldown")
 
+        MacIOSurfacePool.shared.markIdleSurfacesVolatile()
         MacIOSurfacePool.shared.purgeAll()
         XCTAssertEqual(MacIOSurfacePool.shared.snapshotStats().pooledDraftCount, 0)
     }
@@ -126,5 +127,33 @@ final class MacPerformanceEfficiencyTests: XCTestCase {
 
         renderer.hibernate()
         XCTAssertNil(renderer.cachedSurface(slotKey: "1", tier: .draft, pixelW: pw, pixelH: ph, highQuality: false, paperMode: .original), "hibernate() must purge 100% of cached surfaces")
+    }
+
+    @MainActor
+    func testMacFiveToolModesPreferencesAndPowerCooldowns() {
+        XCTAssertEqual(MacToolMode.allCases.count, 5, "macOS toolbar must expose Read, Pen, Highlight, Eraser, Text")
+        XCTAssertEqual(MacToolMode.read.rawValue, 0)
+        XCTAssertEqual(MacToolMode.pen.rawValue, 1)
+        XCTAssertEqual(MacToolMode.highlighter.rawValue, 2)
+        XCTAssertEqual(MacToolMode.eraser.rawValue, 3)
+        XCTAssertEqual(MacToolMode.textBox.rawValue, 4)
+
+        let p = MacPreferences.shared
+        XCTAssertFalse(p.activePenColorHex.isEmpty)
+        XCTAssertGreaterThan(p.activePenSize, 0.5)
+        XCTAssertGreaterThan(p.activeEraserRadius, 2.0)
+        XCTAssertFalse(p.activeHlColorHex.isEmpty)
+        XCTAssertFalse(p.activeTextColorHex.isEmpty)
+
+        // Verify PowerGovernor adaptive coldDecodeCooldownMs scales monotonically under thermal/LPM pressure
+        let nom = PowerGovernor.computeBudget(thermal: .nominal, lowPower: false)
+        let lpm = PowerGovernor.computeBudget(thermal: .nominal, lowPower: true)
+        let fair = PowerGovernor.computeBudget(thermal: .fair, lowPower: false)
+        let serious = PowerGovernor.computeBudget(thermal: .serious, lowPower: false)
+        let critical = PowerGovernor.computeBudget(thermal: .critical, lowPower: false)
+        XCTAssertLessThan(nom.coldDecodeCooldownMs, lpm.coldDecodeCooldownMs)
+        XCTAssertLessThan(nom.coldDecodeCooldownMs, fair.coldDecodeCooldownMs)
+        XCTAssertLessThan(fair.coldDecodeCooldownMs, serious.coldDecodeCooldownMs)
+        XCTAssertLessThan(serious.coldDecodeCooldownMs, critical.coldDecodeCooldownMs)
     }
 }

@@ -170,6 +170,42 @@ enum LightChangeCheckResult {
     case failed
 }
 
+/// Compact persisted vault index (~2–15 KB on disk) eliminating full Drive folder scans on cold app launch!
+struct PersistedVaultIndex: Codable, Sendable, Equatable {
+    var v: Int = 1
+    var driveFolder: String = ""
+    var rootFolderID: String = ""
+    var trashFolderID: String = ""
+    /// Lowercased local-aligned PDF relative paths known to exist on Google Drive.
+    var knownRemotePDFPathsLower: [String] = []
+    /// Drive `.ink.d` folder ID -> local-aligned PDF relative path (e.g. "Cardiology/Slides.pdf").
+    var inkFolderIDToPDFPath: [String: String] = [:]
+    /// Drive vault directory ID -> local-aligned folder relative path ("" for vault root).
+    var vaultFolderIDToPath: [String: String] = [:]
+    /// Books whose remote shards changed while another book was active (pulled immediately on open or next sync).
+    var pendingRemoteInkPathsLower: [String] = []
+    /// Books whose local ink edits failed/skipped while offline (pushed automatically on reconnect / launch).
+    var pendingOfflineInkPathsLower: [String] = []
+    /// True when a foreground Changes check observed a vault structure mutation before full reconcile ran.
+    var needsStructureScan: Bool = false
+    var remoteStripPrefix: String = ""
+    var localExtraPrefix: String = ""
+    var lastFullScanAtMs: Int64 = 0
+
+    var isValid: Bool {
+        !rootFolderID.isEmpty && !driveFolder.isEmpty
+    }
+}
+
+/// Pure, deterministic routing output mapping a Google Drive `changes.list` delta against `PersistedVaultIndex`.
+struct VaultDeltaPlan: Equatable, Sendable {
+    var needsFullVaultScan: Bool
+    var targetedBookPathsLower: Set<String>
+    var unresolvedInkParentIDs: Set<String>
+    var newlyDiscoveredInkFolders: [String: String] // folderID -> local-aligned PDF relative path
+    var untrackedLocalPDFPathsLower: Set<String>
+}
+
 @MainActor
 final class DriveSyncManager: ObservableObject {
     @Published var config: DriveConfig
@@ -210,6 +246,7 @@ final class DriveSyncManager: ObservableObject {
     private let changesTokenKey = "pencilink.native.drive.changesToken.v1"
     private let lastTrashPurgeKey = "pencilink.native.drive.lastTrashPurge.v1"
     private var knownRemotePDFPathsLower: Set<String> = []
+    private var vaultIndex: PersistedVaultIndex = PersistedVaultIndex()
     private var cachedTrashManifestFileID: String? = nil
     private var cachedTrashManifestMD5: String = ""
     private var cachedTrashManifest: TrashManifest = TrashManifest()
@@ -291,6 +328,7 @@ final class DriveSyncManager: ObservableObject {
                 }
             }
         }
+        loadVaultIndexSync()
         startNetworkMonitor()
     }
 
@@ -340,6 +378,10 @@ final class DriveSyncManager: ObservableObject {
         if let data = try? JSONEncoder().encode(config) {
             UserDefaults.standard.set(data, forKey: configKey)
         }
+        let trimmedFolder = config.driveFolder.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !vaultIndex.driveFolder.isEmpty && vaultIndex.driveFolder != trimmedFolder {
+            loadVaultIndexSync()
+        }
         let cfg = config
         Task {
             await client.updateConfig(cfg)
@@ -361,7 +403,7 @@ final class DriveSyncManager: ObservableObject {
         lastError = ""
         lastDiagnostic = ""
         clearChangesToken()
-        knownRemotePDFPathsLower.removeAll()
+        clearVaultIndex()
         cachedTrashManifestFileID = nil
         cachedTrashManifestMD5 = ""
         cachedTrashManifest = TrashManifest()
@@ -398,8 +440,171 @@ final class DriveSyncManager: ObservableObject {
         UserDefaults.standard.removeObject(forKey: changesTokenStorageKey())
     }
 
+    // MARK: - Persisted Vault Index & Deterministic Targeted Delta Routing (Zero-Scan Cold Launch!)
+
+    private func vaultIndexURL() -> URL {
+        let folder = config.driveFolder.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hash = WireCodec.md5Hex(Data(folder.utf8))
+        return syncLogsDir().appendingPathComponent("vault-index-\(hash).json")
+    }
+
+    private func loadVaultIndexSync() {
+        let url = vaultIndexURL()
+        let folderSpec = config.driveFolder.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let data = try? Data(contentsOf: url),
+           let decoded = try? JSONDecoder().decode(PersistedVaultIndex.self, from: data),
+           decoded.driveFolder == folderSpec,
+           decoded.isValid {
+            vaultIndex = decoded
+            knownRemotePDFPathsLower = Set(decoded.knownRemotePDFPathsLower)
+        } else {
+            vaultIndex = PersistedVaultIndex(driveFolder: folderSpec)
+            knownRemotePDFPathsLower = []
+        }
+    }
+
+    private func saveVaultIndex() {
+        vaultIndex.driveFolder = config.driveFolder.trimmingCharacters(in: .whitespacesAndNewlines)
+        vaultIndex.knownRemotePDFPathsLower = Array(knownRemotePDFPathsLower).sorted()
+        let snapshot = vaultIndex
+        let url = vaultIndexURL()
+        logIOQueue.async {
+            if let data = try? JSONEncoder().encode(snapshot) {
+                try? data.write(to: url, options: .atomic)
+            }
+        }
+    }
+
+    private func clearVaultIndex() {
+        let url = vaultIndexURL()
+        vaultIndex = PersistedVaultIndex(driveFolder: config.driveFolder.trimmingCharacters(in: .whitespacesAndNewlines))
+        knownRemotePDFPathsLower.removeAll()
+        logIOQueue.async {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    func hasPendingRemoteOrOfflineUpdate(for relativePath: String) -> Bool {
+        let low = relativePath.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+        return vaultIndex.pendingRemoteInkPathsLower.contains(low)
+            || vaultIndex.pendingOfflineInkPathsLower.contains(low)
+    }
+
+    private func registerBookFolderInIndex(folderID: String, pdfRelativePath: String) {
+        let cleanPDF = pdfRelativePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !folderID.isEmpty, !cleanPDF.isEmpty else { return }
+        if vaultIndex.inkFolderIDToPDFPath[folderID] != cleanPDF {
+            vaultIndex.inkFolderIDToPDFPath[folderID] = cleanPDF
+            saveVaultIndex()
+        }
+    }
+
+    private func markBookPendingOffline(_ relativePath: String) {
+        let low = relativePath.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+        guard !low.isEmpty else { return }
+        if !vaultIndex.pendingOfflineInkPathsLower.contains(low) {
+            vaultIndex.pendingOfflineInkPathsLower.append(low)
+            saveVaultIndex()
+        }
+    }
+
+    private func clearBookPendingFlags(_ relativePath: String) {
+        let low = relativePath.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+        let hadRemote = vaultIndex.pendingRemoteInkPathsLower.contains(low)
+        let hadOffline = vaultIndex.pendingOfflineInkPathsLower.contains(low)
+        if hadRemote || hadOffline {
+            vaultIndex.pendingRemoteInkPathsLower.removeAll { $0 == low }
+            vaultIndex.pendingOfflineInkPathsLower.removeAll { $0 == low }
+            saveVaultIndex()
+        }
+    }
+
+    /// Maps a Google Drive `DriveChangeDelta` strictly against the persisted `PersistedVaultIndex`:
+    /// - Ignores unrelated Google Drive activity outside our vault completely!
+    /// - Routes changed `.ink.d` shard parents directly to the exact affected book(s) (0 tree scans!).
+    /// - Auto-registers brand-new `.ink.d` folders inside known vault directories without triggering a full scan.
+    nonisolated static func planTargetedVaultSync(
+        index: PersistedVaultIndex,
+        delta: DriveChangeDelta,
+        localPDFPathsLower: Set<String>,
+        syncPDFs: Bool
+    ) -> VaultDeltaPlan {
+        var needsFullScan = index.needsStructureScan || delta.hitPageCap || !index.isValid
+        var targetedBooks = Set(index.pendingRemoteInkPathsLower).union(index.pendingOfflineInkPathsLower)
+        var unresolvedInkParents = Set<String>()
+        var newlyDiscoveredInkFolders: [String: String] = [:]
+
+        let knownRemoteSet = Set(index.knownRemotePDFPathsLower)
+        let untrackedLocal: Set<String> = syncPDFs ? localPDFPathsLower.subtracting(knownRemoteSet) : []
+
+        // 1. Route changed shard parent `.ink.d` folder IDs directly to their books
+        for pid in delta.changedInkParentIDs {
+            if let mappedPDF = index.inkFolderIDToPDFPath[pid] {
+                targetedBooks.insert(mappedPDF.lowercased())
+            } else {
+                unresolvedInkParents.insert(pid)
+            }
+        }
+
+        // 2. Inspect structural changes — ignore anything completely outside our vault!
+        for f in delta.changedStructureFiles {
+            let nm = f.name
+            let lowName = nm.lowercased()
+            let parents = f.parents ?? []
+            let parentInVault = parents.first(where: { index.vaultFolderIDToPath[$0] != nil })
+            let isKnownVaultFolder = (index.vaultFolderIDToPath[f.id] != nil)
+            let isKnownInkFolder = (index.inkFolderIDToPDFPath[f.id] != nil)
+            let isTrashFolderOrManifest = (!index.trashFolderID.isEmpty && (f.id == index.trashFolderID || parents.contains(index.trashFolderID)))
+                || lowName == ".trash-manifest.json"
+
+            // Brand-new or updated `.ink.d` folder inside a known vault folder -> map directly, NO full scan needed!
+            if f.mimeType == GoogleDriveClient.folderMime && lowName.hasSuffix(".ink.d") && f.trashed != true {
+                if let knownPDF = index.inkFolderIDToPDFPath[f.id] {
+                    targetedBooks.insert(knownPDF.lowercased())
+                    continue
+                }
+                if let pid = parentInVault, let dirRel = index.vaultFolderIDToPath[pid] {
+                    let pdfName = String(nm.dropLast(6))
+                    let pdfRel = dirRel.isEmpty ? pdfName : "\(dirRel)/\(pdfName)"
+                    newlyDiscoveredInkFolders[f.id] = pdfRel
+                    targetedBooks.insert(pdfRel.lowercased())
+                    continue
+                }
+                // `.ink.d` folder outside our known vault folders -> ignore unless parent is unknown
+                continue
+            }
+
+            if isTrashFolderOrManifest || parentInVault != nil || isKnownVaultFolder || isKnownInkFolder {
+                needsFullScan = true
+                continue
+            }
+
+            // If a PDF or folder outside our known vault IDs changed (e.g. user saved a random file in My Drive),
+            // IGNORE it so unrelated Google Drive activity never triggers a vault rescan!
+        }
+
+        // 3. Permanent removals only trigger full scan if the removed ID belongs to our vault!
+        for remID in delta.removedFileIDs {
+            if remID == index.rootFolderID
+                || remID == index.trashFolderID
+                || index.vaultFolderIDToPath[remID] != nil
+                || index.inkFolderIDToPDFPath[remID] != nil {
+                needsFullScan = true
+                break
+            }
+        }
+
+        return VaultDeltaPlan(
+            needsFullVaultScan: needsFullScan,
+            targetedBookPathsLower: targetedBooks,
+            unresolvedInkParentIDs: unresolvedInkParents,
+            newlyDiscoveredInkFolders: newlyDiscoveredInkFolders,
+            untrackedLocalPDFPathsLower: untrackedLocal
+        )
+    }
+
     /// Ultra-lightweight (~300 bytes on reused HTTP/2 socket) Drive Changes check for sub-10s cross-device sync!
-    /// Does ZERO Drive folder listing, ZERO file downloads, and ZERO UI updates when nothing changed.
+    /// Never loses updates to OTHER books when advancing `savedChangesToken`: records them in `vaultIndex` immediately.
     func checkDriveChangesLightly(forBookRelativePath relativePath: String?) async -> LightChangeCheckResult {
         guard isOnline, config.isConnected, !isLightChangeCheckRunning, !isSyncingVault, activeSyncTasks.isEmpty else {
             return .noChanges
@@ -422,7 +627,35 @@ final class DriveSyncManager: ObservableObject {
                 return .noChanges
             }
 
-            if let rel = relativePath {
+            var indexDirty = false
+            let plan = Self.planTargetedVaultSync(
+                index: vaultIndex,
+                delta: delta,
+                localPDFPathsLower: knownRemotePDFPathsLower,
+                syncPDFs: false
+            )
+
+            // Persist newly discovered `.ink.d` folders immediately
+            for (fid, pdfRel) in plan.newlyDiscoveredInkFolders {
+                vaultIndex.inkFolderIDToPDFPath[fid] = pdfRel
+                indexDirty = true
+            }
+
+            // Record remote updates for ALL changed books so switching tabs or relaunching never misses them!
+            let activeLow = relativePath?.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+            var activeBookHit = false
+
+            for bookLow in plan.targetedBookPathsLower {
+                if let a = activeLow, bookLow == a {
+                    activeBookHit = true
+                } else if !vaultIndex.pendingRemoteInkPathsLower.contains(bookLow) {
+                    vaultIndex.pendingRemoteInkPathsLower.append(bookLow)
+                    indexDirty = true
+                }
+            }
+
+            // Also check active book's direct folder IDs (handles first-time books not yet in vaultIndex)
+            if let rel = relativePath, !activeBookHit {
                 let inkRel = rel.hasSuffix(".ink.json") ? rel : (rel + ".ink.json")
                 var bookFolderIDs = Set<String>()
                 if let fid = logStates[inkRel]?.folderId, !fid.isEmpty {
@@ -431,12 +664,25 @@ final class DriveSyncManager: ObservableObject {
                 if let extras = extraFolderCache[inkRel] {
                     for e in extras { bookFolderIDs.insert(e) }
                 }
-                if bookFolderIDs.isEmpty || !delta.changedParentIDs.isDisjoint(with: bookFolderIDs) || !delta.changedFileIDs.isDisjoint(with: bookFolderIDs) {
-                    return .bookChanged
+                if !delta.changedParentIDs.isDisjoint(with: bookFolderIDs)
+                    || !delta.changedFileIDs.isDisjoint(with: bookFolderIDs)
+                    || (bookFolderIDs.isEmpty && !plan.unresolvedInkParentIDs.isEmpty) {
+                    activeBookHit = true
                 }
             }
 
-            return delta.hasVaultStructureChanges ? .vaultStructureChanged : .noChanges
+            if plan.needsFullVaultScan && !vaultIndex.needsStructureScan {
+                vaultIndex.needsStructureScan = true
+                indexDirty = true
+            }
+            if indexDirty {
+                saveVaultIndex()
+            }
+
+            if activeBookHit {
+                return .bookChanged
+            }
+            return plan.needsFullVaultScan ? .vaultStructureChanged : .noChanges
         } catch {
             return .failed
         }
@@ -560,7 +806,7 @@ final class DriveSyncManager: ObservableObject {
         extraFolderCache.removeAll()
         resolvedPathCache.removeAll()
         clearChangesToken()
-        knownRemotePDFPathsLower.removeAll()
+        clearVaultIndex()
         saveConfig()
         if config.isConnected {
             visualState = .ok
@@ -802,6 +1048,10 @@ final class DriveSyncManager: ObservableObject {
             if renamedAny {
                 knownRemotePDFPathsLower.remove(oldRelativePath.lowercased())
                 knownRemotePDFPathsLower.insert(newRelativePath.lowercased())
+                for (fid, path) in vaultIndex.inkFolderIDToPDFPath where path.lowercased() == oldRelativePath.lowercased() {
+                    vaultIndex.inkFolderIDToPDFPath[fid] = newRelativePath
+                }
+                saveVaultIndex()
                 lastSyncedAt = Date()
             }
             return renamedAny
@@ -883,6 +1133,10 @@ final class DriveSyncManager: ObservableObject {
 
             knownRemotePDFPathsLower.remove(cleanOld.lowercased())
             knownRemotePDFPathsLower.insert(cleanNew.lowercased())
+            for (fid, path) in vaultIndex.inkFolderIDToPDFPath where path.lowercased() == cleanOld.lowercased() {
+                vaultIndex.inkFolderIDToPDFPath[fid] = cleanNew
+            }
+            saveVaultIndex()
             lastError = ""
             visualState = .ok
             statusText = "Synced"
@@ -904,7 +1158,11 @@ final class DriveSyncManager: ObservableObject {
         pushOnly: Bool = false,
         silent: Bool = false
     ) async -> (InkDocument, Bool)? {
-        guard config.isConnected, isOnline else { return nil }
+        guard config.isConnected else { return nil }
+        if !isOnline {
+            if localDoc.hasAnyContent { markBookPendingOffline(relativePath) }
+            return nil
+        }
         let inkRelPath = relativePath.hasSuffix(".ink.json") ? relativePath : (relativePath + ".ink.json")
         if let running = activeSyncTasks[inkRelPath] {
             if let res = try? await running.value {
@@ -937,6 +1195,7 @@ final class DriveSyncManager: ObservableObject {
         do {
             let result = try await task.value
             activeSyncTasks.removeValue(forKey: inkRelPath)
+            clearBookPendingFlags(relativePath)
             let didTransfer = result.2
             if didTransfer || !silent {
                 let totals = await client.getTransferTotals()
@@ -977,6 +1236,7 @@ final class DriveSyncManager: ObservableObject {
         } catch {
             activeSyncTasks.removeValue(forKey: inkRelPath)
             pendingFollowups.removeValue(forKey: inkRelPath)
+            if localDoc.hasAnyContent { markBookPendingOffline(relativePath) }
             if !isOnline {
                 if activeSyncTasks.isEmpty {
                     activeBookName = ""
@@ -1042,6 +1302,7 @@ final class DriveSyncManager: ObservableObject {
                         }
                     }
                     self.knownRemotePDFPathsLower.insert(next.relativePath.lowercased())
+                    self.saveVaultIndex()
                     let sidecar = InkDocument.sidecarURL(for: next.pdfURL)
                     if FileManager.default.fileExists(atPath: sidecar.path) {
                         let local = await Task.detached(priority: .utility) { InkDocument.load(for: next.pdfURL) }.value
@@ -1175,6 +1436,9 @@ final class DriveSyncManager: ObservableObject {
         let cleanRel = relativePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         cleanupLocalLogState(forPDFRelativePath: cleanRel)
         knownRemotePDFPathsLower.remove(cleanRel.lowercased())
+        vaultIndex.inkFolderIDToPDFPath = vaultIndex.inkFolderIDToPDFPath.filter { $0.value.lowercased() != cleanRel.lowercased() }
+        clearBookPendingFlags(cleanRel)
+        saveVaultIndex()
 
         guard config.isConnected else { return false }
         await client.updateConfig(config)
@@ -1415,20 +1679,165 @@ final class DriveSyncManager: ObservableObject {
                 try Task.checkCancellation()
                 await self.client.updateConfig(self.config)
 
-                if !force, let savedToken = self.savedChangesToken(), !self.knownRemotePDFPathsLower.isEmpty {
-                    let hasUntrackedLocalPDF = self.config.syncPDFs && vault.pdfs.contains {
-                        !self.knownRemotePDFPathsLower.contains($0.relativePath.lowercased())
+                // FAST LAUNCH / INCREMENTAL PATH: 1-call `changes.list` routed via persisted `vaultIndex` (0 tree scans!)
+                if !force, let savedToken = self.savedChangesToken(), self.vaultIndex.isValid {
+                    await vault.refreshPDFListAsync()
+                    let localByLower: [String: PDFItem] = Dictionary(
+                        vault.pdfs.map { ($0.relativePath.lowercased(), $0) },
+                        uniquingKeysWith: { a, _ in a }
+                    )
+                    let localPathsLower = Set(localByLower.keys)
+
+                    var deltaOpt: DriveChangeDelta? = nil
+                    do {
+                        deltaOpt = try await self.client.listChangesSince(pageToken: savedToken, ownDeviceLabel: self.config.deviceLabel)
+                    } catch DriveClientError.apiError(let status, _) where status == 400 || status == 410 {
+                        // Invalid/reset token -> clear token and fall through to clean full reconcile
+                        self.clearChangesToken()
+                    } catch {
+                        throw error
                     }
-                    if !hasUntrackedLocalPDF {
-                        if let delta = try? await self.client.listChangesSince(pageToken: savedToken, ownDeviceLabel: self.config.deviceLabel) {
-                            self.saveChangesToken(delta.newStartPageToken)
-                            if !delta.hasRelevantChanges {
-                                _ = await self.purgeExpiredDriveTrash(force: false)
-                                self.lastSyncedAt = Date()
-                                self.visualState = .ok
-                                self.statusText = "Synced"
-                                return (0, 0, 0)
+
+                    if let delta = deltaOpt {
+                        var plan = Self.planTargetedVaultSync(
+                            index: self.vaultIndex,
+                            delta: delta,
+                            localPDFPathsLower: localPathsLower,
+                            syncPDFs: self.config.syncPDFs
+                        )
+
+                        // Register any newly discovered `.ink.d` folders inside known vault dirs
+                        for (fid, pdfRel) in plan.newlyDiscoveredInkFolders {
+                            self.vaultIndex.inkFolderIDToPDFPath[fid] = pdfRel
+                        }
+
+                        // Resolve any unmapped shard parent IDs (1 tiny `files.get` each) so we still skip full tree scan!
+                        if !plan.needsFullVaultScan && !plan.unresolvedInkParentIDs.isEmpty {
+                            let rootID = self.vaultIndex.rootFolderID
+                            for pid in plan.unresolvedInkParentIDs {
+                                if let meta = try? await self.client.getFile(id: pid),
+                                   meta.mimeType == GoogleDriveClient.folderMime,
+                                   meta.name.hasSuffix(".ink.d"),
+                                   let rel = try? await self.client.resolvePathUnderRoot(folder: meta, rootID: rootID) {
+                                    let remotePDFRel = String(rel.dropLast(6))
+                                    let stripP = self.vaultIndex.remoteStripPrefix
+                                    let extraP = self.vaultIndex.localExtraPrefix
+                                    let alignedLocal: String
+                                    if !stripP.isEmpty && remotePDFRel.lowercased().hasPrefix(stripP.lowercased()) {
+                                        alignedLocal = String(remotePDFRel.dropFirst(stripP.count))
+                                    } else if !extraP.isEmpty {
+                                        alignedLocal = extraP + remotePDFRel
+                                    } else {
+                                        alignedLocal = remotePDFRel
+                                    }
+                                    self.vaultIndex.inkFolderIDToPDFPath[pid] = alignedLocal
+                                    plan.targetedBookPathsLower.insert(alignedLocal.lowercased())
+                                }
                             }
+                        }
+
+                        if !plan.needsFullVaultScan {
+                            // 1. Upload any brand-new local PDFs directly without scanning the whole Drive tree!
+                            if self.config.syncPDFs && !plan.untrackedLocalPDFPathsLower.isEmpty {
+                                let newLocalItems = plan.untrackedLocalPDFPathsLower.compactMap { localByLower[$0] }
+                                let stripP = self.vaultIndex.remoteStripPrefix
+                                let extraP = self.vaultIndex.localExtraPrefix
+                                for (idx, item) in newLocalItems.enumerated() {
+                                    try Task.checkCancellation()
+                                    let trimmed = item.relativePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                                    let remRel: String
+                                    if !extraP.isEmpty && trimmed.lowercased().hasPrefix(extraP.lowercased()) {
+                                        remRel = String(trimmed.dropFirst(extraP.count))
+                                    } else if !stripP.isEmpty {
+                                        remRel = stripP + trimmed
+                                    } else {
+                                        remRel = trimmed
+                                    }
+                                    let rawDir = (remRel as NSString).deletingLastPathComponent
+                                    let dir = (rawDir == "." || rawDir == "/") ? "" : rawDir
+                                    let fileName = (remRel as NSString).lastPathComponent
+                                    self.statusText = "Uploading \(idx + 1)/\(newLocalItems.count)…"
+                                    self.beginTransferProgress(phase: "↑ \(fileName)", fraction: 0.0)
+                                    vault.ensureSecurityScopeActive()
+                                    let parentID = try await self.client.ensureRemoteDir(relativeDir: dir)
+                                    let existing = try await self.client.findChildren(parentID: parentID, name: fileName)
+                                    if existing.isEmpty {
+                                        _ = try await self.client.uploadPDFFileChunked(
+                                            fileURL: item.url,
+                                            name: fileName,
+                                            parentID: parentID,
+                                            resumeKey: remRel
+                                        ) { [weak self] upBytes, totBytes in
+                                            Task { @MainActor [weak self] in
+                                                guard let self else { return }
+                                                let lbl = "↑ \(fileName) · \(self.formatBytes(upBytes)) / \(self.formatBytes(totBytes))"
+                                                self.updateTransferProgress(phase: lbl, completedBytes: upBytes, totalBytes: totBytes)
+                                            }
+                                        }
+                                        uploadedCount += 1
+                                    }
+                                    self.knownRemotePDFPathsLower.insert(item.relativePath.lowercased())
+                                    if item.hasInk {
+                                        plan.targetedBookPathsLower.insert(item.relativePath.lowercased())
+                                    }
+                                }
+                            }
+
+                            // 2. Sync ONLY the exact books whose annotations changed (0 untouched books touched!)
+                            let targetedItems = plan.targetedBookPathsLower.compactMap { localByLower[$0] }
+                            var anyBookChangedLocally = false
+                            var allTargetedSucceeded = true
+
+                            for (idx, item) in targetedItems.enumerated() {
+                                try Task.checkCancellation()
+                                let frac = Double(idx) / Double(max(1, targetedItems.count))
+                                self.syncProgressFraction = frac
+                                self.syncPhaseLabel = "Syncing updated note \(idx + 1)/\(targetedItems.count): \(item.name)"
+                                self.syncProgressText = self.syncPhaseLabel
+                                let bookURL = item.url
+                                let local = await Task.detached(priority: .utility) { InkDocument.load(for: bookURL) }.value
+                                if let (merged, changed) = await self.syncBook(
+                                    pdfURL: bookURL,
+                                    relativePath: item.relativePath,
+                                    localDoc: local,
+                                    forceFolderScan: false,
+                                    pushOnly: false,
+                                    silent: true
+                                ) {
+                                    if changed {
+                                        await Task.detached(priority: .utility) { try? merged.save(for: bookURL) }.value
+                                        anyBookChangedLocally = true
+                                    }
+                                    syncedAnnotationsCount += 1
+                                } else {
+                                    allTargetedSucceeded = false
+                                }
+                            }
+
+                            if anyBookChangedLocally {
+                                await vault.refreshPDFListAsync()
+                            }
+
+                            // Advance token ONLY after targeted syncs succeed (eventual-consistency & retry safety!)
+                            if allTargetedSucceeded {
+                                self.saveChangesToken(delta.newStartPageToken)
+                                self.vaultIndex.needsStructureScan = false
+                            }
+                            self.saveVaultIndex()
+                            _ = await self.purgeExpiredDriveTrash(force: false)
+
+                            let totals = await self.client.getTransferTotals()
+                            self.sessionBytesUp = totals.up
+                            self.sessionBytesDown = totals.down
+                            self.lastSyncedAt = Date()
+                            self.visualState = .ok
+                            self.statusText = "Synced"
+                            if syncedAnnotationsCount == 0 && uploadedCount == 0 {
+                                self.lastDiagnostic = "Fast check: up to date (1 API call, 0 tree scans)"
+                            } else {
+                                self.lastDiagnostic = "Fast sync: \(syncedAnnotationsCount) changed book\(syncedAnnotationsCount == 1 ? "" : "s") · ↑\(uploadedCount) PDFs (0 tree scans)"
+                            }
+                            return (0, uploadedCount, syncedAnnotationsCount)
                         }
                     }
                 }
@@ -1467,7 +1876,8 @@ final class DriveSyncManager: ObservableObject {
                 }
 
                 // 0a. Apply remote `.PencilInk-Trash` tombstones using aligned paths
-                if let trashID = try await self.client.findExistingTrashFolderID() {
+                let discoveredTrashID = try await self.client.findExistingTrashFolderID()
+                if let trashID = discoveredTrashID {
                     let manifest = try await self.loadTrashManifest(trashFolderID: trashID)
                     var removedLocally = false
                     for entry in manifest.entries.values {
@@ -1730,6 +2140,34 @@ final class DriveSyncManager: ObservableObject {
                 }
 
                 self.knownRemotePDFPathsLower = updatedKnownRemote
+
+                // Rebuild & persist compact vault index so the next cold launch skips full tree scans!
+                var alignedInkMap: [String: String] = [:]
+                for (fid, remPDF) in tree.inkFolderIDToPDFPath {
+                    alignedInkMap[fid] = remoteToLocalRel(remPDF)
+                }
+                // Preserve any local folder IDs registered during book syncs
+                for (fid, locPDF) in self.vaultIndex.inkFolderIDToPDFPath where alignedInkMap[fid] == nil {
+                    alignedInkMap[fid] = locPDF
+                }
+                var alignedFolderIDToPath: [String: String] = [rootID: ""]
+                for (remDir, fid) in tree.folderIDByPath {
+                    alignedFolderIDToPath[fid] = remoteToLocalRel(remDir)
+                }
+
+                self.vaultIndex.driveFolder = self.config.driveFolder.trimmingCharacters(in: .whitespacesAndNewlines)
+                self.vaultIndex.rootFolderID = rootID
+                if let tid = discoveredTrashID { self.vaultIndex.trashFolderID = tid }
+                self.vaultIndex.knownRemotePDFPathsLower = Array(updatedKnownRemote).sorted()
+                self.vaultIndex.inkFolderIDToPDFPath = alignedInkMap
+                self.vaultIndex.vaultFolderIDToPath = alignedFolderIDToPath
+                self.vaultIndex.pendingRemoteInkPathsLower = []
+                self.vaultIndex.needsStructureScan = false
+                self.vaultIndex.remoteStripPrefix = alignment.remoteStripPrefix
+                self.vaultIndex.localExtraPrefix = alignment.localExtraPrefix
+                self.vaultIndex.lastFullScanAtMs = Int64(Date().timeIntervalSince1970 * 1000)
+                self.saveVaultIndex()
+
                 if let tok = freshStartToken {
                     self.saveChangesToken(tok)
                 }
@@ -1998,6 +2436,8 @@ final class DriveSyncManager: ObservableObject {
             extraFolderCache[inkRelPath] = extraFolderIDs
             resolvedPathCache[inkRelPath] = resolvedPath
             folderCheckAt[inkRelPath] = Date()
+            let pdfRel = inkRelPath.hasSuffix(".ink.json") ? String(inkRelPath.dropLast(9)) : inkRelPath
+            registerBookFolderInIndex(folderID: folderID, pdfRelativePath: pdfRel)
         }
 
         let allFolderIDs = [folderID] + extraFolderIDs

@@ -16,9 +16,16 @@ struct OpenDocumentTab: Identifiable, Equatable {
     }
 }
 
+/// Isolated observable chrome visibility state for the top Tab Bar (prevents WorkspaceRootView rebuilds during scroll!).
+@MainActor
+final class TabBarChromeState: ObservableObject {
+    @Published var isReaderChromeHidden: Bool = false
+}
+
 /// Manages multiple simultaneously open PDF & Journal tabs with instant zero-reload switching.
 @MainActor
 final class TabManager: ObservableObject {
+    let chromeState = TabBarChromeState()
     @Published var tabs: [OpenDocumentTab] = []
     /// `nil` means the Library bookshelf is currently visible; otherwise the active tab's ID.
     @Published var activeTabID: String? = nil
@@ -94,6 +101,14 @@ final class TabManager: ObservableObject {
 
         if let id, let nextTab = tabs.first(where: { $0.id == id }) {
             nextTab.controllerBox.vc?.setTabActive(true)
+            let hide = nextTab.toolState.hud.isScrollChromeHidden
+            if chromeState.isReaderChromeHidden != hide {
+                chromeState.isReaderChromeHidden = hide
+            }
+        } else {
+            if chromeState.isReaderChromeHidden {
+                chromeState.isReaderChromeHidden = false
+            }
         }
         Haptics.selection()
         persistOpenTabs()
