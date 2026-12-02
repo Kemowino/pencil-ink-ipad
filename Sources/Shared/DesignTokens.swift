@@ -172,6 +172,18 @@ struct ScrollChromeHysteresis: Sendable {
     private var hasAnchor: Bool = false
     private var accumulatedDelta: CGFloat = 0
 
+    init(
+        hideThreshold: CGFloat = 44.0,
+        showThreshold: CGFloat = 26.0,
+        topRevealZone: CGFloat = 28.0,
+        bottomBounceGuard: CGFloat = 12.0
+    ) {
+        self.hideThreshold = hideThreshold
+        self.showThreshold = showThreshold
+        self.topRevealZone = topRevealZone
+        self.bottomBounceGuard = bottomBounceGuard
+    }
+
     @discardableResult
     mutating func reset(currentY: CGFloat = 0, hidden: Bool = false) -> Bool {
         let changed = (isHidden != hidden)

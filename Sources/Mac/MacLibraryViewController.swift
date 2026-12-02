@@ -1396,6 +1396,7 @@ final class MacLibraryViewController: NSViewController,
 
             subVDiv.leadingAnchor.constraint(equalTo: sectionSegment.trailingAnchor, constant: 12),
             subVDiv.centerYAnchor.constraint(equalTo: subBar.centerYAnchor),
+            subVDiv.widthAnchor.constraint(equalToConstant: 1),
             subVDiv.heightAnchor.constraint(equalToConstant: 18),
 
             filterStack.leadingAnchor.constraint(equalTo: subVDiv.trailingAnchor, constant: 12),
