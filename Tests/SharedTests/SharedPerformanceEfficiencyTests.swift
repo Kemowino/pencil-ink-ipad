@@ -429,4 +429,25 @@ final class SharedPerformanceEfficiencyTests: XCTestCase {
         let merged = await client.config
         XCTAssertEqual(merged.accessToken, "fresh-token")
     }
+
+    func testGoogleDriveClientMetaCacheCap() async {
+        let client = GoogleDriveClient(config: DriveConfig()) { _ in }
+        for i in 0..<2105 {
+            let meta = DriveFileMeta(
+                id: "id-\(i)",
+                name: "File\(i).pdf",
+                mimeType: "application/pdf",
+                md5Checksum: nil,
+                modifiedTime: nil,
+                size: "123",
+                parents: ["root"],
+                trashed: false,
+                appProperties: nil
+            )
+            await client.cacheMeta(meta)
+        }
+        let cache = await client.metaCache
+        XCTAssertLessThanOrEqual(cache.count, 2000, "metaCache must stay bounded at <= 2000 entries")
+        XCTAssertNotNil(cache["id-2104"], "Most recently cached metadata entry should remain warm")
+    }
 }

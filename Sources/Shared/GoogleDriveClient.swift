@@ -147,7 +147,8 @@ actor GoogleDriveClient {
     private var rootFolderIDCache: (spec: String, id: String)?
     private var trashFolderIDCache: (rootID: String, id: String)?
     private var dirIDCache: [String: String] = [:]
-    private var metaCache: [String: DriveFileMeta] = [:]
+    private(set) var metaCache: [String: DriveFileMeta] = [:]
+    private static let maxMetaCacheEntries = 2000
     private var inFlightTokenRefresh: Task<String, Error>?
 
     private let session: URLSession = {
@@ -215,6 +216,14 @@ actor GoogleDriveClient {
     func invalidateFolderCaches() {
         dirIDCache.removeAll()
         metaCache.removeAll()
+    }
+
+    func cacheMeta(_ meta: DriveFileMeta) {
+        cacheMeta(meta)
+        if metaCache.count > Self.maxMetaCacheEntries {
+            metaCache.removeAll(keepingCapacity: true)
+            cacheMeta(meta)
+        }
     }
 
     // MARK: - OAuth2 PKCE
@@ -491,7 +500,7 @@ actor GoogleDriveClient {
                         continue
                     }
                     if let f = c.file {
-                        metaCache[f.id] = f
+                        cacheMeta(f)
                         let nm = f.name.lowercased()
                         // Ignore our own device's shard echoes so we don't trigger self-pulls!
                         if (!ownLogPrefix.isEmpty && nm.hasPrefix(ownLogPrefix)) || (!ownTxtName.isEmpty && nm == ownTxtName) {
@@ -663,7 +672,7 @@ actor GoogleDriveClient {
             throw DriveClientError.apiError(status: status, message: parseErrorMessage(data))
         }
         let meta = try JSONDecoder().decode(DriveFileMeta.self, from: data)
-        metaCache[id] = meta
+        cacheMeta(meta)
         return meta
     }
 
@@ -673,7 +682,7 @@ actor GoogleDriveClient {
         if let m = mimeType { q += " and mimeType = '\(m)'" }
         let selectedFields = (mimeType == Self.folderMime) ? Self.fieldsMinimal : Self.fieldsShard
         let results = try await listQuery(q, fileFields: selectedFields)
-        for f in results { metaCache[f.id] = f }
+        for f in results { cacheMeta(f) }
         return results
     }
 
@@ -681,7 +690,7 @@ actor GoogleDriveClient {
         let escName = escapeQuery(name)
         let q = "name = '\(escName)' and mimeType = '\(Self.folderMime)' and trashed=false"
         let results = try await listQuery(q, fileFields: Self.fieldsMinimal)
-        for f in results { metaCache[f.id] = f }
+        for f in results { cacheMeta(f) }
         return results
     }
 
@@ -763,7 +772,7 @@ actor GoogleDriveClient {
             throw DriveClientError.apiError(status: status, message: parseErrorMessage(data))
         }
         let decoded = try JSONDecoder().decode(DriveFileMeta.self, from: data)
-        metaCache[decoded.id] = decoded
+        cacheMeta(decoded)
         return decoded
     }
 
@@ -804,7 +813,7 @@ actor GoogleDriveClient {
             throw DriveClientError.apiError(status: status, message: parseErrorMessage(data))
         }
         let decoded = try JSONDecoder().decode(DriveFileMeta.self, from: data)
-        metaCache[decoded.id] = decoded
+        cacheMeta(decoded)
         return decoded
     }
 
@@ -817,7 +826,7 @@ actor GoogleDriveClient {
             throw DriveClientError.apiError(status: status, message: parseErrorMessage(data))
         }
         let meta = try JSONDecoder().decode(DriveFileMeta.self, from: data)
-        metaCache[fileID] = meta
+        cacheMeta(meta)
         return meta
     }
 
@@ -856,7 +865,7 @@ actor GoogleDriveClient {
             throw DriveClientError.apiError(status: status, message: parseErrorMessage(data))
         }
         let decoded = try JSONDecoder().decode(DriveFileMeta.self, from: data)
-        metaCache[fileID] = decoded
+        cacheMeta(decoded)
         return decoded
     }
 
@@ -908,7 +917,7 @@ actor GoogleDriveClient {
             throw DriveClientError.apiError(status: status, message: parseErrorMessage(data))
         }
         let decoded = try JSONDecoder().decode(DriveFileMeta.self, from: data)
-        metaCache[fileID] = decoded
+        cacheMeta(decoded)
         return decoded
     }
 
@@ -1249,7 +1258,7 @@ actor GoogleDriveClient {
             case .completed(let meta):
                 try? FileManager.default.removeItem(at: ckURL)
                 onProgress(fileSize, fileSize)
-                metaCache[meta.id] = meta
+                cacheMeta(meta)
                 return meta
             case .resumeAt(let nextByte):
                 uploadURI = savedURL
@@ -1325,7 +1334,7 @@ actor GoogleDriveClient {
                         try? FileManager.default.removeItem(at: ckURL)
                         onProgress(fileSize, fileSize)
                         let meta = try JSONDecoder().decode(DriveFileMeta.self, from: respData)
-                        metaCache[meta.id] = meta
+                        cacheMeta(meta)
                         return meta
                     }
 
@@ -1393,7 +1402,7 @@ actor GoogleDriveClient {
                             case .completed(let meta):
                                 try? FileManager.default.removeItem(at: ckURL)
                                 onProgress(fileSize, fileSize)
-                                metaCache[meta.id] = meta
+                                cacheMeta(meta)
                                 return meta
                             case .resumeAt(let nextByte) where nextByte > offset:
                                 offset = min(fileSize, nextByte)
@@ -1414,7 +1423,7 @@ actor GoogleDriveClient {
         if case .completed(let meta) = try await probeResumableOffset(uploadURL: activeUploadURL, totalSize: fileSize) {
             try? FileManager.default.removeItem(at: ckURL)
             onProgress(fileSize, fileSize)
-            metaCache[meta.id] = meta
+            cacheMeta(meta)
             return meta
         }
         throw DriveClientError.invalidResponse

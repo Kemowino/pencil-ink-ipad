@@ -21,7 +21,7 @@ struct WorkspaceRootView: View {
         ZStack(alignment: .top) {
             ZStack {
                 if tabManager.activeTabID == nil {
-                    LibraryView()
+                    LibraryView(syncManager: syncManagerRef)
                         .padding(.top, shouldShowTabBar ? tabBarHeight : 0)
                         .zIndex(5)
                 }

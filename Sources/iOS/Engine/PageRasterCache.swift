@@ -524,6 +524,11 @@ final class PageRasterCache {
 
     private func writeBlobToDisk(_ blob: CompressedPageBlob, key: String) {
         let filename = diskFileName(for: key)
+        diskIndexLock.lock()
+        let alreadyOnDisk = diskIndexLoaded && knownDiskFiles.contains(filename)
+        diskIndexLock.unlock()
+        if alreadyOnDisk { return }
+
         let url = diskDirURL.appendingPathComponent(filename, isDirectory: false)
         var data = Data(capacity: Self.headerSize + blob.lz4Data.count)
         appendLE(&data, Self.diskMagic)

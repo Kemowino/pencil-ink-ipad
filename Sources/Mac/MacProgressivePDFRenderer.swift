@@ -81,6 +81,7 @@ final class MacProgressivePDFRenderer {
     private let cgDocRecycleInterval = 60
 
     private var generation: UInt64 = 0
+    private var configGeneration: UInt64 = 0
     private var activeRange: ClosedRange<Int> = 0...0
 
     private struct CacheKey: Hashable {
@@ -130,6 +131,7 @@ final class MacProgressivePDFRenderer {
     private var diskIndexLoaded: Bool = false
 
     private var inFlight: Set<CacheKey> = []
+    private var inFlightLZ4: Set<CacheKey> = []
 
     init() {
         diskQueue.async { [weak self] in
@@ -145,16 +147,27 @@ final class MacProgressivePDFRenderer {
     func configure(pdfURL: URL) {
         releaseAllSurfaces()
 
-        let mapped = try? Data(contentsOf: pdfURL, options: .mappedIfSafe)
-        let fp = Self.computeDocumentFingerprint(for: pdfURL)
         lock.lock()
+        generation &+= 1
+        configGeneration &+= 1
+        let curConfigGen = configGeneration
         self.pdfURL = pdfURL
-        self.docFingerprint = fp
-        self.mappedPDFData = mapped
+        self.docFingerprint = ""
+        self.mappedPDFData = nil
         lock.unlock()
 
         renderQueue.async { [weak self] in
             guard let self else { return }
+            let mapped = try? Data(contentsOf: pdfURL, options: .mappedIfSafe)
+            let fp = Self.computeDocumentFingerprint(for: pdfURL)
+            self.lock.lock()
+            let stillCurrent = (self.configGeneration == curConfigGen)
+            if stillCurrent {
+                self.docFingerprint = fp
+                self.mappedPDFData = mapped
+            }
+            self.lock.unlock()
+            guard stillCurrent else { return }
             self.coldDecodes = 0
             self.sharedCGDoc = Self.openCGPDFDocument(url: pdfURL, mappedData: mapped)
         }
@@ -200,6 +213,7 @@ final class MacProgressivePDFRenderer {
         lz4Cache.removeAll(keepingCapacity: true)
         lz4LRU.removeAll(keepingCapacity: true)
         inFlight.removeAll(keepingCapacity: true)
+        inFlightLZ4.removeAll(keepingCapacity: true)
         lock.unlock()
 
         _ = oldDrafts
@@ -224,6 +238,7 @@ final class MacProgressivePDFRenderer {
     func hibernate() {
         invalidateCacheForScaleOrQuality()
         lock.lock()
+        configGeneration &+= 1
         mappedPDFData = nil
         lock.unlock()
         trimIdleScratchBuffers()
@@ -317,7 +332,25 @@ final class MacProgressivePDFRenderer {
         return hit
     }
 
-    private func compressAndStoreLZ4(key: CacheKey, surfaceObj: MacRenderedPageSurface, fingerprint: String, persistToDisk: Bool) {
+    private func compressAndStoreLZ4(
+        key: CacheKey,
+        surfaceObj: MacRenderedPageSurface,
+        fingerprint: String,
+        persistToDisk: Bool,
+        reqGen: UInt64
+    ) {
+        defer {
+            lock.lock()
+            if generation == reqGen {
+                inFlightLZ4.remove(key)
+            }
+            lock.unlock()
+        }
+        lock.lock()
+        let isStaleBeforeLock = (generation != reqGen)
+        lock.unlock()
+        if isStaleBeforeLock { return }
+
         let surf = surfaceObj.surface
         guard IOSurfaceLock(surf, .readOnly, nil) == KERN_SUCCESS else { return }
         defer { IOSurfaceUnlock(surf, .readOnly, nil) }
@@ -360,6 +393,10 @@ final class MacProgressivePDFRenderer {
             tier: surfaceObj.tier
         )
         lock.lock()
+        guard generation == reqGen else {
+            lock.unlock()
+            return
+        }
         lz4Cache[key] = entry
         if let idx = lz4LRU.firstIndex(of: key) { lz4LRU.remove(at: idx) }
         lz4LRU.append(key)
@@ -426,6 +463,11 @@ final class MacProgressivePDFRenderer {
     }
 
     private func writeEntryToDisk(_ entry: CompressedSurfaceEntry, filename: String) {
+        diskIndexLock.lock()
+        let alreadyOnDisk = diskIndexLoaded && knownDiskFiles.contains(filename)
+        diskIndexLock.unlock()
+        if alreadyOnDisk { return }
+
         let url = Self.diskDirURL.appendingPathComponent(filename, isDirectory: false)
         var data = Data(capacity: Self.diskHeaderSize + entry.compressed.count)
         Self.appendLE(&data, Self.diskMagic)
@@ -549,27 +591,26 @@ final class MacProgressivePDFRenderer {
         inFlight.insert(key)
         let reqGen = generation
         let lz4Hit = lz4Cache[key]
-        let fp = docFingerprint
         lock.unlock()
 
         renderQueue.async { [weak self] in
             guard let self else { return }
 
-            let shouldSkip: Bool = {
+            let (shouldSkip, fp): (Bool, String) = {
                 self.lock.lock()
                 defer { self.lock.unlock() }
                 if self.generation != reqGen {
                     self.inFlight.remove(key)
-                    return true
+                    return (true, "")
                 }
                 let margin = (tier == .draft) ? 1 : 0
                 let lo = max(0, self.activeRange.lowerBound - margin)
                 let hi = self.activeRange.upperBound + margin
                 if pageIndex < lo || pageIndex > hi {
                     self.inFlight.remove(key)
-                    return true
+                    return (true, "")
                 }
-                return false
+                return (false, self.docFingerprint)
             }()
             if shouldSkip { return }
 
@@ -622,6 +663,7 @@ final class MacProgressivePDFRenderer {
             }
 
             var evictedToCompress: [(CacheKey, MacRenderedPageSurface)] = []
+            var shouldCompressCold = false
 
             self.lock.lock()
             self.inFlight.remove(key)
@@ -634,7 +676,10 @@ final class MacProgressivePDFRenderer {
                     self.draftLRU.append(key)
                     while self.draftLRU.count > self.maxCachedDrafts {
                         let evictKey = self.draftLRU.removeFirst()
-                        if let evictSurf = self.draftCache.removeValue(forKey: evictKey), self.lz4Cache[evictKey] == nil {
+                        if let evictSurf = self.draftCache.removeValue(forKey: evictKey),
+                           self.lz4Cache[evictKey] == nil,
+                           !self.inFlightLZ4.contains(evictKey) {
+                            self.inFlightLZ4.insert(evictKey)
                             evictedToCompress.append((evictKey, evictSurf))
                         }
                     }
@@ -644,10 +689,17 @@ final class MacProgressivePDFRenderer {
                     self.retinaLRU.append(key)
                     while self.retinaLRU.count > self.maxCachedRetina {
                         let evictKey = self.retinaLRU.removeFirst()
-                        if let evictSurf = self.retinaCache.removeValue(forKey: evictKey), self.lz4Cache[evictKey] == nil {
+                        if let evictSurf = self.retinaCache.removeValue(forKey: evictKey),
+                           self.lz4Cache[evictKey] == nil,
+                           !self.inFlightLZ4.contains(evictKey) {
+                            self.inFlightLZ4.insert(evictKey)
                             evictedToCompress.append((evictKey, evictSurf))
                         }
                     }
+                }
+                if wasColdRender, !isHobonichi, self.lz4Cache[key] == nil, !self.inFlightLZ4.contains(key) {
+                    self.inFlightLZ4.insert(key)
+                    shouldCompressCold = true
                 }
             }
             self.lock.unlock()
@@ -660,9 +712,9 @@ final class MacProgressivePDFRenderer {
 
             // Offload LZ4 compression + SSD persistence asynchronously onto `.background` diskQueue for BOTH cold Draft & Retina
             // so `renderQueue` NEVER stalls on LZ4 encode AND revisiting ANY scrolled page costs 0% PDF decode CPU!
-            if stillValid, wasColdRender, !isHobonichi, let surfaceObj = rendered {
+            if shouldCompressCold, let surfaceObj = rendered {
                 self.diskQueue.async { [weak self] in
-                    self?.compressAndStoreLZ4(key: key, surfaceObj: surfaceObj, fingerprint: fp, persistToDisk: true)
+                    self?.compressAndStoreLZ4(key: key, surfaceObj: surfaceObj, fingerprint: fp, persistToDisk: true, reqGen: reqGen)
                 }
             }
             if !evictedToCompress.isEmpty {
@@ -670,7 +722,7 @@ final class MacProgressivePDFRenderer {
                 self.diskQueue.async { [weak self] in
                     guard let self else { return }
                     for (evKey, evSurf) in batch {
-                        self.compressAndStoreLZ4(key: evKey, surfaceObj: evSurf, fingerprint: fp, persistToDisk: !isHobonichi)
+                        self.compressAndStoreLZ4(key: evKey, surfaceObj: evSurf, fingerprint: fp, persistToDisk: !isHobonichi, reqGen: reqGen)
                     }
                 }
             }
