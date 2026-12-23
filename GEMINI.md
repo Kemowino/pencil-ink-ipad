@@ -1,0 +1,54 @@
+# Pencil Ink Native
+
+Native PDF reader, annotator, Hobonichi planner, and Obsidian-compatible `.ink.json` companion (currently v5.2.2) targeting **iPadOS/iOS** (UIKit/SwiftUI, iOS 16+) and **Intel macOS** (AppKit, macOS 13+, `x86_64`). Features zero-copy `IOSurface` rendering with LZ4 caching, a chunked ink engine with corner-preserving One-Euro smoothing, opaque low-overhead UI (`DesignTokens`), and Google Drive CRDT sync.
+
+## Git Rules (Mandatory)
+
+- **Always create a new branch before making any changes.**
+- **Never push directly to `main`** (and do not run `update.bat`, which pushes directly to `main`).
+
+## Handoff Rule
+
+- Whenever you finish a task, hit a stubborn build error, or need a decision, end your reply with a short **Handoff Summary for Neon** (under 15 lines) listing what you changed, whether the build passed, and any remaining issue or question.
+
+## Non-Negotiable Rules
+
+- **Pure native UI:** iPadOS is pure UIKit (thin SwiftUI chrome) and macOS is pure AppKit (`SUPPORTS_MACCATALYST: NO`, Intel `x86_64` Release). No Electron, no WebViews.
+- **Zero live blur & zero offscreen shadows:** Use opaque `DesignTokens` colors only; never add `NSVisualEffectView`, `UIBlurEffect`, CoreImage, or `.shadow()` passes.
+- **Zero idle CPU / wakeups & Sub-5 Energy Impact on Intel Mac:** No repeating idle timers; stop display links on scroll settle; keep SwiftUI `AttributeGraph` out of scroll hot paths; keep macOS PDF decoding on a single serial `.background` queue with RunLoop-coalesced trackpad scroll (no `CADisplayLink` for trackpad) and 60 Hz HID coalescing.
+- **Protect 3rd-party stylus feel:** Never break 240 Hz input, zoom-invariant velocity pressure, smart palm rejection, lift-off hook rejection, or finger-only gating on navigation gestures.
+- **Preserve Obsidian & Google Drive wire compatibility:** Never break `.ink.json`, `.ink.d` (`WireCodec` base36 + gzip), CRDT tombstones, `PENCIL-INK-DEVICE:` keys, or LiveContainer atomic file fallbacks.
+- **Compile hygiene:** Target `SWIFT_VERSION: "5.0"`, iOS 16.0, macOS 13.0; keep `Sources/Shared` cross-platform (`#if canImport(...)` / `PlatformShim`); always write an explicit `init` on any shared struct with private stored properties.
+
+## Main Files & Directories
+
+- `project.yml` — XcodeGen project spec for `PencilInkNative` (iOS), `PencilInkNativeTests`, `PencilInkMac` (macOS), and `PencilInkMacTests`.
+- `.github/workflows/build-ipa.yml` — GitHub Actions CI build, test, artifact upload, and release workflow.
+- `Sources/Shared/` — Cross-platform core:
+  - `InkDocument.swift` — Document, stroke, page template, and annotation models.
+  - `VaultManager.swift` — Local vault/folder/book management.
+  - `DriveSyncManager.swift`, `GoogleDriveClient.swift` — Google Drive CRDT delta sync, chunked transfers, and vault index.
+  - `HobonichiEngine.swift`, `OneEuroFilter.swift`, `PowerGovernor.swift`, `WireCodec.swift`, `DesignTokens.swift`, `PlatformShim.swift`, `PerformanceBenchmarkSuite.swift`.
+- `Sources/iOS/` — iOS/iPadOS app:
+  - `PencilInkApp.swift` — App entry point (`@main`).
+  - `Engine/` — `PageRasterCache.swift`, `LassoEngine.swift`, `ShapeDetector.swift`, `PencilDrawingGestureRecognizer.swift`, `TabManager.swift`, `IOSDiagnosticsTelemetry.swift`.
+  - `Models/` — `AppSettings.swift`, `IncomingFileManager.swift`, `ToolPaletteStore.swift`.
+  - `Views/` — `WorkspaceRootView.swift`, `LibraryView.swift`, `NotebookScreen.swift`, `PDFNotebookViewController.swift`, `PageCanvasView.swift`, plus import/settings/sync/diagnostics/overview sheets.
+- `Sources/Mac/` — Native macOS AppKit app:
+  - `MacAppDelegate.swift` — App entry point (`@main`), menu bar, and startup sync.
+  - `MacWorkspaceWindowController.swift`, `MacLibraryViewController.swift`, `MacSidebarViewController.swift`, `MacToolOptionsBar.swift`, `MacZeroScrollCanvasView.swift`, `MacPageOverlayView.swift`, `MacInlineTextBoxView.swift`, `MacPreferences.swift`.
+  - `MacProgressivePDFRenderer.swift`, `MacIOSurfacePool.swift`, `MacVirtualPDFBuilder.swift`, `MacDriveSyncWindowController.swift`, `MacDiagnosticsWindowController.swift`, `MacDiagnosticsTelemetry.swift`.
+- `Tests/` — `SharedTests/`, `iOSTests/`, and `MacTests/` performance/efficiency XCTest suites.
+- `Resources/` — `Assets.xcassets` (iOS) and `MacAssets.xcassets` (macOS).
+- Root `PencilInkNative-v*.zip` files are historical source snapshots.
+
+## Build & Test on GitHub
+
+`.github/workflows/build-ipa.yml` runs on `macos-latest` on `push` or `pull_request` to `main`/`master`, or manual `workflow_dispatch`:
+
+1. Installs `xcodegen`, removes 4 obsolete Mac source files if present, and runs `xcodegen generate`.
+2. Builds unsigned Release **iOS/iPadOS** `.app` (`xcodebuild -scheme PencilInkNative -configuration Release -sdk iphoneos -destination 'generic/platform=iOS'`) and packages `PencilInkNative.ipa`.
+3. Builds unsigned Release **Intel `x86_64` macOS** `.app` (`xcodebuild -scheme PencilInkMac -configuration Release -destination 'generic/platform=macOS' ARCHS="x86_64"`).
+4. Runs **macOS tests** in Debug with ad-hoc signing (`xcodebuild -scheme PencilInkMac -configuration Debug -destination 'platform=macOS' test`). Note: `PencilInkNativeTests` exists in `project.yml` but is not currently run in CI.
+5. Ad-hoc signs the macOS `.app` and zips it into `PencilInkNative-macOS.zip`.
+6. Uploads both `PencilInkNative.ipa` and `PencilInkNative-macOS.zip` as workflow artifacts (30-day retention). Creates/updates the GitHub Release tagged `v<CFBundleShortVersionString>` from `project.yml` **only on `push` to `main` or `master`** (skipped on pull requests and `workflow_dispatch`).
