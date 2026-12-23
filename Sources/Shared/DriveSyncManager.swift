@@ -363,7 +363,7 @@ final class DriveSyncManager: ObservableObject {
 
     private static func generateDeviceLabel() -> String {
         let chars = Array("abcdefghijklmnopqrstuvwxyz0123456789")
-        #if os(macOS) || targetEnvironment(macCatalyst)
+        #if os(macOS)
         let prefix = "mac"
         #else
         let prefix = "ios"

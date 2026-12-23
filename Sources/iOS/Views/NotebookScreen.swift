@@ -80,21 +80,6 @@ struct NotebookScreen: View {
     private var hairlineColor: Color { DesignTokens.hairline(colorScheme) }
     private var floatingPillBg: Color { DesignTokens.elevatedPill(colorScheme).opacity(0.96) }
 
-    #if targetEnvironment(macCatalyst)
-    // Native 1.0x Mac Idiom ("Optimize for Mac" — crisp native macOS toolbar proportions!)
-    private let primaryBarHeight: CGFloat = 42
-    private let primaryIconFont: CGFloat = 15.5
-    private let primaryIconFrame: CGFloat = 34
-    private let docTitleFont: CGFloat = 13.5
-    private var topToolBarHeight: CGFloat { settings.compactToolbar ? 40 : 45 }
-    private var sideRailWidth: CGFloat { settings.compactToolbar ? 46 : 52 }
-    private let toolSlotFrame: CGFloat = 34
-    private let toolIconCanvas: CGFloat = 20
-    private let swatchInnerSize: CGFloat = 20
-    private let swatchRingSize: CGFloat = 26
-    private let swatchHitFrame: CGFloat = 28
-    private let pagePillFont: CGFloat = 11.5
-    #else
     private let primaryBarHeight: CGFloat = 44
     private var primaryIconFont: CGFloat { horizontalSizeClass == .compact ? 15.0 : 16.5 }
     private var primaryIconFrame: CGFloat { horizontalSizeClass == .compact ? 30 : 36 }
@@ -107,7 +92,6 @@ struct NotebookScreen: View {
     private let swatchRingSize: CGFloat = 28
     private let swatchHitFrame: CGFloat = 30
     private let pagePillFont: CGFloat = 11.5
-    #endif
 
     private var notebookTopChromeHeight: CGFloat {
         var h: CGFloat = primaryBarHeight + 0.5
@@ -1764,15 +1748,9 @@ private struct GoodnotesThicknessCircleButton: View {
 
     @Environment(\.colorScheme) private var colorScheme
 
-    #if targetEnvironment(macCatalyst)
-    private let ringSize: CGFloat = 28
-    private let hitSize: CGFloat = 30
-    private let dotScale: CGFloat = 1.0
-    #else
     private let ringSize: CGFloat = 30
     private let hitSize: CGFloat = 32
     private let dotScale: CGFloat = 1.0
-    #endif
 
     var body: some View {
         Button(action: action) {
@@ -1802,11 +1780,7 @@ private struct GoodnotesHandIcon: View {
     let isActive: Bool
     let isDark: Bool
 
-    #if targetEnvironment(macCatalyst)
-    private let iconSize: CGFloat = 16.0
-    #else
     private let iconSize: CGFloat = 16.5
-    #endif
 
     var body: some View {
         Image(systemName: isActive ? "hand.raised.fill" : "hand.raised")

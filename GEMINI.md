@@ -1,6 +1,6 @@
 # Pencil Ink Native
 
-Native PDF reader, annotator, Hobonichi planner, and Obsidian-compatible `.ink.json` companion (currently v5.2.2) targeting **iPadOS/iOS** (UIKit/SwiftUI, iOS 16+) and **Intel macOS** (AppKit, macOS 13+, `x86_64`). Features zero-copy `IOSurface` rendering with LZ4 caching, a chunked ink engine with corner-preserving One-Euro smoothing, opaque low-overhead UI (`DesignTokens`), and Google Drive CRDT sync.
+Native PDF reader, annotator, Hobonichi planner, and Obsidian-compatible `.ink.json` companion (currently v5.2.3) targeting **iPadOS/iOS** (UIKit/SwiftUI, iOS 16+) and **Intel macOS** (AppKit, macOS 13+, `x86_64`). Features zero-copy `IOSurface` rendering with LZ4 caching, a chunked ink engine with corner-preserving One-Euro smoothing, opaque low-overhead UI (`DesignTokens`), and Google Drive CRDT sync.
 
 ## Git Rules (Mandatory)
 

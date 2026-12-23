@@ -698,11 +698,9 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
     }
 
     private func setupPencilInteraction() {
-        #if !targetEnvironment(macCatalyst)
         let interaction = UIPencilInteraction()
         interaction.delegate = self
         view.addInteraction(interaction)
-        #endif
     }
 
 
@@ -876,20 +874,6 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
             clearLassoSelection(commitFirst: true)
             saveNow(flushDriveImmediately: true)
             evictOffscreenBitmaps(keepOnlyVisible: false)
-            // Release PDF handles on inactive tabs (including background render/thumb handles!) so 6 tabs use the RAM of 1!
-            lazyPDFDoc = nil
-            renderQueue.async { [weak self] in
-                self?.renderQueueCGDoc = nil
-                self?.coldDecodeCount = 0
-            }
-            prefetchQueue.async { [weak self] in
-                self?.prefetchQueueCGDoc = nil
-                self?.prefetchColdDecodeCount = 0
-            }
-            overviewThumbQueue.async { [weak self] in
-                self?.overviewThumbCGDoc = nil
-                self?.overviewThumbColdCount = 0
-            }
         }
     }
 
@@ -1300,7 +1284,6 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         handSingleTapRecognizer = handSingleTap
 
         // Natural iPadOS left-edge finger swipe to return to Library Home (strictly finger-only: never fires for Apple Pencil!)
-        #if !targetEnvironment(macCatalyst)
         let edgeBack = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(handleLeftEdgeBackPan(_:)))
         edgeBack.edges = .left
         edgeBack.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
@@ -1309,7 +1292,6 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         view.addGestureRecognizer(edgeBack)
         scrollView.panGestureRecognizer.require(toFail: edgeBack)
         leftEdgeBackRecognizer = edgeBack
-        #endif
     }
 
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
@@ -1794,11 +1776,7 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
             pv.setTextBoxes(tBoxes, hiddenID: hiddenTextID)
         }
         if !pv.isTemplateOnly {
-            #if targetEnvironment(macCatalyst)
-            let syncInflateCap: CGFloat = 280
-            #else
             let syncInflateCap: CGFloat = 1800
-            #endif
             if scrollVelocityPtsPerSec <= syncInflateCap {
                 let ck = pageCacheKey(for: slot.key, mode: currentReadingMode, quality: currentRenderQuality)
                 if let hit = PageRasterCache.shared.inflateFromRAM(key: ck) {
@@ -2024,12 +2002,7 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
             }
         }
 
-        // 32pt Scroll-Delta Fast-Gate on Mac: skips ~75% of 60Hz delegate checks without affecting visual smoothness!
-        #if targetEnvironment(macCatalyst)
-        let minDelta: CGFloat = 32.0
-        #else
         let minDelta: CGFloat = 14.0
-        #endif
         if abs(curY - lastProcessedScrollY) < minDelta {
             return
         }
@@ -2079,11 +2052,7 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
     private func scheduleCoalescedScrollSettle() {
         guard !scrollSettleScheduled else { return }
         scrollSettleScheduled = true
-        #if targetEnvironment(macCatalyst)
         let settleDelayMs = 110
-        #else
-        let settleDelayMs = 110
-        #endif
         let settleSec = Double(settleDelayMs) / 1000.0
         let timer = DispatchSource.makeTimerSource(queue: .main)
         timer.schedule(deadline: .now() + .milliseconds(settleDelayMs), leeway: .milliseconds(40))
@@ -2185,11 +2154,7 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         )
 
         let visRange = visibleIndexRange(for: visibleInDoc)
-        #if targetEnvironment(macCatalyst)
-        let keepPad = 1
-        #else
         let keepPad = 2
-        #endif
         let keepLo = max(0, visRange.lowerBound - keepPad)
         let keepHi = min(pageSlots.count, visRange.upperBound + keepPad)
         let keepRange = keepLo..<keepHi
@@ -2220,12 +2185,7 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         activeLayoutGenSnapshot = gen
         renderWindowLock.unlock()
 
-        // Profiler-Driven Velocity Gate: skips ALL throwaway PDF image decodes during continuous trackpad browsing (>280 pt/s Mac)!
-        #if targetEnvironment(macCatalyst)
-        let flickThreshold: CGFloat = 280
-        #else
         let flickThreshold: CGFloat = 1800
-        #endif
         if !forceSharp && scrollVelocityPtsPerSec > flickThreshold {
             deferredDueToVelocity = true
             lastRenderedVisRange = visRange
@@ -2261,15 +2221,10 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         let dScale: CGFloat = min(cachedDisplayScale, quality.displayScaleCap)
         let interp = quality.interpolationQuality
 
-        #if targetEnvironment(macCatalyst)
-        let maxConcurrentRenders = 1
-        let renderRange = visRange
-        #else
         let maxConcurrentRenders = powerBudget.allowOffscreenPrefetch ? 2 : 1
         let renderRange: Range<Int> = (isSettled && powerBudget.allowOffscreenPrefetch)
             ? max(0, visRange.lowerBound - 1)..<min(pageSlots.count, visRange.upperBound + 1)
             : visRange
-        #endif
 
         if renderingKeys.count < maxConcurrentRenders {
             let visibleMidY = visibleInDoc.midY
@@ -4700,7 +4655,6 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
 }
 
 
-#if !targetEnvironment(macCatalyst)
 extension PDFNotebookViewController: UIPencilInteractionDelegate {
     func pencilInteractionDidTap(_ interaction: UIPencilInteraction) {
         guard isTabActive else { return }
@@ -4726,7 +4680,6 @@ extension PDFNotebookViewController: UIPencilInteractionDelegate {
         }
     }
 }
-#endif
 
 private extension Array {
     subscript(safe index: Int) -> Element? {

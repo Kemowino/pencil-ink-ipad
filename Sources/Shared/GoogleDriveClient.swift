@@ -931,6 +931,13 @@ actor GoogleDriveClient {
         throw DriveClientError.apiError(status: status, message: parseErrorMessage(data))
     }
 
+    private static let isoFullFormatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+    private static let isoBasicFormatter = ISO8601DateFormatter()
+
     func purgeExpiredTrash(retentionDays: Int = GoogleDriveClient.trashRetentionDays) async throws -> (purged: Int, remaining: Int) {
         Self.pruneStaleTransferCheckpoints()
         guard let trashID = try await findExistingTrashFolderID() else {
@@ -939,9 +946,6 @@ actor GoogleDriveClient {
         let items = try await listChildren(parentIDs: [trashID])
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         let cutoffMs = nowMs - Int64(retentionDays) * 86_400_000
-        let isoFull = ISO8601DateFormatter()
-        isoFull.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let isoBasic = ISO8601DateFormatter()
 
         var purged = 0
         var remaining = 0
@@ -951,7 +955,7 @@ actor GoogleDriveClient {
             if let s = item.appProperties?["pinkDelMs"], let parsed = Int64(s) {
                 delMs = parsed
             } else if let mt = item.modifiedTime,
-                      let d = isoFull.date(from: mt) ?? isoBasic.date(from: mt) {
+                      let d = Self.isoFullFormatter.date(from: mt) ?? Self.isoBasicFormatter.date(from: mt) {
                 delMs = Int64(d.timeIntervalSince1970 * 1000)
             } else {
                 delMs = nowMs

@@ -114,30 +114,9 @@ private final class MacSwipeableLibraryScrollView: NSScrollView {
 
 /// Custom Goodnotes-style Sky-Blue Folder artwork rendered crisply in CoreGraphics.
 private final class MacFolderArtworkView: NSView {
-    override func draw(_ dirtyRect: NSRect) {
-        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        let w = bounds.width
-        let h = bounds.height
-        guard w > 12, h > 12 else { return }
-
-        // Back folder tab (top-left)
-        let tabH = h * 0.18
-        let tabW = w * 0.42
-        let tabRect = CGRect(x: 2, y: h - tabH - 2, width: tabW, height: tabH)
-        let tabPath = CGPath(roundedRect: tabRect, cornerWidth: 6, cornerHeight: 6, transform: nil)
-        ctx.saveGState()
-        ctx.setFillColor(NSColor(red: 0.24, green: 0.56, blue: 0.90, alpha: 1.0).cgColor)
-        ctx.addPath(tabPath)
-        ctx.fillPath()
-        ctx.restoreGState()
-
-        // Main rounded folder body with studio sky gradient
-        let bodyRect = CGRect(x: 2, y: 2, width: w - 4, height: h - tabH * 0.68 - 2)
-        let bodyPath = CGPath(roundedRect: bodyRect, cornerWidth: 10, cornerHeight: 10, transform: nil)
-        ctx.saveGState()
-        ctx.addPath(bodyPath)
-        ctx.clip()
-
+    private static let tabFillColor = NSColor(red: 0.24, green: 0.56, blue: 0.90, alpha: 1.0).cgColor
+    private static let topHighlightColor = NSColor.white.withAlphaComponent(0.32).cgColor
+    private static let bodyGradient: CGGradient? = {
         let topCol = NSColor(
             red: DesignTokens.skyFolderTopRGB.r,
             green: DesignTokens.skyFolderTopRGB.g,
@@ -150,7 +129,38 @@ private final class MacFolderArtworkView: NSView {
             blue: DesignTokens.skyFolderBottomRGB.b,
             alpha: 1.0
         ).cgColor
-        if let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [topCol, botCol] as CFArray, locations: [0.0, 1.0]) {
+        return CGGradient(
+            colorsSpace: CGColorSpaceCreateDeviceRGB(),
+            colors: [topCol, botCol] as CFArray,
+            locations: [0.0, 1.0]
+        )
+    }()
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        let w = bounds.width
+        let h = bounds.height
+        guard w > 12, h > 12 else { return }
+
+        // Back folder tab (top-left)
+        let tabH = h * 0.18
+        let tabW = w * 0.42
+        let tabRect = CGRect(x: 2, y: h - tabH - 2, width: tabW, height: tabH)
+        let tabPath = CGPath(roundedRect: tabRect, cornerWidth: 6, cornerHeight: 6, transform: nil)
+        ctx.saveGState()
+        ctx.setFillColor(Self.tabFillColor)
+        ctx.addPath(tabPath)
+        ctx.fillPath()
+        ctx.restoreGState()
+
+        // Main rounded folder body with studio sky gradient
+        let bodyRect = CGRect(x: 2, y: 2, width: w - 4, height: h - tabH * 0.68 - 2)
+        let bodyPath = CGPath(roundedRect: bodyRect, cornerWidth: 10, cornerHeight: 10, transform: nil)
+        ctx.saveGState()
+        ctx.addPath(bodyPath)
+        ctx.clip()
+
+        if let grad = Self.bodyGradient {
             ctx.drawLinearGradient(
                 grad,
                 start: CGPoint(x: bodyRect.midX, y: bodyRect.maxY),
@@ -160,7 +170,7 @@ private final class MacFolderArtworkView: NSView {
         }
 
         // Subtle crisp top inner highlight lip
-        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.32).cgColor)
+        ctx.setStrokeColor(Self.topHighlightColor)
         ctx.setLineWidth(1.2)
         ctx.move(to: CGPoint(x: bodyRect.minX + 8, y: bodyRect.maxY - 1.5))
         ctx.addLine(to: CGPoint(x: bodyRect.maxX - 8, y: bodyRect.maxY - 1.5))

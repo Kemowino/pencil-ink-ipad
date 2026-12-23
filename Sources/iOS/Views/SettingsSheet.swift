@@ -26,7 +26,6 @@ struct SettingsSheet: View {
                         Toggle("Auto-Hide Toolbar When Scrolling", isOn: $settings.autoHideToolbarInScrollMode)
                     }
 
-                    #if !targetEnvironment(macCatalyst)
                     settingsRow(icon: "pencil.tip", color: .blue) {
                         Picker("Apple Pencil Double-Tap", selection: $settings.pencilDoubleTap) {
                             ForEach(PencilDoubleTapAction.allCases) { act in
@@ -46,7 +45,6 @@ struct SettingsSheet: View {
                     settingsRow(icon: "waveform", color: .teal) {
                         Toggle("Haptic Feedback", isOn: $settings.hapticsEnabled)
                     }
-                    #endif
                 }
 
                 Section("Toolbar Customization") {
@@ -102,11 +100,9 @@ struct SettingsSheet: View {
                         }
                     }
 
-                    #if !targetEnvironment(macCatalyst)
                     settingsRow(icon: "sun.max.fill", color: .yellow) {
                         Toggle("Keep Screen Awake", isOn: $settings.keepScreenAwake)
                     }
-                    #endif
                 }
 
                 Section("Tabs & Workspace") {
