@@ -219,10 +219,10 @@ actor GoogleDriveClient {
     }
 
     func cacheMeta(_ meta: DriveFileMeta) {
-        cacheMeta(meta)
+        metaCache[meta.id] = meta
         if metaCache.count > Self.maxMetaCacheEntries {
             metaCache.removeAll(keepingCapacity: true)
-            cacheMeta(meta)
+            metaCache[meta.id] = meta
         }
     }
 
