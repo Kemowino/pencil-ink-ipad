@@ -31,7 +31,7 @@ final class CompressedPageBlob {
 /// - **FIFO `IOSurface` Ring-Buffer Pool:** Recycles 64-byte-aligned `32BGRA` surfaces with 150 ms WindowServer
 ///   cool-down + `!IOSurfaceIsInUse` + `kIOSurfacePurgeableVolatile` marking so idle pooled surfaces are
 ///   reclaimable by jetsam at 0 cost while active scrolling hits ~95%+ surface reuse (zero `vm_allocate`/`vm_fault`).
-/// - **Tier-1 RAM Cache:** `NSCache` of LZ4-compressed page blobs (~80 pages in ~28 MB iPad / ~160 pages in ~55 MB Catalyst).
+/// - **Tier-1 RAM Cache:** `NSCache` of LZ4-compressed page blobs (~80 pages in ~28 MB).
 /// - **Tier-2 Persistent SSD Cache:** LRU disk cache in `Library/Caches/PencilInkPageCache` with zero-copy slice reads.
 final class PageRasterCache {
     static let shared = PageRasterCache()
@@ -76,13 +76,8 @@ final class PageRasterCache {
 
     private let ramCache: NSCache<NSString, CompressedPageBlob> = {
         let c = NSCache<NSString, CompressedPageBlob>()
-        #if targetEnvironment(macCatalyst)
-        c.countLimit = 160
-        c.totalCostLimit = 55 * 1024 * 1024
-        #else
         c.countLimit = 80
         c.totalCostLimit = 28 * 1024 * 1024
-        #endif
         return c
     }()
 
@@ -112,11 +107,7 @@ final class PageRasterCache {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         self.diskDirURL = caches.appendingPathComponent("PencilInkPageCache", isDirectory: true)
-        #if targetEnvironment(macCatalyst)
-        self.diskBudgetBytes = 250 * 1024 * 1024
-        #else
         self.diskBudgetBytes = 150 * 1024 * 1024
-        #endif
         try? FileManager.default.createDirectory(at: diskDirURL, withIntermediateDirectories: true)
         let dirPath = self.diskDirURL.path
         diskQueue.async { [weak self] in
@@ -524,6 +515,11 @@ final class PageRasterCache {
 
     private func writeBlobToDisk(_ blob: CompressedPageBlob, key: String) {
         let filename = diskFileName(for: key)
+        diskIndexLock.lock()
+        let alreadyOnDisk = diskIndexLoaded && knownDiskFiles.contains(filename)
+        diskIndexLock.unlock()
+        if alreadyOnDisk { return }
+
         let url = diskDirURL.appendingPathComponent(filename, isDirectory: false)
         var data = Data(capacity: Self.headerSize + blob.lz4Data.count)
         appendLE(&data, Self.diskMagic)

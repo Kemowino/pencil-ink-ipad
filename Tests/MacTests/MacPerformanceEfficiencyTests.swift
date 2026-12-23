@@ -129,6 +129,50 @@ final class MacPerformanceEfficiencyTests: XCTestCase {
         XCTAssertNil(renderer.cachedSurface(slotKey: "1", tier: .draft, pixelW: pw, pixelH: ph, highQuality: false, paperMode: .original), "hibernate() must purge 100% of cached surfaces")
     }
 
+    func testMacProgressiveRendererReconfigureAndInvalidateHygiene() throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("MacRendererReconf-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let pdfURL = tmpDir.appendingPathComponent("ReconfBook.pdf")
+        let pageSize = CGSize(width: 595, height: 842)
+        let data = PlatformGraphics.makePDFData(pageSizes: [pageSize]) { _, ctx, rect in
+            PaperTemplate.grid.draw(in: ctx, size: rect.size)
+        }
+        try data.write(to: pdfURL, options: .atomic)
+
+        let renderer = MacProgressivePDFRenderer()
+        renderer.configure(pdfURL: pdfURL)
+        renderer.cancelInFlight()
+        renderer.invalidateCacheForScaleOrQuality()
+        renderer.configure(pdfURL: pdfURL)
+        renderer.updateActiveRange(0...0)
+
+        let slot = PageSlot(index: 0, key: "1", pdfN: 1, srcN: nil, blank: nil, size: pageSize)
+        let cs = MacIOSurfacePool.preferredDisplayColorSpace(for: nil)
+        let (pw, ph) = MacProgressivePDFRenderer.draftPixelSize(forPageSize: pageSize)
+        let exp = expectation(description: "Render after reconfigure & invalidate")
+        renderer.requestRender(
+            tier: .draft,
+            pageIndex: 0,
+            slot: slot,
+            isHobonichi: false,
+            docSnapshot: nil,
+            allSlots: [slot],
+            pixelW: pw,
+            pixelH: ph,
+            highQuality: false,
+            paperMode: .original,
+            colorSpace: cs
+        ) { surf in
+            XCTAssertNotNil(surf)
+            exp.fulfill()
+        }
+        wait(for: [exp], timeout: 5.0)
+        XCTAssertNotNil(renderer.cachedSurface(slotKey: "1", tier: .draft, pixelW: pw, pixelH: ph, highQuality: false, paperMode: .original))
+        renderer.hibernate()
+    }
+
     @MainActor
     func testMacFiveToolModesPreferencesAndPowerCooldowns() {
         XCTAssertEqual(MacToolMode.allCases.count, 5, "macOS toolbar must expose Read, Pen, Highlight, Eraser, Text")

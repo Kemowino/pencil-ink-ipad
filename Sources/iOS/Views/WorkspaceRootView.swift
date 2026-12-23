@@ -11,17 +11,13 @@ struct WorkspaceRootView: View {
         settings.showTabBar && !tabManager.tabs.isEmpty
     }
 
-    #if targetEnvironment(macCatalyst)
-    private let tabBarHeight: CGFloat = 38
-    #else
     private let tabBarHeight: CGFloat = 36
-    #endif
 
     var body: some View {
         ZStack(alignment: .top) {
             ZStack {
                 if tabManager.activeTabID == nil {
-                    LibraryView()
+                    LibraryView(syncManager: syncManagerRef)
                         .padding(.top, shouldShowTabBar ? tabBarHeight : 0)
                         .zIndex(5)
                 }
@@ -150,16 +146,6 @@ private struct GoodnotesTabBar: View {
     @EnvironmentObject var tabManager: TabManager
     @Environment(\.colorScheme) private var colorScheme
 
-    #if targetEnvironment(macCatalyst)
-    // Native 1.0x Mac Idiom ("Optimize for Mac" — crisp native macOS proportions, zero 0.77x scaling!)
-    private let barHeight: CGFloat = 38
-    private let houseIconSize: CGFloat = 15.5
-    private let houseFrameW: CGFloat = 34
-    private let houseFrameH: CGFloat = 28
-    private let plusIconSize: CGFloat = 14
-    private let plusFrameW: CGFloat = 32
-    private let plusFrameH: CGFloat = 28
-    #else
     private let barHeight: CGFloat = 36
     private let houseIconSize: CGFloat = 15
     private let houseFrameW: CGFloat = 34
@@ -167,7 +153,6 @@ private struct GoodnotesTabBar: View {
     private let plusIconSize: CGFloat = 13.5
     private let plusFrameW: CGFloat = 32
     private let plusFrameH: CGFloat = 28
-    #endif
 
     private var trackBg: Color { DesignTokens.tabTrack(colorScheme) }
     private var activeTabFill: Color { DesignTokens.chromePrimary(colorScheme) }
@@ -267,20 +252,6 @@ private struct GoodnotesCurvedTab: View {
 
     @Environment(\.colorScheme) private var colorScheme
 
-    #if targetEnvironment(macCatalyst)
-    private let tabHeight: CGFloat = 33
-    private let titleFontSize: CGFloat = 12.5
-    private let calIconSize: CGFloat = 10.5
-    private let minTitleW: CGFloat = 96
-    private let maxTitleW: CGFloat = 210
-    private let closeIconSize: CGFloat = 9.5
-    private let closeFrame: CGFloat = 19
-    private let topRadius: CGFloat = 9
-    private let flare: CGFloat = 8
-    private let padLead: CGFloat = 18
-    private let padTrail: CGFloat = 14
-    private let divHeight: CGFloat = 14
-    #else
     private let tabHeight: CGFloat = 32
     private let titleFontSize: CGFloat = 12.5
     private let calIconSize: CGFloat = 10.5
@@ -293,7 +264,6 @@ private struct GoodnotesCurvedTab: View {
     private let padLead: CGFloat = 18
     private let padTrail: CGFloat = 14
     private let divHeight: CGFloat = 14
-    #endif
 
     var body: some View {
         ZStack(alignment: .trailing) {

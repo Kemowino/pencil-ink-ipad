@@ -363,7 +363,7 @@ final class DriveSyncManager: ObservableObject {
 
     private static func generateDeviceLabel() -> String {
         let chars = Array("abcdefghijklmnopqrstuvwxyz0123456789")
-        #if os(macOS) || targetEnvironment(macCatalyst)
+        #if os(macOS)
         let prefix = "mac"
         #else
         let prefix = "ios"
@@ -939,17 +939,10 @@ final class DriveSyncManager: ObservableObject {
         let oldGzURL = bookCacheURL(for: oldInk)
         var migratedState = logStates.removeValue(forKey: oldInk)
         var migratedSeen = logSeen.removeValue(forKey: oldInk)
-        if migratedState == nil {
-            if let gzData = try? Data(contentsOf: oldGzURL) {
-                let raw = WireCodec.isGzip(gzData) ? ((try? WireCodec.gzipDecompress(gzData)) ?? gzData) : gzData
-                if let bundle = try? JSONDecoder().decode(PersistedBookCache.self, from: raw) {
-                    migratedState = bundle.state
-                    migratedSeen = bundle.seen
-                }
-            } else if let data = try? Data(contentsOf: oldStateURL),
-                      let decoded = try? JSONDecoder().decode(BookLogState.self, from: data) {
-                migratedState = decoded
-            }
+        if migratedState == nil,
+           let loaded = await readPersistedBookCacheOffMain(gzURL: oldGzURL, legacyURL: oldStateURL) {
+            migratedState = loaded.0
+            migratedSeen = loaded.1
         }
         if let st = migratedState {
             logStates[newInk] = st
@@ -1076,7 +1069,7 @@ final class DriveSyncManager: ObservableObject {
         debounceTimers[oldInk]?.cancel()
         debounceTimers.removeValue(forKey: oldInk)
         pendingFollowups.removeValue(forKey: oldInk)
-        migrateLocalLogState(from: cleanOld, to: cleanNew)
+        await migrateLocalLogState(from: cleanOld, to: cleanNew)
 
         guard config.isConnected, isOnline else { return false }
 
@@ -1397,7 +1390,27 @@ final class DriveSyncManager: ObservableObject {
         }
     }
 
-    private func migrateLocalLogState(from oldRelPath: String, to newRelPath: String) {
+    private func readPersistedBookCacheOffMain(gzURL: URL, legacyURL: URL) async -> (BookLogState, [String: RemoteLogEntry]?)? {
+        await withCheckedContinuation { cont in
+            logIOQueue.async {
+                if let gzData = try? Data(contentsOf: gzURL) {
+                    let raw = WireCodec.isGzip(gzData) ? ((try? WireCodec.gzipDecompress(gzData)) ?? gzData) : gzData
+                    if let bundle = try? JSONDecoder().decode(PersistedBookCache.self, from: raw) {
+                        cont.resume(returning: (bundle.state, bundle.seen))
+                        return
+                    }
+                }
+                if let data = try? Data(contentsOf: legacyURL),
+                   let decoded = try? JSONDecoder().decode(BookLogState.self, from: data) {
+                    cont.resume(returning: (decoded, nil))
+                    return
+                }
+                cont.resume(returning: nil)
+            }
+        }
+    }
+
+    private func migrateLocalLogState(from oldRelPath: String, to newRelPath: String) async {
         let oldInk = oldRelPath.hasSuffix(".ink.json") ? oldRelPath : (oldRelPath + ".ink.json")
         let newInk = newRelPath.hasSuffix(".ink.json") ? newRelPath : (newRelPath + ".ink.json")
         guard oldInk != newInk else { return }
@@ -1405,17 +1418,10 @@ final class DriveSyncManager: ObservableObject {
         let oldGz = bookCacheURL(for: oldInk)
         var state = logStates.removeValue(forKey: oldInk)
         var seenVal = logSeen.removeValue(forKey: oldInk)
-        if state == nil {
-            if let gzData = try? Data(contentsOf: oldGz) {
-                let raw = WireCodec.isGzip(gzData) ? ((try? WireCodec.gzipDecompress(gzData)) ?? gzData) : gzData
-                if let bundle = try? JSONDecoder().decode(PersistedBookCache.self, from: raw) {
-                    state = bundle.state
-                    seenVal = bundle.seen
-                }
-            } else if let data = try? Data(contentsOf: oldURL),
-                      let dec = try? JSONDecoder().decode(BookLogState.self, from: data) {
-                state = dec
-            }
+        if state == nil,
+           let loaded = await readPersistedBookCacheOffMain(gzURL: oldGz, legacyURL: oldURL) {
+            state = loaded.0
+            seenVal = loaded.1
         }
         if let st = state {
             logStates[newInk] = st
@@ -1965,7 +1971,7 @@ final class DriveSyncManager: ObservableObject {
                                 let locItem = locGroup[0]
                                 let targetLocalRel = remoteToLocalRel(remGroup[0].relativePath)
                                 if vault.moveLocalPDFSilently(from: locItem.relativePath, to: targetLocalRel) {
-                                    self.migrateLocalLogState(from: locItem.relativePath, to: targetLocalRel)
+                                    await self.migrateLocalLogState(from: locItem.relativePath, to: targetLocalRel)
                                     movedLocallyCount += 1
                                 }
                             }

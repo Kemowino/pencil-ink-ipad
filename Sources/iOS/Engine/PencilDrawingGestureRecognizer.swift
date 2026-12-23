@@ -1,8 +1,7 @@
 import UIKit
 import UIKit.UIGestureRecognizerSubclass
 
-/// Hardware-level Apple Pencil / 3rd-party stylus recognizer on iPadOS,
-/// and seamless Mouse / Trackpad pointer click-and-drag recognizer on Mac Catalyst.
+/// Hardware-level Apple Pencil / 3rd-party stylus recognizer on iPadOS.
 final class PencilDrawingGestureRecognizer: UIGestureRecognizer {
     var onPencilBegan: ((UITouch, UIEvent?) -> Void)?
     var onPencilMoved: ((UITouch, UIEvent?) -> Void)?
@@ -25,13 +24,6 @@ final class PencilDrawingGestureRecognizer: UIGestureRecognizer {
     }
 
     private func configureAllowedTouchTypes() {
-        #if targetEnvironment(macCatalyst)
-        allowedTouchTypes = [
-            NSNumber(value: UITouch.TouchType.pencil.rawValue),
-            NSNumber(value: UITouch.TouchType.indirectPointer.rawValue),
-            NSNumber(value: UITouch.TouchType.direct.rawValue)
-        ]
-        #else
         if pencilOnly {
             allowedTouchTypes = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
         } else {
@@ -40,7 +32,6 @@ final class PencilDrawingGestureRecognizer: UIGestureRecognizer {
                 NSNumber(value: UITouch.TouchType.direct.rawValue)
             ]
         }
-        #endif
     }
 
     override init(target: Any?, action: Selector?) {
@@ -56,15 +47,11 @@ final class PencilDrawingGestureRecognizer: UIGestureRecognizer {
         if let gate = shouldAcceptTouch, !gate(touch) {
             return false
         }
-        #if targetEnvironment(macCatalyst)
-        return touch.type == .indirectPointer || touch.type == .pencil || touch.type == .direct
-        #else
         if touch.type == .pencil { return true }
         if pencilOnly { return false }
         // In "Draw with Finger" mode, reject wide palm contacts (majorRadius > 28 pt) so resting a wrist never scribbles!
         if touch.type == .direct && touch.majorRadius > 28.0 { return false }
         return true
-        #endif
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {

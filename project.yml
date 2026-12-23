@@ -23,8 +23,8 @@ targets:
       properties:
         CFBundleDisplayName: Pencil Ink
         CFBundleName: PencilInkNative
-        CFBundleShortVersionString: "5.2.2"
-        CFBundleVersion: "36"
+        CFBundleShortVersionString: "5.2.3"
+        CFBundleVersion: "37"
         UILaunchScreen: {}
         UIRequiresFullScreen: false
         UISupportsDocumentBrowser: true
@@ -96,8 +96,8 @@ targets:
       properties:
         CFBundleDisplayName: Pencil Ink
         CFBundleName: PencilInkNative
-        CFBundleShortVersionString: "5.2.2"
-        CFBundleVersion: "36"
+        CFBundleShortVersionString: "5.2.3"
+        CFBundleVersion: "37"
         LSMinimumSystemVersion: "13.0"
         NSHighResolutionCapable: true
         NSSupportsAutomaticGraphicsSwitching: true

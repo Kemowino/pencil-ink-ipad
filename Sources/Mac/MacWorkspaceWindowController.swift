@@ -333,6 +333,7 @@ final class MacWorkspaceWindowController: NSWindowController,
     private var activeTextEditor: MacInlineTextBoxView?
 
     private var saveWorkItem: DispatchWorkItem?
+    private let saveQueue = DispatchQueue(label: "com.pencilink.mac.save", qos: .utility)
     private var idleCheckTimer: DispatchSourceTimer?
     private var occlusionTrimTimer: DispatchSourceTimer?
     private var lastResignedAt: Date?
@@ -1086,50 +1087,42 @@ final class MacWorkspaceWindowController: NSWindowController,
 
     private func loadDocumentAndInk(for session: MacTabSession) {
         guard let pdfURL = session.pdfURL else { return }
-        let sidecar = InkDocument.sidecarURL(for: pdfURL)
-        let sidecarSize: Int64 = {
-            guard FileManager.default.fileExists(atPath: sidecar.path),
-                  let attrs = try? FileManager.default.attributesOfItem(atPath: sidecar.path),
-                  let sz = attrs[.size] as? NSNumber else { return 0 }
-            return sz.int64Value
-        }()
-
-        if sidecarSize < 2 * 1024 * 1024 {
-            var loaded = InkDocument.load(for: pdfURL)
-            if loaded.name.isEmpty { loaded.name = session.relativePath }
-            session.isInitialInkLoaded = true
-            if let built = MacVirtualPDFBuilder.build(from: pdfURL, inkDoc: &loaded) {
-                session.inkDoc = loaded
-                applyVirtualResult(built, to: session, preservePageIndex: nil)
-                restoreSavedPageIfPossible(for: session)
-            }
-            startSmartDriveSync(for: session)
-            return
-        }
-
-        var emptyDoc = session.inkDoc
-        if let built = MacVirtualPDFBuilder.build(from: pdfURL, inkDoc: &emptyDoc) {
-            session.inkDoc = emptyDoc
-            applyVirtualResult(built, to: session, preservePageIndex: nil)
-            restoreSavedPageIfPossible(for: session)
-        }
-
         let rel = session.relativePath
+        let baseDoc = session.inkDoc
         DispatchQueue.global(qos: .userInitiated).async { [weak self, weak session] in
             var loaded = InkDocument.load(for: pdfURL)
             if loaded.name.isEmpty { loaded.name = rel }
-            DispatchQueue.main.async {
+            let hasContent = !loaded.pages.isEmpty
+                || !loaded.blanks.isEmpty
+                || !loaded.bookmarks.isEmpty
+                || !loaded.removed.isEmpty
+                || !loaded.texts.isEmpty
+                || !loaded.deleted.isEmpty
+            var docForBuild = hasContent ? loaded : baseDoc
+            if docForBuild.name.isEmpty { docForBuild.name = rel }
+            let built = MacVirtualPDFBuilder.build(from: pdfURL, inkDoc: &docForBuild)
+
+            DispatchQueue.main.async { [weak self, weak session] in
                 guard let self, let session else { return }
+                // Guard against tabs closed while loading off the main thread.
+                guard self.tabs.contains(where: { $0 === session }) else { return }
+
                 session.isInitialInkLoaded = true
-                let hasContent = !loaded.pages.isEmpty
-                    || !loaded.blanks.isEmpty
-                    || !loaded.bookmarks.isEmpty
-                    || !loaded.removed.isEmpty
-                    || !loaded.texts.isEmpty
-                    || !loaded.deleted.isEmpty
-                if hasContent {
-                    self.applyLoadedOrRemoteInkDoc(loaded, to: session)
+                let hasLocalEdits = session.isDirty || !session.inkDoc.pages.isEmpty || !session.inkDoc.texts.isEmpty
+                if !hasLocalEdits {
+                    session.inkDoc = docForBuild
+                    if let built {
+                        self.applyVirtualResult(built, to: session, preservePageIndex: nil)
+                    }
+                } else {
+                    if session.virtualResult == nil, let built {
+                        self.applyVirtualResult(built, to: session, preservePageIndex: nil)
+                    }
+                    if hasContent {
+                        self.applyLoadedOrRemoteInkDoc(loaded, to: session)
+                    }
                 }
+                self.restoreSavedPageIfPossible(for: session)
                 if let pendingPage = session.pendingSavedPageRestore,
                    let res = session.virtualResult,
                    pendingPage > 1 && pendingPage <= res.slots.count {
@@ -1144,7 +1137,9 @@ final class MacWorkspaceWindowController: NSWindowController,
                     session.pendingSaveAfterLoad = false
                     self.saveSessionNow(session, flushDriveImmediately: false)
                 }
-                self.startSmartDriveSync(for: session)
+                if self.activeTabID == session.id {
+                    self.startSmartDriveSync(for: session)
+                }
             }
         }
     }
@@ -2348,6 +2343,9 @@ final class MacWorkspaceWindowController: NSWindowController,
 
     func saveAllDirtySessionsBeforeTerminate() {
         commitActiveTextBox()
+        saveWorkItem?.cancel()
+        saveWorkItem = nil
+        cancelIdleCheckTimer()
         if let active = activeReaderSession {
             active.savedPageIndex = canvasView.currentPageIndex
             if !active.lastPageStorageKey.isEmpty {
@@ -2355,12 +2353,20 @@ final class MacWorkspaceWindowController: NSWindowController,
             }
         }
         for session in tabs where !session.isLibrary {
-            saveSessionNow(session, flushDriveImmediately: false)
+            syncManager.cancelScheduledSync(for: session.relativePath)
+            saveSessionNow(session, flushDriveImmediately: false, synchronous: true, scheduleDriveSync: false)
         }
+        // Drain any asynchronous save already in flight before Cmd+Q terminates.
+        saveQueue.sync {}
         canvasView.hibernate()
     }
 
-    private func saveSessionNow(_ session: MacTabSession, flushDriveImmediately: Bool) {
+    private func saveSessionNow(
+        _ session: MacTabSession,
+        flushDriveImmediately: Bool,
+        synchronous: Bool = false,
+        scheduleDriveSync: Bool = true
+    ) {
         saveWorkItem?.cancel()
         saveWorkItem = nil
         guard session.isDirty, let targetURL = session.pdfURL else { return }
@@ -2371,9 +2377,34 @@ final class MacWorkspaceWindowController: NSWindowController,
         session.isDirty = false
         var snapshot = session.inkDoc
         snapshot.name = session.relativePath
+        let docToSave = snapshot
         let rel = session.relativePath
-        DispatchQueue.global(qos: .utility).async { [weak self, weak session] in
-            try? snapshot.save(for: targetURL)
+        if synchronous {
+            var writeError: Error?
+            saveQueue.sync {
+                do {
+                    try docToSave.save(for: targetURL)
+                } catch {
+                    writeError = error
+                }
+            }
+            if let error = writeError {
+                NSLog("[PencilInkMac] Failed to save %@ before terminate: %@", rel, error.localizedDescription)
+                session.isDirty = true
+            }
+            return
+        }
+        saveQueue.async { [weak self, weak session] in
+            do {
+                try docToSave.save(for: targetURL)
+            } catch {
+                NSLog("[PencilInkMac] Failed to save %@: %@", rel, error.localizedDescription)
+                Task { @MainActor [weak session] in
+                    session?.isDirty = true
+                }
+                return
+            }
+            guard scheduleDriveSync else { return }
             Task { @MainActor [weak self, weak session] in
                 guard let self, let session else { return }
                 guard self.syncManager.config.isConnected,
@@ -2387,7 +2418,7 @@ final class MacWorkspaceWindowController: NSWindowController,
                         pdfURL: targetURL,
                         relativePath: rel,
                         delaySeconds: 1.6,
-                        localDocProvider: { [weak session] in session?.inkDoc ?? snapshot },
+                        localDocProvider: { [weak session] in session?.inkDoc ?? docToSave },
                         onMerged: { [weak self, weak session] merged in
                             guard let self, let session else { return }
                             self.applyLoadedOrRemoteInkDoc(merged, to: session)

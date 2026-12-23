@@ -46,7 +46,7 @@ final class VaultManager: ObservableObject {
 
     /// True when executing as a guest app inside LiveContainer on iOS/iPadOS.
     static var isRunningInLiveContainer: Bool {
-        #if os(macOS) || targetEnvironment(macCatalyst)
+        #if os(macOS)
         return false
         #else
         let env = ProcessInfo.processInfo.environment
@@ -67,7 +67,7 @@ final class VaultManager: ObservableObject {
     }
 
     static var localFolderDisplayName: String {
-        #if os(macOS) || targetEnvironment(macCatalyst)
+        #if os(macOS)
         return "Local App Folder"
         #else
         if isRunningInLiveContainer {

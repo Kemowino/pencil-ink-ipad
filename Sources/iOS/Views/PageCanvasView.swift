@@ -235,9 +235,6 @@ final class PageCanvasView: UIView {
         isRendered = false
         lastLiveDirtyRect = .null
 
-        bakeTimer?.cancel()
-        bakeTimer = nil
-        pendingBakeDirtyRect = .null
         staticInkView.strokes = []
         staticInkView.hiddenStrokeIDs = []
         staticInkView.pendingLayerStrokeIDs = []
@@ -333,14 +330,10 @@ final class PageCanvasView: UIView {
     }
 
     private func safeMaxVectorScale() -> CGFloat {
-        #if targetEnvironment(macCatalyst)
-        return 2.0
-        #else
         let area = max(1.0, pageSize.width * pageSize.height)
         // Hard 12 MP ceiling per visible annotated page so RAM stays safe while A4 gets up to 3.5x razor-sharp ink!
         let memBounded = sqrt(12_000_000.0 / area)
         return max(2.0, min(3.5, memBounded))
-        #endif
     }
 
     private func syncStaticInkVisibility(dirtyRect: CGRect? = nil) {
@@ -575,11 +568,7 @@ final class PageCanvasView: UIView {
             lv.isHidden = false
             let screenScale = max(1.0, traitCollection.displayScale > 0 ? traitCollection.displayScale : 2.0)
             let z = max(1.0, zoomScale ?? (renderedZoomScale > 0 ? renderedZoomScale : 1.0))
-            #if targetEnvironment(macCatalyst)
-            let target = min(screenScale * z, 2.0)
-            #else
             let target = min(screenScale * z, 2.25)
-            #endif
             if abs(lv.contentScaleFactor - target) > 0.25 {
                 lv.contentScaleFactor = target
             }

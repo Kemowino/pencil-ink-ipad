@@ -46,9 +46,36 @@ private struct BreadcrumbItem: Identifiable {
     var id: String { path }
 }
 
+private struct DriveRefreshTokenObserver: View {
+    @ObservedObject var syncManager: DriveSyncManager
+    let vault: VaultManager
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .onChange(of: syncManager.config.refreshToken) { newToken in
+                if !newToken.isEmpty {
+                    Task { _ = await syncManager.syncVault(vault: vault, force: true) }
+                }
+            }
+    }
+}
+
+private struct DeleteFolderAlertMessage: View {
+    @ObservedObject var syncManager: DriveSyncManager
+    let folderName: String
+    let countDesc: String
+
+    var body: some View {
+        Text(syncManager.config.isConnected
+             ? "Removes \"\(folderName)\"\(countDesc) locally and moves it to .PencilInk-Trash on Google Drive (auto-deleted after 120 days)."
+             : "Removes \"\(folderName)\"\(countDesc) from your vault.")
+    }
+}
+
 struct LibraryView: View {
+    let syncManager: DriveSyncManager
     @EnvironmentObject var vault: VaultManager
-    @EnvironmentObject var syncManager: DriveSyncManager
     @EnvironmentObject var tabManager: TabManager
     @EnvironmentObject var settings: AppSettings
     @Environment(\.colorScheme) private var colorScheme
@@ -406,11 +433,10 @@ struct LibraryView: View {
         .onChange(of: vault.vaultURL) { _ in
             triggerSmartVaultSyncIfReady()
         }
-        .onChange(of: syncManager.config.refreshToken) { newToken in
-            if !newToken.isEmpty {
-                Task { _ = await syncManager.syncVault(vault: vault, force: true) }
-            }
-        }
+        .background(
+            DriveRefreshTokenObserver(syncManager: syncManager, vault: vault)
+                .allowsHitTesting(false)
+        )
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
             triggerSmartVaultSyncIfReady()
         }
@@ -489,9 +515,7 @@ struct LibraryView: View {
         } message: {
             if let folder = deletingFolder {
                 let countDesc = folder.pdfCount > 0 ? " (including \(folder.pdfCount) document\(folder.pdfCount == 1 ? "" : "s"))" : ""
-                Text(syncManager.config.isConnected
-                     ? "Removes \"\(folder.name)\"\(countDesc) locally and moves it to .PencilInk-Trash on Google Drive (auto-deleted after 120 days)."
-                     : "Removes \"\(folder.name)\"\(countDesc) from your vault.")
+                DeleteFolderAlertMessage(syncManager: syncManager, folderName: folder.name, countDesc: countDesc)
             }
         }
         .fileImporter(

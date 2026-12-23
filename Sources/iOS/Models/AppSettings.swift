@@ -112,13 +112,9 @@ enum PDFRenderQuality: String, CaseIterable, Identifiable, Codable {
     }
 
     static var platformDefault: PDFRenderQuality {
-        #if targetEnvironment(macCatalyst)
-        return .eco
-        #else
         // Balanced delivers crisp 1.95 MP base pages (~35% less pixel/RAM/LZ4 traffic than 3.2 MP)
         // while viewport-clipped zoom crops still sharpen to full 2.0x Retina whenever zooming > 1.32x!
         return .balanced
-        #endif
     }
 
     var baseMaxPixels: CGFloat {
@@ -185,9 +181,7 @@ final class AppSettings: ObservableObject {
     @Published var hapticsEnabled: Bool = true { didSet { persist() } }
     @Published var keepScreenAwake: Bool = false {
         didSet {
-            #if !targetEnvironment(macCatalyst)
             UIApplication.shared.isIdleTimerDisabled = keepScreenAwake
-            #endif
             persist()
         }
     }
@@ -277,9 +271,7 @@ final class AppSettings: ObservableObject {
 
     private init() {
         load()
-        #if !targetEnvironment(macCatalyst)
         UIApplication.shared.isIdleTimerDisabled = keepScreenAwake
-        #endif
     }
 
     private func load() {
@@ -352,28 +344,22 @@ final class AppSettings: ObservableObject {
 enum Haptics {
     @MainActor
     static func light() {
-        #if !targetEnvironment(macCatalyst)
         guard AppSettings.shared.hapticsEnabled else { return }
         let g = UIImpactFeedbackGenerator(style: .light)
         g.impactOccurred()
-        #endif
     }
 
     @MainActor
     static func selection() {
-        #if !targetEnvironment(macCatalyst)
         guard AppSettings.shared.hapticsEnabled else { return }
         let g = UISelectionFeedbackGenerator()
         g.selectionChanged()
-        #endif
     }
 
     @MainActor
     static func success() {
-        #if !targetEnvironment(macCatalyst)
         guard AppSettings.shared.hapticsEnabled else { return }
         let g = UINotificationFeedbackGenerator()
         g.notificationOccurred(.success)
-        #endif
     }
 }
