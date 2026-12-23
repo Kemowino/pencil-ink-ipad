@@ -3,6 +3,8 @@ name: Build & Test Pencil Ink v5.2.2 (iPadOS IPA + Native Intel macOS App)
 on:
   push:
     branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
   workflow_dispatch:
 
 permissions:
@@ -96,6 +98,7 @@ jobs:
           retention-days: 30
 
       - name: Publish iOS/iPadOS IPA & Native Intel macOS App to GitHub Releases
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
