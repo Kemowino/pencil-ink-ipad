@@ -379,4 +379,54 @@ final class SharedPerformanceEfficiencyTests: XCTestCase {
         XCTAssertEqual(chunkCount, 32)
         XCTAssertLessThan(elapsedMs, 100.0, "All 32 uniform + fountain chunks should build in just a few ms")
     }
+
+    func testSerialSaveQueueAndDriveClientActorHygiene() async throws {
+        // 1. Verify serial save queue persists sequential InkDocument snapshots in order with zero corruption.
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("PencilInkSerialSaveTest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let pdfURL = tmpDir.appendingPathComponent("SerialBook.pdf")
+        let saveQueue = DispatchQueue(label: "com.pencilink.test.serialsave", qos: .utility)
+        let sampleStrokes = PerformanceBenchmarkSuite.makeSyntheticStrokes(count: 10, pointsPerStroke: 8)
+        var writeErrors: [Error] = []
+        let errLock = NSLock()
+
+        for i in 1...10 {
+            var doc = InkDocument.empty(name: "SerialBook.pdf")
+            doc.pages["1"] = Array(sampleStrokes.prefix(i))
+            let snapshot = doc
+            saveQueue.async {
+                do {
+                    try snapshot.save(for: pdfURL)
+                } catch {
+                    errLock.lock()
+                    writeErrors.append(error)
+                    errLock.unlock()
+                }
+            }
+        }
+        saveQueue.sync {}
+        XCTAssertTrue(writeErrors.isEmpty, "Serial InkDocument saves should succeed without errors: \(writeErrors)")
+
+        let reloaded = InkDocument.load(for: pdfURL)
+        XCTAssertEqual(reloaded.pages["1"]?.count, 10, "Serial save queue must preserve the final revision")
+
+        // 2. Verify GoogleDriveClient actor initializes and preserves newer unexpired tokens with zero network calls.
+        var initial = DriveConfig()
+        initial.refreshToken = "refresh-1"
+        initial.accessToken = "fresh-token"
+        initial.expiresAt = Date().timeIntervalSince1970 * 1000.0 + 3_600_000
+        let client = GoogleDriveClient(config: initial) { _ in }
+        let totals = await client.getTransferTotals()
+        XCTAssertEqual(totals.up, 0)
+        XCTAssertEqual(totals.down, 0)
+
+        var stale = initial
+        stale.accessToken = "stale-token"
+        stale.expiresAt = Date().timeIntervalSince1970 * 1000.0 - 60_000
+        await client.updateConfig(stale)
+        let merged = await client.config
+        XCTAssertEqual(merged.accessToken, "fresh-token")
+    }
 }

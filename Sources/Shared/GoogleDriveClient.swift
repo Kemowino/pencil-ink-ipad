@@ -148,6 +148,7 @@ actor GoogleDriveClient {
     private var trashFolderIDCache: (rootID: String, id: String)?
     private var dirIDCache: [String: String] = [:]
     private var metaCache: [String: DriveFileMeta] = [:]
+    private var inFlightTokenRefresh: Task<String, Error>?
 
     private let session: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
@@ -290,10 +291,18 @@ actor GoogleDriveClient {
         if !config.accessToken.isEmpty && nowMs < config.expiresAt - 60_000 {
             return config.accessToken
         }
-        return try await refreshAccessToken()
+        if let existing = inFlightTokenRefresh {
+            return try await existing.value
+        }
+        let task = Task<String, Error> {
+            try await self.refreshAccessToken()
+        }
+        inFlightTokenRefresh = task
+        return try await task.value
     }
 
     private func refreshAccessToken() async throws -> String {
+        defer { inFlightTokenRefresh = nil }
         let body = formEncode([
             "client_id": config.clientId.trimmingCharacters(in: .whitespacesAndNewlines),
             "client_secret": config.clientSecret.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -367,7 +376,9 @@ actor GoogleDriveClient {
                 let http = resp as? HTTPURLResponse
                 let status = http?.statusCode ?? 0
                 if status == 401 && attempt < 1 {
-                    config.expiresAt = 0
+                    if config.accessToken == token {
+                        config.expiresAt = 0
+                    }
                     attempt += 1
                     continue
                 }

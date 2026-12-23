@@ -333,6 +333,7 @@ final class MacWorkspaceWindowController: NSWindowController,
     private var activeTextEditor: MacInlineTextBoxView?
 
     private var saveWorkItem: DispatchWorkItem?
+    private let saveQueue = DispatchQueue(label: "com.pencilink.mac.save", qos: .utility)
     private var idleCheckTimer: DispatchSourceTimer?
     private var occlusionTrimTimer: DispatchSourceTimer?
     private var lastResignedAt: Date?
@@ -2348,6 +2349,9 @@ final class MacWorkspaceWindowController: NSWindowController,
 
     func saveAllDirtySessionsBeforeTerminate() {
         commitActiveTextBox()
+        saveWorkItem?.cancel()
+        saveWorkItem = nil
+        cancelIdleCheckTimer()
         if let active = activeReaderSession {
             active.savedPageIndex = canvasView.currentPageIndex
             if !active.lastPageStorageKey.isEmpty {
@@ -2355,12 +2359,20 @@ final class MacWorkspaceWindowController: NSWindowController,
             }
         }
         for session in tabs where !session.isLibrary {
-            saveSessionNow(session, flushDriveImmediately: false)
+            syncManager.cancelScheduledSync(for: session.relativePath)
+            saveSessionNow(session, flushDriveImmediately: false, synchronous: true, scheduleDriveSync: false)
         }
+        // Drain any asynchronous save already in flight before Cmd+Q terminates.
+        saveQueue.sync {}
         canvasView.hibernate()
     }
 
-    private func saveSessionNow(_ session: MacTabSession, flushDriveImmediately: Bool) {
+    private func saveSessionNow(
+        _ session: MacTabSession,
+        flushDriveImmediately: Bool,
+        synchronous: Bool = false,
+        scheduleDriveSync: Bool = true
+    ) {
         saveWorkItem?.cancel()
         saveWorkItem = nil
         guard session.isDirty, let targetURL = session.pdfURL else { return }
@@ -2371,9 +2383,34 @@ final class MacWorkspaceWindowController: NSWindowController,
         session.isDirty = false
         var snapshot = session.inkDoc
         snapshot.name = session.relativePath
+        let docToSave = snapshot
         let rel = session.relativePath
-        DispatchQueue.global(qos: .utility).async { [weak self, weak session] in
-            try? snapshot.save(for: targetURL)
+        if synchronous {
+            var writeError: Error?
+            saveQueue.sync {
+                do {
+                    try docToSave.save(for: targetURL)
+                } catch {
+                    writeError = error
+                }
+            }
+            if let error = writeError {
+                NSLog("[PencilInkMac] Failed to save %@ before terminate: %@", rel, error.localizedDescription)
+                session.isDirty = true
+            }
+            return
+        }
+        saveQueue.async { [weak self, weak session] in
+            do {
+                try docToSave.save(for: targetURL)
+            } catch {
+                NSLog("[PencilInkMac] Failed to save %@: %@", rel, error.localizedDescription)
+                Task { @MainActor [weak session] in
+                    session?.isDirty = true
+                }
+                return
+            }
+            guard scheduleDriveSync else { return }
             Task { @MainActor [weak self, weak session] in
                 guard let self, let session else { return }
                 guard self.syncManager.config.isConnected,
@@ -2387,7 +2424,7 @@ final class MacWorkspaceWindowController: NSWindowController,
                         pdfURL: targetURL,
                         relativePath: rel,
                         delaySeconds: 1.6,
-                        localDocProvider: { [weak session] in session?.inkDoc ?? snapshot },
+                        localDocProvider: { [weak session] in session?.inkDoc ?? docToSave },
                         onMerged: { [weak self, weak session] merged in
                             guard let self, let session else { return }
                             self.applyLoadedOrRemoteInkDoc(merged, to: session)
