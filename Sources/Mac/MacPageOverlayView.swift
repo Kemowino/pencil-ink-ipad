@@ -8,6 +8,7 @@ private final class MacCommittedInkView: NSView {
     let pageSize: CGSize
     var strokes: [InkStroke] = []
     var textBoxes: [InkTextBox] = []
+    var tapes: [StudyTapeItem] = []
     var hiddenTextBoxID: String? = nil
 
     override var isFlipped: Bool { true }
@@ -32,7 +33,7 @@ private final class MacCommittedInkView: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     override func draw(_ dirtyRect: NSRect) {
-        guard !strokes.isEmpty || !textBoxes.isEmpty else { return }
+        guard !strokes.isEmpty || !textBoxes.isEmpty || !tapes.isEmpty else { return }
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         guard pageSize.width > 1, pageSize.height > 1, bounds.width > 1, bounds.height > 1 else { return }
 
@@ -55,6 +56,9 @@ private final class MacCommittedInkView: NSView {
         }
         if !textBoxes.isEmpty {
             MacPageOverlayView.drawTextBoxes(textBoxes, in: ctx, clipRect: pageClip, hiddenID: hiddenTextBoxID)
+        }
+        if !tapes.isEmpty {
+            StudyToolsEngine.drawTapes(tapes, in: ctx, clipRect: pageClip)
         }
 
         ctx.restoreGState()
@@ -213,12 +217,13 @@ final class MacPageOverlayView: NSView {
         return cv
     }
 
-    func setContent(strokes: [InkStroke], textBoxes: [InkTextBox], hiddenTextBoxID: String? = nil, dirtyPageRect: CGRect? = nil) {
-        let nowEmpty = strokes.isEmpty && textBoxes.isEmpty
+    func setContent(strokes: [InkStroke], textBoxes: [InkTextBox], tapes: [StudyTapeItem] = [], hiddenTextBoxID: String? = nil, dirtyPageRect: CGRect? = nil) {
+        let nowEmpty = strokes.isEmpty && textBoxes.isEmpty && tapes.isEmpty
         if nowEmpty {
             if let cv = committedView {
                 cv.strokes = []
                 cv.textBoxes = []
+                cv.tapes = []
                 cv.hiddenTextBoxID = nil
                 cv.isHidden = true
             }
@@ -231,11 +236,13 @@ final class MacPageOverlayView: NSView {
             && cv.hiddenTextBoxID == hiddenTextBoxID
             && cv.strokes == strokes
             && cv.textBoxes == textBoxes
+            && cv.tapes == tapes
         if unchanged { return }
 
         let wasHidden = cv.isHidden
         cv.strokes = strokes
         cv.textBoxes = textBoxes
+        cv.tapes = tapes
         cv.hiddenTextBoxID = hiddenTextBoxID
         setVisibleInkCounted(true)
         if wasHidden {
@@ -340,6 +347,28 @@ final class MacPageOverlayView: NSView {
             lsl.opacity = 1.0
             lsl.path = pageRibbon.copy(using: &xform) ?? pageRibbon
         }
+        CATransaction.commit()
+    }
+
+    func updateLiveTapeRect(_ pageRect: CGRect?, colorHex: String) {
+        guard let r = pageRect, r.width > 2, r.height > 2 else {
+            clearLiveHighlight()
+            return
+        }
+        let lsl = ensureLiveShapeLayer()
+        let sx = bounds.width / max(1.0, slot.size.width)
+        let sy = bounds.height / max(1.0, slot.size.height)
+        let viewRect = CGRect(x: r.minX * sx, y: r.minY * sy, width: r.width * sx, height: r.height * sy)
+        let col = NSColor.cached(hex: colorHex)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        lsl.frame = bounds
+        lsl.isHidden = false
+        lsl.fillColor = col.withAlphaComponent(0.75).cgColor
+        lsl.strokeColor = NSColor.black.withAlphaComponent(0.35).cgColor
+        lsl.lineWidth = 1.0
+        lsl.opacity = 1.0
+        lsl.path = CGPath(roundedRect: viewRect, cornerWidth: 3.5, cornerHeight: 3.5, transform: nil)
         CATransaction.commit()
     }
 

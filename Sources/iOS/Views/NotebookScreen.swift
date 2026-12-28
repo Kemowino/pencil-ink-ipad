@@ -6,6 +6,8 @@ private enum ToolPopoverKind: Equatable, Identifiable {
     case eraser
     case text
     case laser
+    case tape
+    case layers
     case sync
     case editColor(tool: DrawingTool, index: Int)
     case addColor(tool: DrawingTool)
@@ -18,6 +20,8 @@ private enum ToolPopoverKind: Equatable, Identifiable {
         case .eraser: return "eraser"
         case .text: return "text"
         case .laser: return "laser"
+        case .tape: return "tape"
+        case .layers: return "layers"
         case .sync: return "sync"
         case .editColor(let t, let i): return "editColor-\(t.rawValue)-\(i)"
         case .addColor(let t): return "addColor-\(t.rawValue)"
@@ -158,6 +162,14 @@ struct NotebookScreen: View {
                             .fill(hairlineColor)
                             .frame(height: 0.5)
                     }
+
+                    // Collapsible Pinned Reference Pages Strip (visible ONLY when >= 1 page is pinned!)
+                    PinnedPagesStrip(
+                        hud: toolState.hud,
+                        secondaryBarBg: secondaryBarBg,
+                        hairlineColor: hairlineColor,
+                        controllerBox: controllerBox
+                    )
                 }
             }
             .zIndex(20)
@@ -564,7 +576,68 @@ struct NotebookScreen: View {
                     Button {
                         controllerBox.vc?.resetZoom()
                     } label: {
-                        Label("Fit Page to Width", systemImage: "arrow.up.left.and.arrow.down.right")
+                        Label("Fit to Width", systemImage: "arrow.left.and.right.square")
+                    }
+
+                    Divider()
+
+                    Button {
+                        controllerBox.vc?.presentQuickLayersAlert()
+                        Haptics.selection()
+                    } label: {
+                        Label("Layers…", systemImage: "square.3.layers.3d")
+                    }
+
+                    Button {
+                        controllerBox.vc?.toggleExtendedMarginOnCurrentPage()
+                        Haptics.selection()
+                    } label: {
+                        Label("Extend Right Margin (+40%)", systemImage: "sidebar.right")
+                    }
+
+                    Button {
+                        controllerBox.vc?.togglePinForCurrentPage()
+                        Haptics.selection()
+                    } label: {
+                        Label("Pin / Unpin Page", systemImage: "pin")
+                    }
+
+                    Menu {
+                        ForEach(Array(settings.quickPresets.enumerated()), id: \.element.id) { idx, pr in
+                            Button {
+                                let t = settings.applyPreset(pr)
+                                selectTool(t)
+                                Haptics.selection()
+                            } label: {
+                                Label(pr.name, systemImage: pr.tool == "highlighter" ? "highlighter" : "pencil.tip")
+                            }
+                        }
+                        Divider()
+                        ForEach(0..<min(4, settings.quickPresets.count), id: \.self) { idx in
+                            Button {
+                                settings.saveCurrentToolToPreset(at: idx, activeTool: toolState.tool)
+                                Haptics.light()
+                            } label: {
+                                Label("Save Current Tool to Slot \(idx + 1)", systemImage: "square.and.arrow.down")
+                            }
+                        }
+                    } label: {
+                        Label("Quick Presets", systemImage: "slider.horizontal.3")
+                    }
+
+                    Menu {
+                        Button {
+                            controllerBox.vc?.revealAllTapeOnCurrentPage()
+                        } label: {
+                            Label("Reveal All Study Tape", systemImage: "eye")
+                        }
+                        Button {
+                            controllerBox.vc?.coverAllTapeOnCurrentPage()
+                        } label: {
+                            Label("Cover All Study Tape", systemImage: "eye.slash")
+                        }
+                    } label: {
+                        Label("Study Tape", systemImage: "rectangle.fill.on.rectangle.fill")
                     }
 
                     Divider()
@@ -753,9 +826,28 @@ struct NotebookScreen: View {
                 else { selectTool(.laser) }
             }
             .popover(isPresented: Binding(
-                get: { activePopover == .laser },
+            get: { activePopover == .laser },
+            set: { if !$0 { activePopover = nil } }
+        )) { laserSettingsPopover }
+
+        case .tape:
+            toolSlotButton(active: toolState.tool == .tape, accent: .orange) {
+                Image(systemName: "rectangle.fill.on.rectangle.fill")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundColor(toolState.tool == .tape ? .orange : .primary.opacity(0.78))
+                    .frame(width: toolIconCanvas, height: toolIconCanvas)
+            } action: {
+                selectTool(.tape)
+            }
+            .popover(isPresented: Binding(
+                get: { activePopover == .layers },
                 set: { if !$0 { activePopover = nil } }
-            )) { laserSettingsPopover }
+            )) {
+                LayersPopoverView(
+                    toolState: toolState,
+                    controllerBox: controllerBox
+                )
+            }
         }
     }
 
@@ -840,6 +932,25 @@ struct NotebookScreen: View {
                 }
                 .pickerStyle(.segmented)
                 .frame(width: 112)
+            }
+
+        case .tape:
+            HStack(spacing: 8) {
+                ForEach(Array(settings.tapeColors.enumerated()), id: \.offset) { idx, hex in
+                    colorSwatch(hex: hex, selected: settings.tapeColorIndex == idx) {
+                        settings.tapeColorIndex = idx
+                        Haptics.selection()
+                    }
+                }
+                Rectangle().fill(hairlineColor).frame(width: 1, height: 20)
+                Button("Reveal") { controllerBox.vc?.revealAllTapeOnCurrentPage() }
+                    .font(.system(size: 12, weight: .semibold))
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                Button("Cover") { controllerBox.vc?.coverAllTapeOnCurrentPage() }
+                    .font(.system(size: 12, weight: .semibold))
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
             }
         }
     }
@@ -941,6 +1052,25 @@ struct NotebookScreen: View {
                         .frame(width: 34, height: 26)
                         .background(palette.laserTrail ? Color.red : Color.primary.opacity(0.08))
                         .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+
+        case .tape:
+            VStack(spacing: 6) {
+                ForEach(Array(settings.tapeColors.enumerated()), id: \.offset) { idx, hex in
+                    colorSwatch(hex: hex, selected: settings.tapeColorIndex == idx) {
+                        settings.tapeColorIndex = idx
+                        Haptics.selection()
+                    }
+                }
+                Rectangle().fill(hairlineColor).frame(width: 24, height: 1)
+                Button { controllerBox.vc?.revealAllTapeOnCurrentPage() } label: {
+                    Image(systemName: "eye").font(.system(size: 13))
+                }
+                .buttonStyle(.plain)
+                Button { controllerBox.vc?.coverAllTapeOnCurrentPage() } label: {
+                    Image(systemName: "eye.slash").font(.system(size: 13))
                 }
                 .buttonStyle(.plain)
             }
@@ -2111,5 +2241,116 @@ private struct AutoHidingSideToolRail<Content: View>: View {
                 .animation(.easeOut(duration: 0.22), value: hidden)
             if isLeading { Spacer(minLength: 0) }
         }
+    }
+}
+
+/// Strictly opaque collapsible reference bar shown ONLY when >= 1 page is pinned inside the current book.
+private struct PinnedPagesStrip: View {
+    @ObservedObject var hud: NotebookHUDState
+    let secondaryBarBg: Color
+    let hairlineColor: Color
+    let controllerBox: PDFNotebookRepresentable.ControllerBox
+
+    var body: some View {
+        if !hud.pinnedPages.isEmpty {
+            VStack(spacing: 0) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        HStack(spacing: 3) {
+                            Image(systemName: "pin.fill")
+                                .font(.system(size: 9.5, weight: .bold))
+                            Text("PINNED")
+                                .font(.system(size: 9.5, weight: .bold))
+                        }
+                        .foregroundColor(.secondary)
+
+                        ForEach(hud.pinnedPages, id: \.key) { item in
+                            Button {
+                                controllerBox.vc?.jumpToPage(item.index + 1, animated: true)
+                                Haptics.selection()
+                            } label: {
+                                Text(item.title.isEmpty ? "P.\(item.index + 1)" : "P.\(item.index + 1) \(item.title.prefix(16))")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundColor(.primary)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 3)
+                                    .background(Color.accentColor.opacity(0.14))
+                                    .clipShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 4)
+                }
+                .background(secondaryBarBg)
+
+                Rectangle()
+                    .fill(hairlineColor)
+                    .frame(height: 0.5)
+            }
+        }
+    }
+}
+
+private struct LayersPopoverView: View {
+    @ObservedObject var toolState: NotebookToolState
+    let controllerBox: PDFNotebookRepresentable.ControllerBox
+    @State private var newLayerName: String = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Annotation Layers").font(.headline)
+            if toolState.layersSnapshot.isEmpty {
+                Text("Single default layer active.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            } else {
+                ForEach(toolState.layersSnapshot) { ly in
+                    HStack(spacing: 8) {
+                        Button {
+                            controllerBox.vc?.toggleLayerVisibility(id: ly.id)
+                        } label: {
+                            Image(systemName: ly.visible ? "eye.fill" : "eye.slash")
+                                .foregroundColor(ly.visible ? .accentColor : .secondary)
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            controllerBox.vc?.setActiveLayer(id: ly.id)
+                        } label: {
+                            Text(ly.name)
+                                .font(.subheadline.weight(toolState.activeLayerID == ly.id ? .bold : .regular))
+                                .foregroundColor(.primary)
+                        }
+                        .buttonStyle(.plain)
+
+                        Spacer()
+
+                        if toolState.layersSnapshot.count > 1 {
+                            Button(role: .destructive) {
+                                controllerBox.vc?.deleteLayer(id: ly.id, moveContents: true)
+                            } label: {
+                                Image(systemName: "trash").font(.caption)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+            Divider()
+            HStack(spacing: 6) {
+                TextField("New layer name", text: $newLayerName)
+                    .textFieldStyle(.roundedBorder)
+                Button("Add") {
+                    controllerBox.vc?.addLayer(name: newLayerName)
+                    newLayerName = ""
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+        }
+        .padding(14)
+        .frame(width: 260)
     }
 }

@@ -806,12 +806,25 @@ final class MacProgressivePDFRenderer {
                 sharedCGDoc = Self.openCGPDFDocument(url: url, mappedData: curMapped)
             }
             if let cgPage = sharedCGDoc?.page(at: pdfN) {
-                Self.drawPDFPageEdgeToEdge(cgPage, in: ctx, pixelW: pixelW, pixelH: pixelH)
+                if slot.hasExtendedMargin {
+                    let origPixelW = max(1, Int((slot.originalWidth * sx).rounded()))
+                    Self.drawPDFPageEdgeToEdge(cgPage, in: ctx, pixelW: origPixelW, pixelH: pixelH)
+                    ctx.saveGState()
+                    ctx.translateBy(x: 0, y: CGFloat(pixelH))
+                    ctx.scaleBy(x: sx, y: -sy)
+                    StudyToolsEngine.drawExtendedMargin(slot: slot, in: ctx)
+                    ctx.restoreGState()
+                } else {
+                    Self.drawPDFPageEdgeToEdge(cgPage, in: ctx, pixelW: pixelW, pixelH: pixelH)
+                }
             }
         } else {
             ctx.translateBy(x: 0, y: CGFloat(pixelH))
             ctx.scaleBy(x: sx, y: -sy)
-            slot.template.draw(in: ctx, size: slot.size)
+            slot.template.draw(in: ctx, size: CGSize(width: slot.originalWidth, height: slot.size.height))
+            if slot.hasExtendedMargin {
+                StudyToolsEngine.drawExtendedMargin(slot: slot, in: ctx)
+            }
         }
 
         if !isHoboSpread && paperMode == .sepia {
@@ -931,20 +944,31 @@ final class MacProgressivePDFRenderer {
                         self.sharedCGDoc = Self.openCGPDFDocument(url: url, mappedData: curMapped)
                     }
                     if let cgPage = self.sharedCGDoc?.page(at: pdfN) {
-                        let fullW = slot.size.width * sx
+                        let pdfFullW = (slot.hasExtendedMargin ? slot.originalWidth : slot.size.width) * sx
                         let fullH = slot.size.height * sy
                         let offsetX = -cropRectInPagePts.minX * sx
                         let offsetY = -(slot.size.height - cropRectInPagePts.maxY) * sy
                         ctx.saveGState()
                         ctx.translateBy(x: offsetX, y: offsetY)
-                        Self.drawPDFPageEdgeToEdge(cgPage, in: ctx, pixelW: max(1, Int(fullW.rounded())), pixelH: max(1, Int(fullH.rounded())))
+                        Self.drawPDFPageEdgeToEdge(cgPage, in: ctx, pixelW: max(1, Int(pdfFullW.rounded())), pixelH: max(1, Int(fullH.rounded())))
                         ctx.restoreGState()
+                        if slot.hasExtendedMargin {
+                            ctx.saveGState()
+                            ctx.translateBy(x: 0, y: CGFloat(ph))
+                            ctx.scaleBy(x: sx, y: -sy)
+                            ctx.translateBy(x: -cropRectInPagePts.minX, y: -cropRectInPagePts.minY)
+                            StudyToolsEngine.drawExtendedMargin(slot: slot, in: ctx)
+                            ctx.restoreGState()
+                        }
                     }
                 } else {
                     ctx.translateBy(x: 0, y: CGFloat(ph))
                     ctx.scaleBy(x: sx, y: -sy)
                     ctx.translateBy(x: -cropRectInPagePts.minX, y: -cropRectInPagePts.minY)
-                    slot.template.draw(in: ctx, size: slot.size)
+                    slot.template.draw(in: ctx, size: CGSize(width: slot.originalWidth, height: slot.size.height))
+                    if slot.hasExtendedMargin {
+                        StudyToolsEngine.drawExtendedMargin(slot: slot, in: ctx)
+                    }
                 }
 
                 if !isHoboSpread && paperMode == .sepia {

@@ -175,12 +175,13 @@ final class MacPerformanceEfficiencyTests: XCTestCase {
 
     @MainActor
     func testMacFiveToolModesPreferencesAndPowerCooldowns() {
-        XCTAssertEqual(MacToolMode.allCases.count, 5, "macOS toolbar must expose Read, Pen, Highlight, Eraser, Text")
+        XCTAssertEqual(MacToolMode.allCases.count, 6, "macOS toolbar must expose Read, Pen, Highlight, Eraser, Text, Study Tape")
         XCTAssertEqual(MacToolMode.read.rawValue, 0)
         XCTAssertEqual(MacToolMode.pen.rawValue, 1)
         XCTAssertEqual(MacToolMode.highlighter.rawValue, 2)
         XCTAssertEqual(MacToolMode.eraser.rawValue, 3)
         XCTAssertEqual(MacToolMode.textBox.rawValue, 4)
+        XCTAssertEqual(MacToolMode.studyTape.rawValue, 5)
 
         let p = MacPreferences.shared
         XCTAssertFalse(p.activePenColorHex.isEmpty)
@@ -188,6 +189,8 @@ final class MacPerformanceEfficiencyTests: XCTestCase {
         XCTAssertGreaterThan(p.activeEraserRadius, 2.0)
         XCTAssertFalse(p.activeHlColorHex.isEmpty)
         XCTAssertFalse(p.activeTextColorHex.isEmpty)
+        XCTAssertFalse(p.activeTapeColorHex.isEmpty)
+        XCTAssertFalse(p.quickPresets.isEmpty)
 
         // Verify PowerGovernor adaptive coldDecodeCooldownMs scales monotonically under thermal/LPM pressure
         let nom = PowerGovernor.computeBudget(thermal: .nominal, lowPower: false)

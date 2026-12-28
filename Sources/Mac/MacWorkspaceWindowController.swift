@@ -18,6 +18,7 @@ private extension NSToolbarItem.Identifier {
 enum MacWorkspaceUndoAction {
     case strokes(entries: [(pageKey: String, added: [InkStroke], removed: [InkStroke])])
     case texts(pageKey: String, added: [InkTextBox], removed: [InkTextBox])
+    case tapes(pageKey: String, added: [StudyTapeItem], removed: [StudyTapeItem])
 }
 
 /// Lightweight per-tab state retained in memory while a background tab's `IOSurface` buffers are hibernated (0 MB VRAM, 0% CPU).
@@ -294,7 +295,15 @@ final class MacWorkspaceWindowController: NSWindowController,
     private let sidebarVC = MacSidebarViewController()
     private let hobonichiRibbonBar = MacHobonichiRibbonBar()
     private var hobonichiRibbonHeightConstraint: NSLayoutConstraint?
+    private let pinnedPagesBar = NSView()
+    private let pinnedPagesStack = NSStackView()
+    private var pinnedPagesHeightConstraint: NSLayoutConstraint?
     private var lastNonNotesPageIndex: Int = 0
+    private var activeLayerID: String = StudyToolsEngine.defaultLayerID
+    private var activeTapeStartPt: CGPoint? = nil
+    private var activeTapeCurrentPt: CGPoint? = nil
+    private weak var activeTapeOverlay: MacPageOverlayView? = nil
+    private var activeTapePageIndex: Int? = nil
     private let optionsBar = MacToolOptionsBar()
     private var optionsBarHeightConstraint: NSLayoutConstraint?
     private var isTabStripAutoHidden: Bool = false
@@ -511,6 +520,16 @@ final class MacWorkspaceWindowController: NSWindowController,
         hobonichiRibbonBar.onExpandWeeks = { [weak self] count in self?.expandHobonichiWeeks(count) }
         hobonichiRibbonBar.onAddBackNotes = { [weak self] in self?.addHobonichiBackNotes() }
 
+        pinnedPagesBar.translatesAutoresizingMaskIntoConstraints = false
+        pinnedPagesBar.wantsLayer = true
+        pinnedPagesBar.layer?.backgroundColor = DesignTokens.nsChromeSecondary.cgColor
+        pinnedPagesBar.isHidden = true
+        pinnedPagesStack.orientation = .horizontal
+        pinnedPagesStack.spacing = 6
+        pinnedPagesStack.alignment = .centerY
+        pinnedPagesStack.translatesAutoresizingMaskIntoConstraints = false
+        pinnedPagesBar.addSubview(pinnedPagesStack)
+
         optionsBar.translatesAutoresizingMaskIntoConstraints = false
         optionsBar.isHidden = true
         optionsBar.alphaValue = 0.0
@@ -518,17 +537,33 @@ final class MacWorkspaceWindowController: NSWindowController,
         optionsBar.onDuplicateTextBox = { [weak self] in self?.duplicateActiveTextBox() }
         optionsBar.onDeleteTextBox = { [weak self] in self?.deleteActiveTextBox() }
         optionsBar.onCommitTextBox = { [weak self] in self?.commitActiveTextBox() }
+        optionsBar.onApplyPreset = { [weak self] preset in
+            guard let self else { return }
+            let nextMode = MacPreferences.shared.applyPreset(preset)
+            self.setToolMode(nextMode)
+        }
+        optionsBar.onSavePreset = { [weak self] idx in
+            guard let self else { return }
+            MacPreferences.shared.saveCurrentToolToPreset(at: idx, mode: self.canvasView.toolMode)
+            self.optionsBar.syncFromPreferences()
+        }
+        optionsBar.onOpenLayers = { [weak self] in self?.presentLayersMenu() }
+        optionsBar.onRevealAllTape = { [weak self] in self?.setAllTapeOnCurrentPage(revealed: true) }
+        optionsBar.onCoverAllTape = { [weak self] in self?.setAllTapeOnCurrentPage(revealed: false) }
 
         canvasView.translatesAutoresizingMaskIntoConstraints = false
         canvasView.topChromeInset = 38
         canvasView.canvasDelegate = self
         canvasHostView.addSubview(canvasView)
-        // Ensure ribbon & optionsBar render above canvasView (below the 38pt tab strip)
+        // Ensure ribbon, pinned bar & optionsBar render above canvasView (below the 38pt tab strip)
         canvasHostView.addSubview(hobonichiRibbonBar)
+        canvasHostView.addSubview(pinnedPagesBar)
         canvasHostView.addSubview(optionsBar)
 
         let ribbonH = hobonichiRibbonBar.heightAnchor.constraint(equalToConstant: 0)
         hobonichiRibbonHeightConstraint = ribbonH
+        let pinH = pinnedPagesBar.heightAnchor.constraint(equalToConstant: 0)
+        pinnedPagesHeightConstraint = pinH
         let barH = optionsBar.heightAnchor.constraint(equalToConstant: 0)
         optionsBarHeightConstraint = barH
 
@@ -543,7 +578,16 @@ final class MacWorkspaceWindowController: NSWindowController,
             hobonichiRibbonBar.trailingAnchor.constraint(equalTo: canvasHostView.trailingAnchor),
             ribbonH,
 
-            optionsBar.topAnchor.constraint(equalTo: hobonichiRibbonBar.bottomAnchor),
+            pinnedPagesBar.topAnchor.constraint(equalTo: hobonichiRibbonBar.bottomAnchor),
+            pinnedPagesBar.leadingAnchor.constraint(equalTo: canvasHostView.leadingAnchor),
+            pinnedPagesBar.trailingAnchor.constraint(equalTo: canvasHostView.trailingAnchor),
+            pinH,
+
+            pinnedPagesStack.leadingAnchor.constraint(equalTo: pinnedPagesBar.leadingAnchor, constant: 12),
+            pinnedPagesStack.trailingAnchor.constraint(lessThanOrEqualTo: pinnedPagesBar.trailingAnchor, constant: -12),
+            pinnedPagesStack.centerYAnchor.constraint(equalTo: pinnedPagesBar.centerYAnchor),
+
+            optionsBar.topAnchor.constraint(equalTo: pinnedPagesBar.bottomAnchor),
             optionsBar.leadingAnchor.constraint(equalTo: canvasHostView.leadingAnchor),
             optionsBar.trailingAnchor.constraint(equalTo: canvasHostView.trailingAnchor),
             barH
@@ -1099,20 +1143,85 @@ final class MacWorkspaceWindowController: NSWindowController,
             bookmarkButton.contentTintColor = nil
             hobonichiRibbonBar.isHidden = true
             hobonichiRibbonHeightConstraint?.constant = 0
+            pinnedPagesBar.isHidden = true
+            pinnedPagesHeightConstraint?.constant = 0
             canvasView.topChromeInset = 38
         }
     }
 
+    private func updatePinnedPagesBar() {
+        for v in pinnedPagesStack.arrangedSubviews {
+            pinnedPagesStack.removeArrangedSubview(v)
+            v.removeFromSuperview()
+        }
+        guard let session = activeReaderSession, let res = session.virtualResult else {
+            pinnedPagesBar.isHidden = true
+            pinnedPagesHeightConstraint?.constant = 0
+            return
+        }
+        let pinned = res.slots.enumerated().filter { session.inkDoc.isPinned($0.element.key) }
+        guard !pinned.isEmpty else {
+            pinnedPagesBar.isHidden = true
+            pinnedPagesHeightConstraint?.constant = 0
+            let hoboH: CGFloat = res.isHobonichi ? 32 : 0
+            canvasView.topChromeInset = 38 + hoboH
+            return
+        }
+        let lbl = NSTextField(labelWithString: "PINNED:")
+        lbl.font = NSFont.systemFont(ofSize: 9.5, weight: .bold)
+        lbl.textColor = .secondaryLabelColor
+        pinnedPagesStack.addArrangedSubview(lbl)
+        for (idx, slot) in pinned.prefix(8) {
+            let meta = DocumentNoteSearch.getPageTitleAndTag(for: slot, in: session.inkDoc)
+            let title = meta.title.isEmpty ? "P.\(idx + 1)" : "P.\(idx + 1) \(meta.title.prefix(16))"
+            let btn = NSButton(title: title, target: self, action: #selector(pinnedPageChipClicked(_:)))
+            btn.tag = idx
+            btn.bezelStyle = .rounded
+            btn.controlSize = .mini
+            pinnedPagesStack.addArrangedSubview(btn)
+        }
+        pinnedPagesBar.isHidden = false
+        pinnedPagesHeightConstraint?.constant = 26
+        let hoboH: CGFloat = res.isHobonichi ? 32 : 0
+        canvasView.topChromeInset = 38 + hoboH + 26
+    }
+
+    @objc private func pinnedPageChipClicked(_ sender: NSButton) {
+        canvasView.goToPage(at: sender.tag, triggerSettle: true)
+        updatePageIndicatorAndBookmarkUI()
+    }
+
+    private func currentAnnotatedItems(for session: MacTabSession) -> [MacBookmarkItem] {
+        guard let res = session.virtualResult else { return [] }
+        let keys = session.inkDoc.annotatedPageKeys(slots: res.slots)
+        var out: [MacBookmarkItem] = []
+        for (idx, slot) in res.slots.enumerated() where keys.contains(slot.key) {
+            let meta = DocumentNoteSearch.getPageTitleAndTag(for: slot, in: session.inkDoc)
+            let base = res.isHobonichi ? HobonichiEngine.slotLabel(for: slot, doc: session.inkDoc) : "Page \(idx + 1)"
+            let label = meta.title.isEmpty ? base : meta.title
+            out.append(MacBookmarkItem(key: slot.key, pageIndex: idx, label: label, tag: meta.tag))
+        }
+        return out
+    }
+
+    private func currentNewAnnotationLayerID(in doc: InkDocument) -> String? {
+        guard !doc.layers.isEmpty else { return nil }
+        if activeLayerID == StudyToolsEngine.defaultLayerID { return nil }
+        if doc.layers.contains(where: { $0.id == activeLayerID }) { return activeLayerID }
+        return nil
+    }
+
     private func updateHobonichiRibbonState() {
+        let pinH: CGFloat = pinnedPagesBar.isHidden ? 0 : 26
         guard let session = activeReaderSession, let res = session.virtualResult, res.isHobonichi else {
             hobonichiRibbonBar.isHidden = true
             hobonichiRibbonHeightConstraint?.constant = 0
-            canvasView.topChromeInset = 38
+            canvasView.topChromeInset = 38 + pinH
             return
         }
         hobonichiRibbonBar.isHidden = false
         hobonichiRibbonHeightConstraint?.constant = 32
-        canvasView.topChromeInset = 70
+        canvasView.topChromeInset = 70 + pinH
         let idx = max(0, min(res.slots.count - 1, canvasView.currentPageIndex))
         let slot = res.slots[idx]
         let kind = HobonichiEngine.slotKind(for: slot, isHobo: true)
@@ -1237,6 +1346,8 @@ final class MacWorkspaceWindowController: NSWindowController,
         )
         lastDisplayedPage = -1
         updateHobonichiRibbonState()
+        updatePinnedPagesBar()
+        sidebarVC.updateAnnotated(currentAnnotatedItems(for: session))
         updatePageIndicatorAndBookmarkUI()
         window?.makeFirstResponder(canvasView)
     }
@@ -1332,15 +1443,22 @@ final class MacWorkspaceWindowController: NSWindowController,
         guard let doc = activeReaderSession?.inkDoc else { return false }
         if let s = doc.pages[key], !s.isEmpty { return true }
         if let t = doc.texts[key], !t.isEmpty { return true }
+        if let tp = doc.tapes[key], !tp.isEmpty { return true }
         return activeTextEditor?.pageKey == key
     }
 
     func zeroCanvas(_ view: MacZeroScrollCanvasView, strokesForPageKey key: String) -> [InkStroke] {
-        activeReaderSession?.inkDoc.pages[key] ?? []
+        guard let doc = activeReaderSession?.inkDoc else { return [] }
+        return StudyToolsEngine.visibleStrokes(forPageKey: key, in: doc)
     }
 
     func zeroCanvas(_ view: MacZeroScrollCanvasView, textBoxesForPageKey key: String) -> [InkTextBox] {
-        activeReaderSession?.inkDoc.texts[key] ?? []
+        guard let doc = activeReaderSession?.inkDoc else { return [] }
+        return StudyToolsEngine.visibleTextBoxes(forPageKey: key, in: doc)
+    }
+
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, tapesForPageKey key: String) -> [StudyTapeItem] {
+        activeReaderSession?.inkDoc.tapes[key] ?? []
     }
 
     func zeroCanvas(_ view: MacZeroScrollCanvasView, activeHiddenTextBoxIDForPageKey key: String) -> String? {
@@ -1415,7 +1533,8 @@ final class MacWorkspaceWindowController: NSWindowController,
                 _bakedSmooth: false,
                 _smoothLevel: 0,
                 _sens: 1.0,
-                _smartShape: nil
+                _smartShape: nil,
+                layerId: currentNewAnnotationLayerID(in: session.inkDoc)
             )
             var list = session.inkDoc.pages[slot.key] ?? []
             list.append(stroke)
@@ -1553,7 +1672,8 @@ final class MacWorkspaceWindowController: NSWindowController,
             _bakedSmooth: !isStraight,
             _smoothLevel: isStraight ? 0 : 3,
             _sens: 1.0,
-            _smartShape: nil
+            _smartShape: nil,
+            layerId: currentNewAnnotationLayerID(in: session.inkDoc)
         )
         var list = session.inkDoc.pages[slot.key] ?? []
         list.append(stroke)
@@ -1709,10 +1829,246 @@ final class MacWorkspaceWindowController: NSWindowController,
         presentNamePageDialog(forPageIndex: pageIndex)
     }
 
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, didRequestAddTapeAt pagePoint: CGPoint, pageIndex: Int, overlay: MacPageOverlayView) {
+        guard let session = activeReaderSession, let res = session.virtualResult,
+              pageIndex >= 0, pageIndex < res.slots.count else { return }
+        let slot = res.slots[pageIndex]
+        let w = min(160.0, max(60.0, Double(slot.size.width) * 0.25))
+        let h = 24.0
+        let x = max(6.0, min(Double(slot.size.width) - w - 6.0, Double(pagePoint.x) - w * 0.5))
+        let y = max(6.0, min(Double(slot.size.height) - h - 6.0, Double(pagePoint.y) - h * 0.5))
+        let item = StudyTapeItem(x: x, y: y, w: w, h: h, color: MacPreferences.shared.activeTapeColorHex)
+        commitNewTape(item, for: slot, on: session, overlay: overlay)
+    }
+
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, didRequestRevealAllTapeAt pageIndex: Int) {
+        setAllTape(revealed: true, pageIndex: pageIndex)
+    }
+
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, didRequestCoverAllTapeAt pageIndex: Int) {
+        setAllTape(revealed: false, pageIndex: pageIndex)
+    }
+
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, didRequestToggleExtendedMarginAt pageIndex: Int) {
+        toggleExtendedMargin(pageIndex: pageIndex)
+    }
+
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, didRequestTogglePinAt pageIndex: Int) {
+        togglePinPage(pageIndex: pageIndex)
+    }
+
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, didBeginTapeAt pagePoint: CGPoint, pageIndex: Int, overlay: MacPageOverlayView) {
+        activeTapeStartPt = pagePoint
+        activeTapeCurrentPt = pagePoint
+        activeTapeOverlay = overlay
+        activeTapePageIndex = pageIndex
+        overlay.updateLiveTapeRect(CGRect(origin: pagePoint, size: .zero), colorHex: MacPreferences.shared.activeTapeColorHex)
+    }
+
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, didDragTapeTo pagePoint: CGPoint, pageIndex: Int) {
+        guard let start = activeTapeStartPt, let ov = activeTapeOverlay, activeTapePageIndex == pageIndex else { return }
+        activeTapeCurrentPt = pagePoint
+        let r = CGRect(
+            x: min(start.x, pagePoint.x),
+            y: min(start.y, pagePoint.y),
+            width: abs(pagePoint.x - start.x),
+            height: abs(pagePoint.y - start.y)
+        )
+        ov.updateLiveTapeRect(r, colorHex: MacPreferences.shared.activeTapeColorHex)
+    }
+
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, didEndTapeOn pageIndex: Int) {
+        defer {
+            activeTapeOverlay?.clearLiveHighlight()
+            activeTapeStartPt = nil
+            activeTapeCurrentPt = nil
+            activeTapeOverlay = nil
+            activeTapePageIndex = nil
+        }
+        guard let session = activeReaderSession, let res = session.virtualResult,
+              pageIndex >= 0, pageIndex < res.slots.count,
+              let start = activeTapeStartPt, let end = activeTapeCurrentPt,
+              let ov = activeTapeOverlay else { return }
+        let slot = res.slots[pageIndex]
+        let w = max(24.0, abs(Double(end.x - start.x)))
+        let h = max(14.0, abs(Double(end.y - start.y)))
+        let x = (abs(end.x - start.x) < 6) ? max(6.0, Double(start.x) - 40.0) : Double(min(start.x, end.x))
+        let y = (abs(end.y - start.y) < 6) ? max(6.0, Double(start.y) - 10.0) : Double(min(start.y, end.y))
+        let finalW = (abs(end.x - start.x) < 6) ? 100.0 : w
+        let finalH = (abs(end.y - start.y) < 6) ? 22.0 : h
+        let item = StudyTapeItem(x: x, y: y, w: finalW, h: finalH, color: MacPreferences.shared.activeTapeColorHex)
+        commitNewTape(item, for: slot, on: session, overlay: ov)
+    }
+
+    private func commitNewTape(_ item: StudyTapeItem, for slot: PageSlot, on session: MacTabSession, overlay: MacPageOverlayView) {
+        var list = session.inkDoc.tapes[slot.key] ?? []
+        list.append(item)
+        session.inkDoc.tapes[slot.key] = list
+        session.inkDoc.updated = max(session.inkDoc.updated, item.t)
+        pushUndo(.tapes(pageKey: slot.key, added: [item], removed: []), on: session)
+        overlay.setContent(
+            strokes: StudyToolsEngine.visibleStrokes(forPageKey: slot.key, in: session.inkDoc),
+            textBoxes: StudyToolsEngine.visibleTextBoxes(forPageKey: slot.key, in: session.inkDoc),
+            tapes: list,
+            dirtyPageRect: item.rect().insetBy(dx: -8, dy: -8)
+        )
+        sidebarVC.updateAnnotated(currentAnnotatedItems(for: session))
+        scheduleSave(for: session)
+    }
+
+    private func setAllTapeOnCurrentPage(revealed: Bool) {
+        setAllTape(revealed: revealed, pageIndex: canvasView.currentPageIndex)
+    }
+
+    private func setAllTape(revealed: Bool, pageIndex: Int) {
+        guard let session = activeReaderSession, let res = session.virtualResult,
+              pageIndex >= 0, pageIndex < res.slots.count else { return }
+        let slot = res.slots[pageIndex]
+        let prev = session.inkDoc.tapes[slot.key] ?? []
+        guard StudyToolsEngine.setAllTapeRevealed(revealed, onPageKey: slot.key, in: &session.inkDoc) > 0 else { return }
+        let next = session.inkDoc.tapes[slot.key] ?? []
+        pushUndo(.tapes(pageKey: slot.key, added: next, removed: prev), on: session)
+        canvasView.refreshOverlay(
+            forPageKey: slot.key,
+            strokes: StudyToolsEngine.visibleStrokes(forPageKey: slot.key, in: session.inkDoc),
+            textBoxes: StudyToolsEngine.visibleTextBoxes(forPageKey: slot.key, in: session.inkDoc),
+            tapes: next
+        )
+        scheduleSave(for: session)
+    }
+
+    private func toggleExtendedMargin(pageIndex: Int) {
+        guard let session = activeReaderSession, let res = session.virtualResult,
+              pageIndex >= 0, pageIndex < res.slots.count, let url = session.pdfURL else { return }
+        let slot = res.slots[pageIndex]
+        _ = StudyToolsEngine.toggleExtendedMargin(forPageKey: slot.key, in: &session.inkDoc)
+        var docCopy = session.inkDoc
+        if let rebuilt = MacVirtualPDFBuilder.build(from: url, inkDoc: &docCopy) {
+            session.inkDoc = docCopy
+            applyVirtualResult(rebuilt, to: session, preservePageIndex: pageIndex)
+            scheduleSave(for: session)
+        }
+    }
+
+    private func togglePinPage(pageIndex: Int) {
+        guard let session = activeReaderSession, let res = session.virtualResult,
+              pageIndex >= 0, pageIndex < res.slots.count else { return }
+        let slot = res.slots[pageIndex]
+        _ = StudyToolsEngine.togglePinnedPage(forPageKey: slot.key, in: &session.inkDoc)
+        updatePinnedPagesBar()
+        sidebarVC.updateAnnotated(currentAnnotatedItems(for: session))
+        scheduleSave(for: session)
+    }
+
+    private func presentLayersMenu() {
+        guard let session = activeReaderSession else { return }
+        _ = StudyToolsEngine.ensureDefaultLayerIfEmpty(in: &session.inkDoc)
+        let menu = NSMenu(title: "Annotation Layers")
+        let sorted = session.inkDoc.layers.sorted { $0.order < $1.order }
+        for ly in sorted {
+            let title = ly.id == activeLayerID ? "● \(ly.name) (Active)" : ly.name
+            let visItem = NSMenuItem(title: title, action: #selector(layerToggleVisibilityClicked(_:)), keyEquivalent: "")
+            visItem.representedObject = ly.id
+            visItem.state = ly.visible ? .on : .off
+            visItem.target = self
+            menu.addItem(visItem)
+
+            let actItem = NSMenuItem(title: "    Draw on \"\(ly.name)\"", action: #selector(layerSetActiveClicked(_:)), keyEquivalent: "")
+            actItem.representedObject = ly.id
+            actItem.state = (ly.id == activeLayerID) ? .on : .off
+            actItem.target = self
+            menu.addItem(actItem)
+        }
+        menu.addItem(.separator())
+        let addItem = NSMenuItem(title: "+ New Layer…", action: #selector(layerAddClicked), keyEquivalent: "")
+        addItem.target = self
+        menu.addItem(addItem)
+        if let active = sorted.first(where: { $0.id == activeLayerID }) {
+            let renItem = NSMenuItem(title: "Rename \"\(active.name)\"…", action: #selector(layerRenameClicked), keyEquivalent: "")
+            renItem.target = self
+            menu.addItem(renItem)
+            if sorted.count > 1 {
+                let delItem = NSMenuItem(title: "Delete \"\(active.name)\" (Keep Ink)", action: #selector(layerDeleteKeepClicked), keyEquivalent: "")
+                delItem.target = self
+                menu.addItem(delItem)
+            }
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: optionsBar.bounds.maxX - 80, y: 0), in: optionsBar)
+    }
+
+    @objc private func layerToggleVisibilityClicked(_ sender: NSMenuItem) {
+        guard let session = activeReaderSession, let id = sender.representedObject as? String else { return }
+        StudyToolsEngine.toggleLayerVisibility(id: id, in: &session.inkDoc)
+        canvasView.refreshAllMountedOverlays()
+        scheduleSave(for: session)
+    }
+
+    @objc private func layerSetActiveClicked(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        activeLayerID = id
+    }
+
+    @objc private func layerAddClicked() {
+        guard let session = activeReaderSession else { return }
+        let alert = NSAlert()
+        alert.messageText = "New Annotation Layer"
+        let tf = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        tf.placeholderString = "Layer name (e.g. Exam Prep)"
+        alert.accessoryView = tf
+        alert.addButton(withTitle: "Add")
+        alert.addButton(withTitle: "Cancel")
+        if alert.runModal() == .alertFirstButtonReturn {
+            let layer = StudyToolsEngine.addLayer(name: tf.stringValue, to: &session.inkDoc)
+            activeLayerID = layer.id
+            scheduleSave(for: session)
+        }
+    }
+
+    @objc private func layerRenameClicked() {
+        guard let session = activeReaderSession,
+              let cur = session.inkDoc.layers.first(where: { $0.id == activeLayerID }) else { return }
+        let alert = NSAlert()
+        alert.messageText = "Rename Layer"
+        let tf = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        tf.stringValue = cur.name
+        alert.accessoryView = tf
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+        if alert.runModal() == .alertFirstButtonReturn {
+            StudyToolsEngine.renameLayer(id: cur.id, to: tf.stringValue, in: &session.inkDoc)
+            scheduleSave(for: session)
+        }
+    }
+
+    @objc private func layerDeleteKeepClicked() {
+        guard let session = activeReaderSession else { return }
+        StudyToolsEngine.deleteLayer(id: activeLayerID, moveContentsToFallback: true, in: &session.inkDoc)
+        activeLayerID = session.inkDoc.layers.first?.id ?? StudyToolsEngine.defaultLayerID
+        canvasView.refreshAllMountedOverlays()
+        scheduleSave(for: session)
+    }
+
     func zeroCanvas(_ view: MacZeroScrollCanvasView, didSingleClickInReadModeAt pagePoint: CGPoint, pageIndex: Int, overlay: MacPageOverlayView) -> Bool {
         guard let session = activeReaderSession, let res = session.virtualResult,
               pageIndex >= 0, pageIndex < res.slots.count else { return false }
         let slot = res.slots[pageIndex]
+
+        // 0. Interactive Study Tape peek/cover toggle (topmost strip first!)
+        if let tapes = session.inkDoc.tapes[slot.key],
+           let hitIdx = StudyTapeItem.hitTest(at: pagePoint, in: tapes) {
+            let oldItem = tapes[hitIdx]
+            if let updated = StudyToolsEngine.toggleTapeReveal(id: oldItem.id, onPageKey: slot.key, in: &session.inkDoc) {
+                pushUndo(.tapes(pageKey: slot.key, added: [updated], removed: [oldItem]), on: session)
+                overlay.setContent(
+                    strokes: StudyToolsEngine.visibleStrokes(forPageKey: slot.key, in: session.inkDoc),
+                    textBoxes: StudyToolsEngine.visibleTextBoxes(forPageKey: slot.key, in: session.inkDoc),
+                    tapes: session.inkDoc.tapes[slot.key] ?? [],
+                    dirtyPageRect: oldItem.rect().insetBy(dx: -8, dy: -8)
+                )
+                scheduleSave(for: session)
+                return true
+            }
+        }
 
         // 1. Check clickable checkboxes inside any committed InkTextBox on this page
         if let boxes = session.inkDoc.texts[slot.key], !boxes.isEmpty {
@@ -2060,7 +2416,7 @@ final class MacWorkspaceWindowController: NSWindowController,
             if activeTextEditor != nil {
                 updateActiveTextBoxStyle()
             }
-        case .read:
+        case .read, .studyTape:
             break
         }
         optionsBar.syncFromPreferences()
@@ -2152,6 +2508,7 @@ final class MacWorkspaceWindowController: NSWindowController,
             case "highlight": setToolMode(.highlighter)
             case "eraser": setToolMode(.eraser)
             case "text": setToolMode(.textBox)
+            case "tape": setToolMode(.studyTape)
             default: break
             }
             window?.makeFirstResponder(canvasView)
@@ -2159,6 +2516,16 @@ final class MacWorkspaceWindowController: NSWindowController,
             syncNowAction()
         case .quickCapture:
             quickCaptureAction()
+        case .toggleExtendedMargin:
+            toggleExtendedMargin(pageIndex: canvasView.currentPageIndex)
+        case .revealAllTape:
+            setAllTapeOnCurrentPage(revealed: true)
+        case .coverAllTape:
+            setAllTapeOnCurrentPage(revealed: false)
+        case .togglePinPage:
+            togglePinPage(pageIndex: canvasView.currentPageIndex)
+        case .manageLayers:
+            presentLayersMenu()
         }
     }
 
@@ -2261,7 +2628,8 @@ final class MacWorkspaceWindowController: NSWindowController,
             _bakedSmooth: false,
             _smoothLevel: 0,
             _sens: 1.0,
-            _smartShape: nil
+            _smartShape: nil,
+            layerId: currentNewAnnotationLayerID(in: session.inkDoc)
         )
         var list = session.inkDoc.pages[slot.key] ?? []
         list.append(stroke)
@@ -2317,7 +2685,8 @@ final class MacWorkspaceWindowController: NSWindowController,
             fontName: prefs.textFont,
             bold: prefs.textBold,
             bgColor: prefs.textBgHex.isEmpty ? nil : prefs.textBgHex,
-            lineHeight: placement.lineHeight
+            lineHeight: placement.lineHeight,
+            layerId: activeReaderSession.flatMap { currentNewAnnotationLayerID(in: $0.inkDoc) }
         )
     }
 
@@ -2599,9 +2968,35 @@ final class MacWorkspaceWindowController: NSWindowController,
             else { session.inkDoc.texts[pageKey] = list }
             canvasView.refreshOverlay(
                 forPageKey: pageKey,
-                strokes: session.inkDoc.pages[pageKey] ?? [],
-                textBoxes: list
+                strokes: StudyToolsEngine.visibleStrokes(forPageKey: pageKey, in: session.inkDoc),
+                textBoxes: StudyToolsEngine.visibleTextBoxes(forPageKey: pageKey, in: session.inkDoc),
+                tapes: session.inkDoc.tapes[pageKey] ?? []
             )
+
+        case let .tapes(pageKey, added, removed):
+            let toRemove = isRedo ? removed : added
+            let toAdd = isRedo ? added : removed
+            var list = session.inkDoc.tapes[pageKey] ?? []
+            let remIDs = Set(toRemove.map { $0.id })
+            if !remIDs.isEmpty {
+                list.removeAll { remIDs.contains($0.id) }
+                for id in remIDs { session.inkDoc.deleted[id] = nowMs }
+            }
+            for tp in toAdd {
+                session.inkDoc.deleted.removeValue(forKey: tp.id)
+                list.removeAll { $0.id == tp.id }
+                list.append(tp)
+            }
+            list.sort { $0.t < $1.t }
+            if list.isEmpty { session.inkDoc.tapes.removeValue(forKey: pageKey) }
+            else { session.inkDoc.tapes[pageKey] = list }
+            canvasView.refreshOverlay(
+                forPageKey: pageKey,
+                strokes: StudyToolsEngine.visibleStrokes(forPageKey: pageKey, in: session.inkDoc),
+                textBoxes: StudyToolsEngine.visibleTextBoxes(forPageKey: pageKey, in: session.inkDoc),
+                tapes: list
+            )
+            sidebarVC.updateAnnotated(currentAnnotatedItems(for: session))
         }
     }
 
@@ -3256,28 +3651,32 @@ final class MacWorkspaceWindowController: NSWindowController,
             item.label = "Undo / Redo"
 
         case .toolMode:
-            modeSegment.segmentCount = 5
+            modeSegment.segmentCount = 6
             modeSegment.trackingMode = .selectOne
             modeSegment.setLabel("Read", forSegment: 0)
             modeSegment.setLabel("Pen", forSegment: 1)
             modeSegment.setLabel("Highlight", forSegment: 2)
             modeSegment.setLabel("Eraser", forSegment: 3)
             modeSegment.setLabel("Text", forSegment: 4)
+            modeSegment.setLabel("Tape", forSegment: 5)
             modeSegment.setImage(NSImage(systemSymbolName: "book", accessibilityDescription: "Read"), forSegment: 0)
             modeSegment.setImage(NSImage(systemSymbolName: "pencil.tip", accessibilityDescription: "Pen"), forSegment: 1)
             modeSegment.setImage(NSImage(systemSymbolName: "highlighter", accessibilityDescription: "Highlight"), forSegment: 2)
             modeSegment.setImage(NSImage(systemSymbolName: "eraser", accessibilityDescription: "Eraser"), forSegment: 3)
             modeSegment.setImage(NSImage(systemSymbolName: "textbox", accessibilityDescription: "Text"), forSegment: 4)
+            modeSegment.setImage(NSImage(systemSymbolName: "rectangle.fill.on.rectangle.fill", accessibilityDescription: "Study Tape"), forSegment: 5)
             modeSegment.setToolTip("Read Mode (⌥⌘R)", forSegment: 0)
             modeSegment.setToolTip("Pen Tool (⌥⌘P)", forSegment: 1)
             modeSegment.setToolTip("Highlighter (⌥⌘H)", forSegment: 2)
             modeSegment.setToolTip("Eraser (⌥⌘E)", forSegment: 3)
             modeSegment.setToolTip("Text Box (⌥⌘T)", forSegment: 4)
-            modeSegment.setWidth(58, forSegment: 0)
-            modeSegment.setWidth(56, forSegment: 1)
-            modeSegment.setWidth(76, forSegment: 2)
-            modeSegment.setWidth(66, forSegment: 3)
-            modeSegment.setWidth(56, forSegment: 4)
+            modeSegment.setToolTip("Study Tape (6 / ⇧S)", forSegment: 5)
+            modeSegment.setWidth(56, forSegment: 0)
+            modeSegment.setWidth(54, forSegment: 1)
+            modeSegment.setWidth(72, forSegment: 2)
+            modeSegment.setWidth(62, forSegment: 3)
+            modeSegment.setWidth(54, forSegment: 4)
+            modeSegment.setWidth(56, forSegment: 5)
             modeSegment.selectedSegment = canvasView.toolMode.rawValue
             modeSegment.target = self
             modeSegment.action = #selector(modeSegmentChanged)

@@ -221,10 +221,33 @@ struct PageSlot: Identifiable, Equatable {
     let srcN: Int?        // 1-based duplicated PDF page source
     let blank: BlankPage?
     let size: CGSize
+    let originalWidth: CGFloat
+    let extendedMargin: ExtendedMarginSpec?
+
+    init(
+        index: Int,
+        key: String,
+        pdfN: Int?,
+        srcN: Int?,
+        blank: BlankPage?,
+        size: CGSize,
+        originalWidth: CGFloat? = nil,
+        extendedMargin: ExtendedMarginSpec? = nil
+    ) {
+        self.index = index
+        self.key = key
+        self.pdfN = pdfN
+        self.srcN = srcN
+        self.blank = blank
+        self.size = size
+        self.originalWidth = originalWidth ?? size.width
+        self.extendedMargin = extendedMargin
+    }
 
     var id: String { key }
     var isAddedPage: Bool { blank != nil }
     var effectivePDFPageNumber: Int? { pdfN ?? srcN }
+    var hasExtendedMargin: Bool { (extendedMargin?.enabled == true) && size.width > originalWidth + 0.5 }
     var template: PaperTemplate {
         PaperTemplate(rawValue: blank?.pattern ?? "blank") ?? .blank
     }
@@ -252,12 +275,13 @@ struct InkStroke: Codable, Identifiable, Equatable, Sendable {
     var _smoothLevel: Int?
     var _sens: Double?
     var _smartShape: String?
+    var layerId: String?
 
     /// Non-serialized O(1) cached bounding box (eliminates scanning all stroke points on every draw & erase pass!).
     private var _cachedBBox: CGRect
 
     enum CodingKeys: String, CodingKey {
-        case id, t, tool, style, color, size, pts, straight, _bakedSmooth, _smoothLevel, _sens, _smartShape
+        case id, t, tool, style, color, size, pts, straight, _bakedSmooth, _smoothLevel, _sens, _smartShape, layerId
     }
 
     init(
@@ -272,7 +296,8 @@ struct InkStroke: Codable, Identifiable, Equatable, Sendable {
         _bakedSmooth: Bool?,
         _smoothLevel: Int?,
         _sens: Double?,
-        _smartShape: String?
+        _smartShape: String?,
+        layerId: String? = nil
     ) {
         self.id = id
         self.t = t
@@ -286,6 +311,7 @@ struct InkStroke: Codable, Identifiable, Equatable, Sendable {
         self._smoothLevel = _smoothLevel
         self._sens = _sens
         self._smartShape = _smartShape
+        self.layerId = (layerId == nil || layerId == "" || layerId == "default") ? nil : layerId
         self._cachedBBox = Self.computeBBox(pts)
     }
 
@@ -303,6 +329,8 @@ struct InkStroke: Codable, Identifiable, Equatable, Sendable {
         _smoothLevel = try c.decodeIfPresent(Int.self, forKey: ._smoothLevel)
         _sens = try c.decodeIfPresent(Double.self, forKey: ._sens)
         _smartShape = try c.decodeIfPresent(String.self, forKey: ._smartShape)
+        let rawLayer = try c.decodeIfPresent(String.self, forKey: .layerId)
+        layerId = (rawLayer == nil || rawLayer == "" || rawLayer == "default") ? nil : rawLayer
         _cachedBBox = Self.computeBBox(pts)
     }
 
@@ -323,6 +351,7 @@ struct InkStroke: Codable, Identifiable, Equatable, Sendable {
         if let lvl = _smoothLevel, lvl > 0 { try c.encode(lvl, forKey: ._smoothLevel) }
         if let sens = _sens, abs(sens - 1.0) > 0.001 { try c.encode(sens, forKey: ._sens) }
         if let shape = _smartShape, !shape.isEmpty { try c.encode(shape, forKey: ._smartShape) }
+        if let lid = layerId, !lid.isEmpty, lid != "default" { try c.encode(lid, forKey: .layerId) }
     }
 
     static func == (lhs: InkStroke, rhs: InkStroke) -> Bool {
@@ -337,7 +366,8 @@ struct InkStroke: Codable, Identifiable, Equatable, Sendable {
         lhs._bakedSmooth == rhs._bakedSmooth &&
         lhs._smoothLevel == rhs._smoothLevel &&
         lhs._sens == rhs._sens &&
-        lhs._smartShape == rhs._smartShape
+        lhs._smartShape == rhs._smartShape &&
+        lhs.layerId == rhs.layerId
     }
 
     var pointCount: Int { pts.count / 3 }
@@ -385,6 +415,7 @@ struct InkTextBox: Codable, Identifiable, Equatable, Sendable {
     var bold: Bool?
     var bgColor: String?    // nil = clear, or hex tint
     var lineHeight: Double? // exact PDF-point line pitch when snapped to a template/journal grid
+    var layerId: String?
 
     init(
         id: String = InkStroke.newID(),
@@ -398,7 +429,8 @@ struct InkTextBox: Codable, Identifiable, Equatable, Sendable {
         fontName: String? = "sans",
         bold: Bool? = false,
         bgColor: String? = nil,
-        lineHeight: Double? = nil
+        lineHeight: Double? = nil,
+        layerId: String? = nil
     ) {
         self.id = id
         self.t = t
@@ -412,10 +444,11 @@ struct InkTextBox: Codable, Identifiable, Equatable, Sendable {
         self.bold = bold
         self.bgColor = bgColor
         self.lineHeight = (lineHeight.flatMap { $0 > 0 ? $0 : nil })
+        self.layerId = (layerId == nil || layerId == "" || layerId == "default") ? nil : layerId
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, t, x, y, w, text, fontSize, color, fontName, bold, bgColor, lineHeight
+        case id, t, x, y, w, text, fontSize, color, fontName, bold, bgColor, lineHeight, layerId
     }
 
     init(from decoder: Decoder) throws {
@@ -438,6 +471,8 @@ struct InkTextBox: Codable, Identifiable, Equatable, Sendable {
         } else {
             lineHeight = nil
         }
+        let rawLayer = try? c.decode(String.self, forKey: .layerId)
+        layerId = (rawLayer == nil || rawLayer == "" || rawLayer == "default") ? nil : rawLayer
     }
 
     func encode(to encoder: Encoder) throws {
@@ -454,6 +489,7 @@ struct InkTextBox: Codable, Identifiable, Equatable, Sendable {
         if bold == true { try c.encode(true, forKey: .bold) }
         if let bg = bgColor, !bg.isEmpty { try c.encode(bg, forKey: .bgColor) }
         if let lh = lineHeight, lh > 0 { try c.encode(lh, forKey: .lineHeight) }
+        if let lid = layerId, !lid.isEmpty, lid != "default" { try c.encode(lid, forKey: .layerId) }
     }
 
     func resolvedFont() -> PlatformFont {
@@ -491,9 +527,14 @@ struct InkDocument: Codable, Sendable {
     var bookmarks: [String: PageMark]
     var removed: [String: PageMark]
     var texts: [String: [InkTextBox]]
+    var tapes: [String: [StudyTapeItem]]
+    var layers: [AnnotationLayer]
+    var extendedMargins: [String: ExtendedMarginSpec]
+    var pinnedPages: [String: PageMark]
 
     enum CodingKeys: String, CodingKey {
         case version, name, pages, deleted, updated, blanks, bookmarks, removed, texts
+        case tapes, layers, extendedMargins, pinnedPages
     }
 
     init(
@@ -505,7 +546,11 @@ struct InkDocument: Codable, Sendable {
         blanks: [String: BlankPage] = [:],
         bookmarks: [String: PageMark] = [:],
         removed: [String: PageMark] = [:],
-        texts: [String: [InkTextBox]] = [:]
+        texts: [String: [InkTextBox]] = [:],
+        tapes: [String: [StudyTapeItem]] = [:],
+        layers: [AnnotationLayer] = [],
+        extendedMargins: [String: ExtendedMarginSpec] = [:],
+        pinnedPages: [String: PageMark] = [:]
     ) {
         self.version = version
         self.name = name
@@ -516,6 +561,10 @@ struct InkDocument: Codable, Sendable {
         self.bookmarks = bookmarks
         self.removed = removed
         self.texts = texts
+        self.tapes = tapes
+        self.layers = layers
+        self.extendedMargins = extendedMargins
+        self.pinnedPages = pinnedPages
     }
 
     init(from decoder: Decoder) throws {
@@ -529,6 +578,27 @@ struct InkDocument: Codable, Sendable {
         bookmarks = (try? c.decode([String: PageMark].self, forKey: .bookmarks)) ?? [:]
         removed = (try? c.decode([String: PageMark].self, forKey: .removed)) ?? [:]
         texts = (try? c.decode([String: [InkTextBox]].self, forKey: .texts)) ?? [:]
+        tapes = (try? c.decode([String: [StudyTapeItem]].self, forKey: .tapes)) ?? [:]
+        layers = (try? c.decode([AnnotationLayer].self, forKey: .layers)) ?? []
+        extendedMargins = (try? c.decode([String: ExtendedMarginSpec].self, forKey: .extendedMargins)) ?? [:]
+        pinnedPages = (try? c.decode([String: PageMark].self, forKey: .pinnedPages)) ?? [:]
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(version, forKey: .version)
+        try c.encode(name, forKey: .name)
+        try c.encode(pages, forKey: .pages)
+        try c.encode(deleted, forKey: .deleted)
+        try c.encode(updated, forKey: .updated)
+        try c.encode(blanks, forKey: .blanks)
+        try c.encode(bookmarks, forKey: .bookmarks)
+        try c.encode(removed, forKey: .removed)
+        try c.encode(texts, forKey: .texts)
+        if !tapes.isEmpty { try c.encode(tapes, forKey: .tapes) }
+        if !layers.isEmpty { try c.encode(layers, forKey: .layers) }
+        if !extendedMargins.isEmpty { try c.encode(extendedMargins, forKey: .extendedMargins) }
+        if !pinnedPages.isEmpty { try c.encode(pinnedPages, forKey: .pinnedPages) }
     }
 
     static func blankKey(_ id: String) -> String { "b:" + id }
@@ -549,12 +619,40 @@ struct InkDocument: Codable, Sendable {
         removed.values.filter { $0.on }.count
     }
 
+    func isPinned(_ key: String) -> Bool {
+        pinnedPages[key]?.on == true
+    }
+
+    var hasStudyExtras: Bool {
+        tapes.values.contains(where: { !$0.isEmpty }) ||
+        !layers.isEmpty ||
+        !extendedMargins.isEmpty ||
+        !pinnedPages.isEmpty
+    }
+
+    /// Pure O(N) helper returning all page keys with strokes, typed notes, active bookmarks, pinned status, or Study Tape.
+    func annotatedPageKeys(slots: [PageSlot]) -> Set<String> {
+        var out = Set<String>()
+        out.reserveCapacity(min(slots.count, 128))
+        for slot in slots {
+            let k = slot.key
+            if let s = pages[k], !s.isEmpty { out.insert(k); continue }
+            if let t = texts[k], !t.isEmpty { out.insert(k); continue }
+            if isBookmarked(k) || isPinned(k) { out.insert(k); continue }
+            if let tp = tapes[k], !tp.isEmpty { out.insert(k); continue }
+            if let em = extendedMargins[k], em.enabled { out.insert(k); continue }
+        }
+        return out
+    }
+
     var hasAnyContent: Bool {
         if pages.values.contains(where: { !$0.isEmpty }) { return true }
         if !blanks.isEmpty { return true }
         if bookmarks.values.contains(where: { $0.on }) || bookmarks["__hobo__"] != nil { return true }
         if removed.values.contains(where: { $0.on }) { return true }
         if texts.values.contains(where: { !$0.isEmpty }) { return true }
+        if tapes.values.contains(where: { !$0.isEmpty }) { return true }
+        if !layers.isEmpty || !extendedMargins.isEmpty || pinnedPages.values.contains(where: { $0.on }) { return true }
         return false
     }
 
@@ -659,17 +757,28 @@ struct InkDocument: Codable, Sendable {
         }
 
         var out: [PageSlot] = []
+        func makeSlot(index: Int, key: String, pdfN: Int?, srcN: Int?, blank: BlankPage?, baseSize: CGSize) -> PageSlot {
+            let em = extendedMargins[key]
+            if let em = em, em.enabled {
+                let expandedW = (Double(baseSize.width) * (1.0 + em.extraWidthFraction)).rounded()
+                return PageSlot(
+                    index: index,
+                    key: key,
+                    pdfN: pdfN,
+                    srcN: srcN,
+                    blank: blank,
+                    size: CGSize(width: CGFloat(expandedW), height: baseSize.height),
+                    originalWidth: baseSize.width,
+                    extendedMargin: em
+                )
+            }
+            return PageSlot(index: index, key: key, pdfN: pdfN, srcN: srcN, blank: blank, size: baseSize)
+        }
+
         func appendBlanks(for anchor: Int) {
             for b in groups[anchor] ?? [] {
                 let sz = CGSize(width: b.w > 0 ? b.w : Double(defaultSize.width), height: b.h > 0 ? b.h : Double(defaultSize.height))
-                out.append(PageSlot(
-                    index: out.count,
-                    key: InkDocument.blankKey(b.id),
-                    pdfN: nil,
-                    srcN: b.src,
-                    blank: b,
-                    size: sz
-                ))
+                out.append(makeSlot(index: out.count, key: InkDocument.blankKey(b.id), pdfN: nil, srcN: b.src, blank: b, baseSize: sz))
             }
         }
 
@@ -678,14 +787,7 @@ struct InkDocument: Codable, Sendable {
             for n in 1...numPages {
                 if !isRemoved(pdfN: n) {
                     let sz = pdfPageSizes[n - 1]
-                    out.append(PageSlot(
-                        index: out.count,
-                        key: String(n),
-                        pdfN: n,
-                        srcN: nil,
-                        blank: nil,
-                        size: sz
-                    ))
+                    out.append(makeSlot(index: out.count, key: String(n), pdfN: n, srcN: nil, blank: nil, baseSize: sz))
                 }
                 appendBlanks(for: n)
             }
@@ -725,6 +827,7 @@ struct InkDocument: Codable, Sendable {
         var copy = self
         copy.pages = copy.pages.filter { !$0.value.isEmpty }
         copy.texts = copy.texts.filter { !$0.value.isEmpty }
+        copy.tapes = copy.tapes.filter { !$0.value.isEmpty }
         copy.updated = Int64(Date().timeIntervalSince1970 * 1000)
         let encoder = JSONEncoder()
         let data = try encoder.encode(copy)

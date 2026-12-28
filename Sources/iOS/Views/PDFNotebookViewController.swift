@@ -45,6 +45,7 @@ enum DrawingTool: String, CaseIterable, Identifiable {
     case lasso
     case text
     case laser
+    case tape
 
     var id: String { rawValue }
 
@@ -57,6 +58,7 @@ enum DrawingTool: String, CaseIterable, Identifiable {
         case .lasso: return "Lasso Select"
         case .text: return "Text Box"
         case .laser: return "Laser Pointer"
+        case .tape: return "Study Tape"
         }
     }
 
@@ -69,6 +71,7 @@ enum DrawingTool: String, CaseIterable, Identifiable {
         case .lasso: return "lasso"
         case .text: return "textbox"
         case .laser: return "scope"
+        case .tape: return "rectangle.fill.on.rectangle.fill"
         }
     }
 }
@@ -122,6 +125,7 @@ final class NotebookHUDState: ObservableObject {
     @Published var isOnHoboNotes: Bool = false
     @Published var currentPageTitle: String = ""
     @Published var currentPageTag: String = ""
+    @Published var pinnedPages: [(index: Int, key: String, title: String)] = []
     /// Auto-hides top/side chrome while scrolling down in Hand / Scroll mode (flips at most once per direction change!).
     @Published var isScrollChromeHidden: Bool = false
 }
@@ -152,6 +156,8 @@ final class NotebookToolState: ObservableObject {
     }
     @Published var removedPagesCount: Int = 0
     @Published var isHobonichi: Bool = false
+    @Published var layersSnapshot: [AnnotationLayer] = []
+    @Published var activeLayerID: String = StudyToolsEngine.defaultLayerID
     var previousTool: DrawingTool = .pen
 
     // Plain non-@Published high-frequency properties (updated directly in native UIKit!)
@@ -243,6 +249,7 @@ private enum UndoAction {
     case addBlank(blank: BlankPage, strokes: [InkStroke])
     case deleteBlank(blank: BlankPage, strokes: [InkStroke])
     case setRemoved(pdfN: Int, newRemoved: Bool)
+    case tapes(pageKey: String, added: [StudyTapeItem], removed: [StudyTapeItem])
 }
 
 
@@ -698,6 +705,9 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
     private var laserPageView: PageCanvasView?
     private var laserPoints: [LaserPoint] = []
     private var laserDown = false
+    private var activeTapeStartPt: CGPoint? = nil
+    private var activeTapeCurrentPt: CGPoint? = nil
+    private weak var activeTapePV: PageCanvasView? = nil
     private var laserDisplayLink: CADisplayLink?
 
     // Undo / Redo + debounced save + live Drive poll
@@ -991,6 +1001,7 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         case .text: label = "Text"
         case .laser: label = "Laser"
         case .lasso: label = "Lasso"
+        case .tape: label = "Study Tape"
         }
         toolState.showToast(label)
     }
@@ -1649,6 +1660,18 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         if idx < pageFrames.count, pageFrames[idx].contains(docPt), let slot = pageSlots[safe: idx] {
             let frame = pageFrames[idx]
             let localPt = CGPoint(x: docPt.x - frame.minX, y: docPt.y - frame.minY)
+            // 0. Study Tape peek/cover toggle (topmost strip first — finger-only!)
+            if let tapes = inkDoc.tapes[slot.key],
+               let hitIdx = StudyTapeItem.hitTest(at: localPt, in: tapes) {
+                let oldItem = tapes[hitIdx]
+                if let updated = StudyToolsEngine.toggleTapeReveal(id: oldItem.id, onPageKey: slot.key, in: &inkDoc) {
+                    pageView(forKey: slot.key)?.setTapes(inkDoc.tapes[slot.key] ?? [], dirtyRect: oldItem.rect().insetBy(dx: -8, dy: -8))
+                    pushUndo(.tapes(pageKey: slot.key, added: [updated], removed: [oldItem]))
+                    scheduleSave()
+                    Haptics.selection()
+                    return
+                }
+            }
             if let boxes = inkDoc.texts[slot.key], !boxes.isEmpty {
                 for (i, box) in boxes.enumerated().reversed() {
                     if let updated = ChecklistNoteHelper.toggleCheckbox(at: localPt, in: box) {
@@ -2087,12 +2110,17 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         CATransaction.commit()
 
         let hiddenStrokes = (lassoSelection?.pageKey == slot.key) ? (lassoSelection?.hiddenStrokeIDs ?? []) : []
-        if let strokes = inkDoc.pages[slot.key], !strokes.isEmpty {
-            pv.setStrokes(strokes, hiddenIDs: hiddenStrokes)
+        let visStrokes = StudyToolsEngine.visibleStrokes(forPageKey: slot.key, in: inkDoc)
+        if !visStrokes.isEmpty {
+            pv.setStrokes(visStrokes, hiddenIDs: hiddenStrokes)
         }
         let hiddenTextID = (activeTextEditor?.pageKey == slot.key) ? activeTextEditor?.originalBox?.id : nil
-        if let tBoxes = inkDoc.texts[slot.key], !tBoxes.isEmpty {
-            pv.setTextBoxes(tBoxes, hiddenID: hiddenTextID)
+        let visTexts = StudyToolsEngine.visibleTextBoxes(forPageKey: slot.key, in: inkDoc)
+        if !visTexts.isEmpty {
+            pv.setTextBoxes(visTexts, hiddenID: hiddenTextID)
+        }
+        if let tapes = inkDoc.tapes[slot.key], !tapes.isEmpty {
+            pv.setTapes(tapes)
         }
         if !pv.isTemplateOnly {
             let syncInflateCap: CGFloat = 1800
@@ -2158,6 +2186,14 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         let label = (hobo && curSlot != nil) ? HobonichiEngine.slotLabel(for: curSlot!, doc: inkDoc) : ""
         let onNotes = hobo && curSlot != nil && (curSlot!.pdfN == 2 || curSlot!.blank?.kind == "hobo-notes")
         let curMeta: (title: String, tag: String) = curSlot.map { DocumentNoteSearch.getPageTitleAndTag(for: $0, in: inkDoc) } ?? (title: "", tag: "")
+        var nextPinned: [(index: Int, key: String, title: String)] = []
+        if !inkDoc.pinnedPages.isEmpty {
+            for (idx, s) in slotsCopy.enumerated() where inkDoc.isPinned(s.key) {
+                let m = DocumentNoteSearch.getPageTitleAndTag(for: s, in: inkDoc)
+                nextPinned.append((index: idx, key: s.key, title: m.title))
+            }
+        }
+        let layersSnap = inkDoc.layers.sorted { $0.order < $1.order }
         if hobo, let firstSlot = slotsCopy.first, firstSlot.pdfN == 1, let pv0 = mountedPageViews[firstSlot.key] {
             pv0.updateHobonichiData(doc: inkDoc, allSlots: slotsCopy)
         }
@@ -2187,6 +2223,13 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
             }
             if self.toolState.hud.currentPageTag != curMeta.tag {
                 self.toolState.hud.currentPageTag = curMeta.tag
+            }
+            let samePinned = self.toolState.hud.pinnedPages.count == nextPinned.count && zip(self.toolState.hud.pinnedPages, nextPinned).allSatisfy { $0.0.key == $0.1.key && $0.0.title == $0.1.title && $0.0.index == $0.1.index }
+            if !samePinned {
+                self.toolState.hud.pinnedPages = nextPinned
+            }
+            if self.toolState.layersSnapshot != layersSnap {
+                self.toolState.layersSnapshot = layersSnap
             }
             if self.toolState.currentPage > slotsCopy.count {
                 self.toolState.currentPage = max(1, slotsCopy.count)
@@ -2943,6 +2986,140 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         DocumentNoteSearch.namedEntries(doc: inkDoc, slots: pageSlots, isHobonichi: isHoboDoc)
     }
 
+    // MARK: - Study Superpowers (Tape, Layers, Extended Margin, Pinned Pages, Annotated Filter)
+
+    func annotatedPageKeys() -> Set<String> {
+        inkDoc.annotatedPageKeys(slots: pageSlots)
+    }
+
+    func isPinned(forKey key: String) -> Bool {
+        inkDoc.isPinned(key)
+    }
+
+    func hasExtendedMargin(forKey key: String) -> Bool {
+        inkDoc.extendedMargins[key]?.enabled == true
+    }
+
+    private func currentNewAnnotationLayerID() -> String? {
+        guard !inkDoc.layers.isEmpty else { return nil }
+        let lid = toolState.activeLayerID
+        if lid == StudyToolsEngine.defaultLayerID { return nil }
+        return inkDoc.layers.contains(where: { $0.id == lid }) ? lid : nil
+    }
+
+    func revealAllTapeOnCurrentPage() {
+        setAllTapeOnCurrentPage(revealed: true)
+    }
+
+    func coverAllTapeOnCurrentPage() {
+        setAllTapeOnCurrentPage(revealed: false)
+    }
+
+    private func setAllTapeOnCurrentPage(revealed: Bool) {
+        guard let slot = pageSlots[safe: toolState.currentPage - 1] else { return }
+        let prev = inkDoc.tapes[slot.key] ?? []
+        guard StudyToolsEngine.setAllTapeRevealed(revealed, onPageKey: slot.key, in: &inkDoc) > 0 else {
+            toolState.showToast(revealed ? "No covered tape on page" : "No revealed tape on page")
+            return
+        }
+        let next = inkDoc.tapes[slot.key] ?? []
+        pageView(forKey: slot.key)?.setTapes(next)
+        pushUndo(.tapes(pageKey: slot.key, added: next, removed: prev))
+        scheduleSave()
+        toolState.showToast(revealed ? "Revealed all tape" : "Covered all tape")
+    }
+
+    func toggleExtendedMarginOnCurrentPage() {
+        toggleExtendedMargin(forSlotIndex: toolState.currentPage - 1)
+    }
+
+    func toggleExtendedMargin(forSlotIndex slotIndex: Int) {
+        guard let slot = pageSlots[safe: slotIndex] else { return }
+        let on = StudyToolsEngine.toggleExtendedMargin(forPageKey: slot.key, in: &inkDoc)
+        rebuildPageViews(focusKey: slot.key)
+        scheduleSave()
+        toolState.showToast(on ? "Extended right margin (+40%)" : "Margin reset")
+    }
+
+    func togglePinForCurrentPage() {
+        togglePin(forSlotIndex: toolState.currentPage - 1)
+    }
+
+    func togglePin(forSlotIndex slotIndex: Int) {
+        guard let slot = pageSlots[safe: slotIndex] else { return }
+        let nowPinned = StudyToolsEngine.togglePinnedPage(forPageKey: slot.key, in: &inkDoc)
+        syncDocumentMetadataToUI()
+        scheduleSave()
+        toolState.showToast(nowPinned ? "Page pinned" : "Page unpinned")
+    }
+
+    func addLayer(name: String) {
+        let layer = StudyToolsEngine.addLayer(name: name, to: &inkDoc)
+        toolState.activeLayerID = layer.id
+        syncDocumentMetadataToUI()
+        scheduleSave()
+    }
+
+    func toggleLayerVisibility(id: String) {
+        StudyToolsEngine.toggleLayerVisibility(id: id, in: &inkDoc)
+        refreshAllMountedStudyOverlays()
+        syncDocumentMetadataToUI()
+        scheduleSave()
+    }
+
+    func deleteLayer(id: String, moveContents: Bool = true) {
+        StudyToolsEngine.deleteLayer(id: id, moveContentsToFallback: moveContents, in: &inkDoc)
+        toolState.activeLayerID = inkDoc.layers.first?.id ?? StudyToolsEngine.defaultLayerID
+        refreshAllMountedStudyOverlays()
+        syncDocumentMetadataToUI()
+        scheduleSave()
+    }
+
+    func setActiveLayer(id: String) {
+        _ = StudyToolsEngine.ensureDefaultLayerIfEmpty(in: &inkDoc)
+        toolState.activeLayerID = id
+        syncDocumentMetadataToUI()
+    }
+
+    func refreshAllMountedStudyOverlays() {
+        for (key, pv) in mountedPageViews {
+            let visStrokes = StudyToolsEngine.visibleStrokes(forPageKey: key, in: inkDoc)
+            let visTexts = StudyToolsEngine.visibleTextBoxes(forPageKey: key, in: inkDoc)
+            pv.setStrokes(visStrokes)
+            pv.setTextBoxes(visTexts, hiddenID: (activeTextEditor?.pageKey == key) ? activeTextEditor?.originalBox?.id : nil)
+            pv.setTapes(inkDoc.tapes[key] ?? [])
+        }
+    }
+
+    func presentQuickLayersAlert() {
+        _ = StudyToolsEngine.ensureDefaultLayerIfEmpty(in: &inkDoc)
+        syncDocumentMetadataToUI()
+        let alert = UIAlertController(title: "Layers", message: "Tap a layer to toggle visibility, or add a new layer.", preferredStyle: .actionSheet)
+        for ly in inkDoc.layers.sorted(by: { $0.order < $1.order }) {
+            let mark = ly.visible ? "👁 " : "○ "
+            let active = (ly.id == toolState.activeLayerID) ? " (Active)" : ""
+            alert.addAction(UIAlertAction(title: "\(mark)\(ly.name)\(active)", style: .default) { [weak self] _ in
+                self?.toggleLayerVisibility(id: ly.id)
+            })
+        }
+        alert.addAction(UIAlertAction(title: "+ Add Layer…", style: .default) { [weak self] _ in
+            guard let self else { return }
+            let prompt = UIAlertController(title: "New Layer", message: nil, preferredStyle: .alert)
+            prompt.addTextField { $0.placeholder = "Layer name (e.g. Exam Prep)" }
+            prompt.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+            prompt.addAction(UIAlertAction(title: "Add", style: .default) { [weak self, weak prompt] _ in
+                self?.addLayer(name: prompt?.textFields?.first?.text ?? "")
+            })
+            self.present(prompt, animated: true)
+        })
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        if let pop = alert.popoverPresentationController {
+            pop.sourceView = view
+            pop.sourceRect = CGRect(x: view.bounds.midX, y: 100, width: 1, height: 1)
+        }
+        present(alert, animated: true)
+    }
+
     func presentNamePageAlert(forSlotIndex slotIndex: Int? = nil) {
         let idx = slotIndex ?? (toolState.currentPage - 1)
         guard let slot = pageSlots[safe: idx] else { return }
@@ -3449,7 +3626,8 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
             fontName: toolState.textFont.rawValue,
             bold: toolState.textBold,
             bgColor: toolState.textBgHex.isEmpty ? nil : toolState.textBgHex,
-            lineHeight: placement.lineHeight
+            lineHeight: placement.lineHeight,
+            layerId: currentNewAnnotationLayerID()
         )
         openTextBoxEditor(for: fresh, original: nil, on: pv, pageFrame: frame)
     }
@@ -3951,6 +4129,16 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
             return
         }
 
+        if toolState.tool == .tape {
+            let ip = localPoint(of: touch, in: pv, prev: nil)
+            let pt = CGPoint(x: ip.x, y: ip.y)
+            activeTapeStartPt = pt
+            activeTapeCurrentPt = pt
+            activeTapePV = pv
+            pv.updateLiveTapeRect(CGRect(origin: pt, size: .zero), colorHex: AppSettings.shared.activeTapeColorHex)
+            return
+        }
+
         if toolState.tool == .laser {
             if let oldPV = laserPageView, oldPV !== pv {
                 oldPV.clearLiveOverlay()
@@ -4070,6 +4258,15 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
 
         if toolState.tool == .lasso {
             handleLassoMoved(touch, on: pv)
+            return
+        }
+
+        if toolState.tool == .tape, let start = activeTapeStartPt {
+            let ip = localPoint(of: touch, in: pv, prev: nil)
+            let pt = CGPoint(x: ip.x, y: ip.y)
+            activeTapeCurrentPt = pt
+            let r = CGRect(x: min(start.x, pt.x), y: min(start.y, pt.y), width: abs(pt.x - start.x), height: abs(pt.y - start.y))
+            pv.updateLiveTapeRect(r, colorHex: AppSettings.shared.activeTapeColorHex)
             return
         }
 
@@ -4357,6 +4554,31 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
             return
         }
 
+        if toolState.tool == .tape {
+            defer {
+                pv.clearLiveOverlay()
+                activeTapeStartPt = nil
+                activeTapeCurrentPt = nil
+                activeTapePV = nil
+            }
+            guard let start = activeTapeStartPt, let end = activeTapeCurrentPt else { return }
+            let isTap = hypot(end.x - start.x, end.y - start.y) < 6.0
+            let finalW = isTap ? 100.0 : max(24.0, abs(Double(end.x - start.x)))
+            let finalH = isTap ? 22.0 : max(14.0, abs(Double(end.y - start.y)))
+            let finalX = isTap ? max(6.0, Double(start.x) - 50.0) : Double(min(start.x, end.x))
+            let finalY = isTap ? max(6.0, Double(start.y) - 11.0) : Double(min(start.y, end.y))
+            let item = StudyTapeItem(x: finalX, y: finalY, w: finalW, h: finalH, color: AppSettings.shared.activeTapeColorHex)
+            var list = inkDoc.tapes[pv.pageKey] ?? []
+            list.append(item)
+            inkDoc.tapes[pv.pageKey] = list
+            inkDoc.updated = max(inkDoc.updated, item.t)
+            pv.setTapes(list, dirtyRect: item.rect().insetBy(dx: -8, dy: -8))
+            pushUndo(.tapes(pageKey: pv.pageKey, added: [item], removed: []))
+            scheduleSave()
+            Haptics.light()
+            return
+        }
+
         if toolState.tool == .laser {
             laserDown = false
             return
@@ -4525,7 +4747,8 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
             _bakedSmooth: !straight && smartShape == nil && toolState.penSmooth > 0,
             _smoothLevel: straight ? 0 : toolState.penSmooth,
             _sens: 1.0,
-            _smartShape: smartShape
+            _smartShape: smartShape,
+            layerId: currentNewAnnotationLayerID()
         )
     }
 
@@ -4752,6 +4975,25 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
             let targetRemoved = isRedo ? newRemoved : !newRemoved
             inkDoc.removed[String(pdfN)] = PageMark(on: targetRemoved, t: nowMs)
             rebuildPageViews(focusKey: targetRemoved ? nil : String(pdfN))
+
+        case let .tapes(pageKey, added, removed):
+            let toRemove = isRedo ? removed : added
+            let toAdd = isRedo ? added : removed
+            var list = inkDoc.tapes[pageKey] ?? []
+            let remIds = Set(toRemove.map { $0.id })
+            if !remIds.isEmpty {
+                list.removeAll { remIds.contains($0.id) }
+                for id in remIds { inkDoc.deleted[id] = nowMs }
+            }
+            for tp in toAdd {
+                inkDoc.deleted.removeValue(forKey: tp.id)
+                list.removeAll { $0.id == tp.id }
+                list.append(tp)
+            }
+            list.sort { $0.t < $1.t }
+            if list.isEmpty { inkDoc.tapes.removeValue(forKey: pageKey) }
+            else { inkDoc.tapes[pageKey] = list }
+            pageView(forKey: pageKey)?.setTapes(list)
         }
     }
 

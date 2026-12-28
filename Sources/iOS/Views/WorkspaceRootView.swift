@@ -240,6 +240,7 @@ struct WorkspaceRootView: View {
             case "eraser": vc.selectToolFromShortcut(.eraser)
             case "text": vc.selectToolFromShortcut(.text)
             case "laser": vc.selectToolFromShortcut(.laser)
+            case "tape": vc.selectToolFromShortcut(.tape)
             default: break
             }
         case .syncNow:
@@ -250,6 +251,16 @@ struct WorkspaceRootView: View {
             }
         case .quickCapture:
             showQuickCapture = true
+        case .toggleExtendedMargin:
+            tabManager.activeTab?.controllerBox.vc?.toggleExtendedMarginOnCurrentPage()
+        case .revealAllTape:
+            tabManager.activeTab?.controllerBox.vc?.revealAllTapeOnCurrentPage()
+        case .coverAllTape:
+            tabManager.activeTab?.controllerBox.vc?.coverAllTapeOnCurrentPage()
+        case .togglePinPage:
+            tabManager.activeTab?.controllerBox.vc?.togglePinForCurrentPage()
+        case .manageLayers:
+            tabManager.activeTab?.controllerBox.vc?.presentQuickLayersAlert()
         }
     }
 
