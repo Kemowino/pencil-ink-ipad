@@ -112,6 +112,84 @@ private final class MacSwipeableLibraryScrollView: NSScrollView {
     }
 }
 
+/// Keyboard-navigable `NSCollectionView` for Library Grid mode.
+private final class MacKeyboardCollectionView: NSCollectionView {
+    var onOpenSelected: (() -> Void)?
+    var onNavigateBack: (() -> Void)?
+    var onFocusSearch: (() -> Void)?
+    var onEscape: (() -> Void)?
+
+    override var acceptsFirstResponder: Bool { true }
+
+    override func keyDown(with event: NSEvent) {
+        let mods = event.modifierFlags.intersection([.command, .option, .control])
+        if mods.isEmpty {
+            switch event.keyCode {
+            case 36, 76: // Return / Enter
+                onOpenSelected?()
+                return
+            case 51, 117: // Delete / Forward Delete
+                onNavigateBack?()
+                return
+            case 53: // Esc
+                onEscape?()
+                return
+            case 123, 124, 125, 126: // Arrow keys: seed selection at first item if none
+                if selectionIndexPaths.isEmpty && numberOfSections > 0 && numberOfItems(inSection: 0) > 0 {
+                    let ip = IndexPath(item: 0, section: 0)
+                    selectItems(at: [ip], scrollPosition: .nearestHorizontalEdge)
+                    return
+                }
+            default:
+                break
+            }
+            if event.charactersIgnoringModifiers == "/" {
+                onFocusSearch?()
+                return
+            }
+        }
+        super.keyDown(with: event)
+    }
+}
+
+/// Keyboard-navigable `NSTableView` for Library List mode.
+private final class MacKeyboardTableView: NSTableView {
+    var onOpenSelected: (() -> Void)?
+    var onNavigateBack: (() -> Void)?
+    var onFocusSearch: (() -> Void)?
+    var onEscape: (() -> Void)?
+
+    override func keyDown(with event: NSEvent) {
+        let mods = event.modifierFlags.intersection([.command, .option, .control])
+        if mods.isEmpty {
+            switch event.keyCode {
+            case 36, 76: // Return / Enter
+                onOpenSelected?()
+                return
+            case 51, 117: // Delete / Forward Delete
+                onNavigateBack?()
+                return
+            case 53: // Esc
+                onEscape?()
+                return
+            case 125, 126: // Down / Up arrows: seed selection at row 0 if none
+                if selectedRow < 0 && numberOfRows > 0 {
+                    selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+                    scrollRowToVisible(0)
+                    return
+                }
+            default:
+                break
+            }
+            if event.charactersIgnoringModifiers == "/" {
+                onFocusSearch?()
+                return
+            }
+        }
+        super.keyDown(with: event)
+    }
+}
+
 /// Custom Goodnotes-style Sky-Blue Folder artwork rendered crisply in CoreGraphics.
 private final class MacFolderArtworkView: NSView {
     private static let tabFillColor = NSColor(red: 0.24, green: 0.56, blue: 0.90, alpha: 1.0).cgColor
@@ -275,12 +353,19 @@ private final class MacNewTileGridItem: NSCollectionViewItem {
         refreshVisuals()
     }
 
+    override var isSelected: Bool {
+        didSet { refreshVisuals() }
+    }
+
     private func refreshVisuals() {
         let tint = isJournalsMode ? DesignTokens.nsWarmGold : DesignTokens.nsAccent
+        let active = isHovered || isSelected
         plusIcon.contentTintColor = tint
         titleLabel.textColor = tint
-        dashedBorder.strokeColor = tint.withAlphaComponent(isHovered ? 0.90 : 0.45).cgColor
-        dashedBox.layer?.backgroundColor = (isHovered ? tint.withAlphaComponent(0.10) : DesignTokens.nsSubtleFill).cgColor
+        dashedBorder.strokeColor = tint.withAlphaComponent(active ? 0.92 : 0.45).cgColor
+        dashedBorder.lineWidth = isSelected ? 2.2 : 1.6
+        dashedBox.layer?.backgroundColor = (active ? tint.withAlphaComponent(isSelected ? 0.14 : 0.10) : DesignTokens.nsSubtleFill).cgColor
+        cardRoot.layer?.backgroundColor = isSelected ? tint.withAlphaComponent(0.08).cgColor : NSColor.clear.cgColor
     }
 
     override func mouseEntered(with event: NSEvent) {
@@ -385,9 +470,17 @@ private final class MacFolderGridItem: NSCollectionViewItem {
         updateHighlight(animated: false)
     }
 
+    override var isSelected: Bool {
+        didSet { updateHighlight(animated: true) }
+    }
+
     private func updateHighlight(animated: Bool) {
-        let bg = isHovered ? DesignTokens.nsCardSurface.cgColor : NSColor.clear.cgColor
-        let border = isHovered ? DesignTokens.nsElevatedBorder.cgColor : NSColor.clear.cgColor
+        let bg = isSelected
+            ? DesignTokens.nsAccent.withAlphaComponent(0.13).cgColor
+            : (isHovered ? DesignTokens.nsCardSurface.cgColor : NSColor.clear.cgColor)
+        let border = isSelected
+            ? DesignTokens.nsAccent.withAlphaComponent(0.55).cgColor
+            : (isHovered ? DesignTokens.nsElevatedBorder.cgColor : NSColor.clear.cgColor)
         let apply = {
             self.cardRoot.layer?.backgroundColor = bg
             self.cardRoot.layer?.borderColor = border
@@ -996,9 +1089,9 @@ final class MacLibraryViewController: NSViewController,
     private let breadcrumbItemsStack = NSStackView()
 
     private let gridScroll = MacSwipeableLibraryScrollView()
-    private let gridView = NSCollectionView()
+    private let gridView = MacKeyboardCollectionView()
     private let docScroll = MacSwipeableLibraryScrollView()
-    private let docTable = NSTableView()
+    private let docTable = MacKeyboardTableView()
 
     private let emptyCard = NSView()
     private let emptyIcon = NSImageView()
@@ -1259,6 +1352,10 @@ final class MacLibraryViewController: NSViewController,
         gridView.register(MacDocumentGridItem.self, forItemWithIdentifier: MacDocumentGridItem.reuseID)
         gridView.dataSource = self
         gridView.delegate = self
+        gridView.onOpenSelected = { [weak self] in self?.openSelectedGridEntry() }
+        gridView.onNavigateBack = { [weak self] in self?.navigateBackFolder() }
+        gridView.onFocusSearch = { [weak self] in self?.focusSearchField() }
+        gridView.onEscape = { [weak self] in self?.clearSearchAndFocusItems() }
 
         gridScroll.translatesAutoresizingMaskIntoConstraints = false
         gridScroll.documentView = gridView
@@ -1286,6 +1383,10 @@ final class MacLibraryViewController: NSViewController,
         docTable.target = self
         docTable.doubleAction = #selector(tableDoubleClicked)
         docTable.menu = makeTableContextMenu()
+        docTable.onOpenSelected = { [weak self] in self?.openSelectedTableRow() }
+        docTable.onNavigateBack = { [weak self] in self?.navigateBackFolder() }
+        docTable.onFocusSearch = { [weak self] in self?.focusSearchField() }
+        docTable.onEscape = { [weak self] in self?.clearSearchAndFocusItems() }
 
         docScroll.translatesAutoresizingMaskIntoConstraints = false
         docScroll.documentView = docTable
@@ -1487,6 +1588,67 @@ final class MacLibraryViewController: NSViewController,
 
     func focusSearchField() {
         view.window?.makeFirstResponder(searchField)
+    }
+
+    func focusContentListOrGrid() {
+        if MacPreferences.shared.libraryDisplayMode == .grid {
+            view.window?.makeFirstResponder(gridView)
+            if gridView.selectionIndexPaths.isEmpty && !gridEntries.isEmpty {
+                let firstIdx = (gridEntries.count > 1) ? 1 : 0
+                let ip = IndexPath(item: firstIdx, section: 0)
+                gridView.selectItems(at: [ip], scrollPosition: .nearestHorizontalEdge)
+            }
+        } else {
+            view.window?.makeFirstResponder(docTable)
+            if docTable.selectedRow < 0 && !listRows.isEmpty {
+                docTable.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+                docTable.scrollRowToVisible(0)
+            }
+        }
+    }
+
+    private func clearSearchAndFocusItems() {
+        if !searchField.stringValue.isEmpty {
+            searchDebounce?.cancel()
+            searchField.stringValue = ""
+            rebuildVisibleEntries()
+        }
+        focusContentListOrGrid()
+    }
+
+    private func openSelectedGridEntry() {
+        guard let ip = gridView.selectionIndexPaths.first,
+              ip.item >= 0, ip.item < gridEntries.count else {
+            return
+        }
+        switch gridEntries[ip.item] {
+        case .newTile(let isJournals):
+            if isJournals {
+                createJournalAction()
+            } else {
+                showNewCreationMenu(anchoredTo: gridView)
+            }
+        case .folder(let folder):
+            openFolder(folder.relativePath)
+        case .document(let item):
+            openPDFItem(item)
+        }
+    }
+
+    private func openSelectedTableRow() {
+        tableDoubleClicked()
+    }
+
+    func createNotebookFromShortcut() {
+        createNotebookAction()
+    }
+
+    func createJournalFromShortcut() {
+        createJournalAction()
+    }
+
+    func createFolderFromShortcut() {
+        createFolderAction()
     }
 
     func setDisplayMode(_ mode: MacLibraryDisplayMode) {
@@ -2000,6 +2162,20 @@ final class MacLibraryViewController: NSViewController,
         }
         searchDebounce = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: work)
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        guard control === searchField else { return false }
+        if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+            clearSearchAndFocusItems()
+            return true
+        }
+        if commandSelector == #selector(NSResponder.moveDown(_:)) ||
+           commandSelector == #selector(NSResponder.insertNewline(_:)) {
+            focusContentListOrGrid()
+            return true
+        }
+        return false
     }
 
     @objc private func tableDoubleClicked() {

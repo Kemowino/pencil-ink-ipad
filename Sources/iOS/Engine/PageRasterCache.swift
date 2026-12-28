@@ -358,6 +358,11 @@ final class PageRasterCache {
         decodeLock.unlock()
     }
 
+    /// Drains queued background SSD writes deterministically (used by XCTest suites to avoid timing sleeps).
+    func waitForPendingDiskWritesForTesting() {
+        diskQueue.sync {}
+    }
+
     func clearAllCaches(completion: (() -> Void)? = nil) {
         ramCache.removeAllObjects()
         purgeSurfacePool()
@@ -521,6 +526,7 @@ final class PageRasterCache {
         if alreadyOnDisk { return }
 
         let url = diskDirURL.appendingPathComponent(filename, isDirectory: false)
+        try? FileManager.default.createDirectory(at: diskDirURL, withIntermediateDirectories: true)
         var data = Data(capacity: Self.headerSize + blob.lz4Data.count)
         appendLE(&data, Self.diskMagic)
         appendLE(&data, Self.diskFormatVersion)

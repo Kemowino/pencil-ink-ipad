@@ -266,19 +266,82 @@ private final class InkScrollView: UIScrollView {
 }
 
 
+/// Hardware-keyboard-aware `UITextView` subclass supporting `Cmd+B` bold toggle,
+/// `Tab` / `Shift+Tab` 4-space indentation, and `Esc` / `Cmd+Return` commit.
+private final class LineSnappedUITextView: UITextView {
+    var onCommitShortcut: (() -> Void)?
+    var onToggleBoldShortcut: (() -> Void)?
+
+    override var keyCommands: [UIKeyCommand]? {
+        var cmds: [UIKeyCommand] = []
+        let bold = UIKeyCommand(input: "b", modifierFlags: .command, action: #selector(handleBoldKey))
+        bold.wantsPriorityOverSystemBehavior = true
+        cmds.append(bold)
+
+        let tab = UIKeyCommand(input: "\t", modifierFlags: [], action: #selector(handleTabKey))
+        tab.wantsPriorityOverSystemBehavior = true
+        cmds.append(tab)
+
+        let shiftTab = UIKeyCommand(input: "\t", modifierFlags: .shift, action: #selector(handleShiftTabKey))
+        shiftTab.wantsPriorityOverSystemBehavior = true
+        cmds.append(shiftTab)
+
+        let esc = UIKeyCommand(input: UIKeyCommand.inputEscape, modifierFlags: [], action: #selector(handleCommitKey))
+        esc.wantsPriorityOverSystemBehavior = true
+        cmds.append(esc)
+
+        let cmdEnter = UIKeyCommand(input: "\r", modifierFlags: .command, action: #selector(handleCommitKey))
+        cmdEnter.wantsPriorityOverSystemBehavior = true
+        cmds.append(cmdEnter)
+
+        return cmds + (super.keyCommands ?? [])
+    }
+
+    @objc private func handleBoldKey() {
+        onToggleBoldShortcut?()
+    }
+
+    @objc private func handleCommitKey() {
+        onCommitShortcut?()
+    }
+
+    @objc private func handleTabKey() {
+        insertText("    ")
+    }
+
+    @objc private func handleShiftTabKey() {
+        let sel = selectedRange
+        let ns = (text ?? "") as NSString
+        let lineRange = ns.lineRange(for: sel)
+        let lineStr = ns.substring(with: lineRange)
+        var removeCount = 0
+        for ch in lineStr {
+            if ch == " " && removeCount < 4 { removeCount += 1 } else { break }
+        }
+        guard removeCount > 0,
+              let startPos = position(from: beginningOfDocument, offset: lineRange.location),
+              let endPos = position(from: startPos, offset: removeCount),
+              let rng = textRange(from: startPos, to: endPos) else { return }
+        replace(rng, withText: "")
+    }
+}
+
 /// Interactive Goodnotes-style inline text box editor hosted directly on `documentContainer`.
 private final class InlineTextBoxEditorView: UIView, UITextViewDelegate {
     var pageKey: String
     var pageFrame: CGRect
+    var slot: PageSlot?
+    var isHobonichi: Bool
     var box: InkTextBox
     var originalBox: InkTextBox?
 
     var onChanged: ((InkTextBox) -> Void)?
     var onCommitRequested: (() -> Void)?
+    var onBoldToggled: ((Bool) -> Void)?
 
     private let dragBar = UIView()
     private let gripPill = UIView()
-    private let textView = UITextView()
+    private let textView = LineSnappedUITextView()
     private let resizeHandle = UIView()
     private let borderLayer = CAShapeLayer()
     private let dragBarHeight: CGFloat = 18
@@ -286,9 +349,11 @@ private final class InlineTextBoxEditorView: UIView, UITextViewDelegate {
     private var dragStartOrigin: CGPoint = .zero
     private var resizeStartWidth: CGFloat = 220
 
-    init(pageKey: String, pageFrame: CGRect, box: InkTextBox, originalBox: InkTextBox?) {
+    init(pageKey: String, pageFrame: CGRect, slot: PageSlot?, isHobonichi: Bool, box: InkTextBox, originalBox: InkTextBox?) {
         self.pageKey = pageKey
         self.pageFrame = pageFrame
+        self.slot = slot
+        self.isHobonichi = isHobonichi
         self.box = box
         self.originalBox = originalBox
         super.init(frame: .zero)
@@ -330,11 +395,28 @@ private final class InlineTextBoxEditorView: UIView, UITextViewDelegate {
         textView.delegate = self
         textView.backgroundColor = .clear
         textView.isScrollEnabled = false
-        textView.textContainerInset = UIEdgeInsets(top: 4, left: 6, bottom: 4, right: 6)
+        textView.textContainerInset = UIEdgeInsets(
+            top: TemplateLineGrid.padY,
+            left: TemplateLineGrid.padX,
+            bottom: TemplateLineGrid.padY,
+            right: TemplateLineGrid.padX
+        )
         textView.textContainer.lineFragmentPadding = 0
         textView.autocorrectionType = .default
         textView.spellCheckingType = .default
         textView.text = box.text
+        textView.onCommitShortcut = { [weak self] in
+            self?.onCommitRequested?()
+        }
+        textView.onToggleBoldShortcut = { [weak self] in
+            guard let self else { return }
+            let nextBold = !(self.box.bold == true)
+            self.box.bold = nextBold
+            self.box.t = Int64(Date().timeIntervalSince1970 * 1000)
+            self.applyStyling()
+            self.onBoldToggled?(nextBold)
+            self.onChanged?(self.box)
+        }
         addSubview(textView)
 
         // Right-edge circular resize handle
@@ -355,10 +437,29 @@ private final class InlineTextBoxEditorView: UIView, UITextViewDelegate {
     }
 
     func applyStyling() {
-        textView.font = box.resolvedUIFont()
-        textView.textColor = UIColor.cached(hex: box.color)
+        let font = box.resolvedUIFont()
+        let textColor = UIColor.cached(hex: box.color)
+        let para = box.resolvedParagraphStyle(scale: 1.0)
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: textColor,
+            .paragraphStyle: para
+        ]
+        textView.font = font
+        textView.textColor = textColor
+        textView.typingAttributes = attrs
+        if let raw = textView.text, !raw.isEmpty {
+            let sel = textView.selectedRange
+            textView.attributedText = NSAttributedString(string: raw, attributes: attrs)
+            let maxLen = (textView.text ?? "").utf16.count
+            textView.selectedRange = NSRange(location: min(sel.location, maxLen), length: min(sel.length, max(0, maxLen - min(sel.location, maxLen))))
+        }
         textView.tintColor = UIColor.systemBlue
-        if let bgHex = box.bgColor, !bgHex.isEmpty {
+        let isLineSnappedClear = (box.lineHeight ?? 0) > 0 && (box.bgColor == nil || box.bgColor!.isEmpty)
+        if isLineSnappedClear {
+            textView.backgroundColor = .clear
+            textView.layer.cornerRadius = 5
+        } else if let bgHex = box.bgColor, !bgHex.isEmpty {
             textView.backgroundColor = UIColor.cached(hex: bgHex).withAlphaComponent(0.88)
             textView.layer.cornerRadius = 5
         } else {
@@ -387,6 +488,14 @@ private final class InlineTextBoxEditorView: UIView, UITextViewDelegate {
     }
 
     func textViewDidChange(_ textView: UITextView) {
+        if (box.lineHeight ?? 0) > 0, textView.textStorage.length > 0 {
+            let para = box.resolvedParagraphStyle(scale: 1.0)
+            let sel = textView.selectedRange
+            textView.textStorage.beginEditing()
+            textView.textStorage.addAttribute(.paragraphStyle, value: para, range: NSRange(location: 0, length: textView.textStorage.length))
+            textView.textStorage.endEditing()
+            textView.selectedRange = sel
+        }
         box.text = textView.text ?? ""
         box.t = Int64(Date().timeIntervalSince1970 * 1000)
         updateFrameFromBox()
@@ -401,7 +510,19 @@ private final class InlineTextBoxEditorView: UIView, UITextViewDelegate {
         case .changed:
             let tr = gr.translation(in: parent)
             let nx = max(4, min(pageFrame.width - CGFloat(box.w) - 4, dragStartOrigin.x + tr.x))
-            let ny = max(4, min(pageFrame.height - 28, dragStartOrigin.y + tr.y))
+            let rawNY = max(4, min(pageFrame.height - 28, dragStartOrigin.y + tr.y))
+            let ny: CGFloat
+            if let s = slot {
+                ny = TemplateLineGrid.snappedDragY(
+                    rawY: rawNY,
+                    referenceX: nx,
+                    slot: s,
+                    isHobonichi: isHobonichi,
+                    lineHeight: box.lineHeight
+                )
+            } else {
+                ny = rawNY
+            }
             box.x = (Double(nx) * 100).rounded() / 100
             box.y = (Double(ny) * 100).rounded() / 100
             box.t = Int64(Date().timeIntervalSince1970 * 1000)
@@ -709,26 +830,82 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
 
     override var canBecomeFirstResponder: Bool { true }
 
+    private static func containsTextInputFirstResponder(in root: UIView) -> Bool {
+        if (root is UITextView || root is UITextField) && root.isFirstResponder {
+            return true
+        }
+        for sub in root.subviews {
+            if containsTextInputFirstResponder(in: sub) { return true }
+        }
+        return false
+    }
+
+    private func isTextInputFirstResponder() -> Bool {
+        if activeTextEditor != nil { return true }
+        if presentedViewController != nil { return true }
+        guard let win = viewIfLoaded?.window else { return false }
+        return Self.containsTextInputFirstResponder(in: win)
+    }
+
     override var keyCommands: [UIKeyCommand]? {
-        [
+        if isTextInputFirstResponder() {
+            return [
+                UIKeyCommand(input: UIKeyCommand.inputEscape, modifierFlags: [], action: #selector(kbEscape)),
+                UIKeyCommand(input: "\r", modifierFlags: .command, action: #selector(kbEscape))
+            ]
+        }
+
+        let scrollDown = UIKeyCommand(input: " ", modifierFlags: [], action: #selector(kbScrollPageDown))
+        scrollDown.wantsPriorityOverSystemBehavior = true
+        let scrollUp = UIKeyCommand(input: " ", modifierFlags: .shift, action: #selector(kbScrollPageUp))
+        scrollUp.wantsPriorityOverSystemBehavior = true
+        let pageDown = UIKeyCommand(input: UIKeyCommand.inputPageDown, modifierFlags: [], action: #selector(kbScrollPageDown))
+        pageDown.wantsPriorityOverSystemBehavior = true
+        let pageUp = UIKeyCommand(input: UIKeyCommand.inputPageUp, modifierFlags: [], action: #selector(kbScrollPageUp))
+        pageUp.wantsPriorityOverSystemBehavior = true
+        let arrowDown = UIKeyCommand(input: UIKeyCommand.inputDownArrow, modifierFlags: [], action: #selector(kbScrollLineDown))
+        arrowDown.wantsPriorityOverSystemBehavior = true
+        let arrowUp = UIKeyCommand(input: UIKeyCommand.inputUpArrow, modifierFlags: [], action: #selector(kbScrollLineUp))
+        arrowUp.wantsPriorityOverSystemBehavior = true
+
+        return [
             UIKeyCommand(input: "z", modifierFlags: .command, action: #selector(kbUndo)),
             UIKeyCommand(input: "z", modifierFlags: [.command, .shift], action: #selector(kbRedo)),
             UIKeyCommand(input: "=", modifierFlags: .command, action: #selector(kbZoomIn)),
             UIKeyCommand(input: "+", modifierFlags: .command, action: #selector(kbZoomIn)),
             UIKeyCommand(input: "-", modifierFlags: .command, action: #selector(kbZoomOut)),
             UIKeyCommand(input: "0", modifierFlags: .command, action: #selector(kbResetZoom)),
+            UIKeyCommand(input: "d", modifierFlags: .command, action: #selector(kbToggleBookmark)),
             UIKeyCommand(input: UIKeyCommand.inputEscape, modifierFlags: [], action: #selector(kbEscape)),
-            UIKeyCommand(input: "\r", modifierFlags: .command, action: #selector(kbEscape))
+            UIKeyCommand(input: "\r", modifierFlags: .command, action: #selector(kbEscape)),
+            // Single-key tool switches (strictly disabled while editing text)
+            UIKeyCommand(input: "1", modifierFlags: [], action: #selector(kbToolHand)),
+            UIKeyCommand(input: "r", modifierFlags: [], action: #selector(kbToolHand)),
+            UIKeyCommand(input: "2", modifierFlags: [], action: #selector(kbToolPen)),
+            UIKeyCommand(input: "p", modifierFlags: [], action: #selector(kbToolPen)),
+            UIKeyCommand(input: "3", modifierFlags: [], action: #selector(kbToolHighlighter)),
+            UIKeyCommand(input: "h", modifierFlags: [], action: #selector(kbToolHighlighter)),
+            UIKeyCommand(input: "4", modifierFlags: [], action: #selector(kbToolEraser)),
+            UIKeyCommand(input: "e", modifierFlags: [], action: #selector(kbToolEraser)),
+            UIKeyCommand(input: "5", modifierFlags: [], action: #selector(kbToolText)),
+            UIKeyCommand(input: "t", modifierFlags: [], action: #selector(kbToolText)),
+            UIKeyCommand(input: "6", modifierFlags: [], action: #selector(kbToolLaser)),
+            UIKeyCommand(input: "l", modifierFlags: [], action: #selector(kbToolLaser)),
+            // Size stepping
+            UIKeyCommand(input: "[", modifierFlags: [], action: #selector(kbSizeDown)),
+            UIKeyCommand(input: "]", modifierFlags: [], action: #selector(kbSizeUp)),
+            // Keyboard scrolling
+            scrollDown, scrollUp, pageDown, pageUp, arrowDown, arrowUp
         ]
     }
 
     @objc private func kbUndo() {
-        guard activeTextEditor == nil else { return }
+        guard !isTextInputFirstResponder() else { return }
         performUndo()
     }
 
     @objc private func kbRedo() {
-        guard activeTextEditor == nil else { return }
+        guard !isTextInputFirstResponder() else { return }
         performRedo()
     }
 
@@ -744,6 +921,102 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
 
     @objc private func kbResetZoom() {
         resetZoom()
+    }
+
+    @objc private func kbToggleBookmark() {
+        guard !isTextInputFirstResponder() else { return }
+        toggleBookmarkForCurrentPage()
+    }
+
+    @objc private func kbToolHand() { guard !isTextInputFirstResponder() else { return }; selectToolFromShortcut(.hand) }
+    @objc private func kbToolPen() { guard !isTextInputFirstResponder() else { return }; selectToolFromShortcut(.pen) }
+    @objc private func kbToolHighlighter() { guard !isTextInputFirstResponder() else { return }; selectToolFromShortcut(.highlighter) }
+    @objc private func kbToolEraser() { guard !isTextInputFirstResponder() else { return }; selectToolFromShortcut(.eraser) }
+    @objc private func kbToolText() { guard !isTextInputFirstResponder() else { return }; selectToolFromShortcut(.text) }
+    @objc private func kbToolLaser() { guard !isTextInputFirstResponder() else { return }; selectToolFromShortcut(.laser) }
+
+    @objc private func kbSizeDown() {
+        guard !isTextInputFirstResponder() else { return }
+        stepActiveToolSize(delta: -1)
+    }
+
+    @objc private func kbSizeUp() {
+        guard !isTextInputFirstResponder() else { return }
+        stepActiveToolSize(delta: 1)
+    }
+
+    @objc private func kbScrollPageDown() {
+        guard !isTextInputFirstResponder() else { return }
+        scrollBy(dy: max(180, scrollView.bounds.height * 0.85))
+    }
+
+    @objc private func kbScrollPageUp() {
+        guard !isTextInputFirstResponder() else { return }
+        scrollBy(dy: -max(180, scrollView.bounds.height * 0.85))
+    }
+
+    @objc private func kbScrollLineDown() {
+        guard !isTextInputFirstResponder() else { return }
+        scrollBy(dy: 120)
+    }
+
+    @objc private func kbScrollLineUp() {
+        guard !isTextInputFirstResponder() else { return }
+        scrollBy(dy: -120)
+    }
+
+    func selectToolFromShortcut(_ newTool: DrawingTool) {
+        toolState.tool = newTool
+        onToolChanged(to: newTool)
+        let label: String
+        switch newTool {
+        case .hand: label = "Read / Hand"
+        case .pen: label = "Pen"
+        case .highlighter: label = "Highlighter"
+        case .eraser: label = "Eraser"
+        case .text: label = "Text"
+        case .laser: label = "Laser"
+        case .lasso: label = "Lasso"
+        }
+        toolState.showToast(label)
+    }
+
+    func stepActiveToolSize(delta: Int) {
+        guard delta != 0 else { return }
+        switch toolState.tool {
+        case .pen:
+            guard !toolState.penSizes.isEmpty else { return }
+            let next = max(0, min(toolState.penSizes.count - 1, toolState.penSizeIndex + delta))
+            guard next != toolState.penSizeIndex else { return }
+            toolState.penSizeIndex = next
+            toolState.showToast(String(format: "Pen %.1f pt", toolState.penSizes[next]))
+        case .highlighter:
+            guard !toolState.hlSizes.isEmpty else { return }
+            let next = max(0, min(toolState.hlSizes.count - 1, toolState.hlSizeIndex + delta))
+            guard next != toolState.hlSizeIndex else { return }
+            toolState.hlSizeIndex = next
+            toolState.showToast(String(format: "Highlighter %.0f pt", toolState.hlSizes[next]))
+        case .eraser:
+            guard !toolState.eraserSizes.isEmpty else { return }
+            let next = max(0, min(toolState.eraserSizes.count - 1, toolState.eraserSizeIndex + delta))
+            guard next != toolState.eraserSizeIndex else { return }
+            toolState.eraserSizeIndex = next
+            toolState.showToast(String(format: "Eraser %.0f pt", toolState.eraserSizes[next]))
+        case .text:
+            let next = max(10.0, min(64.0, toolState.textSize + Double(delta * 2)))
+            guard next != toolState.textSize else { return }
+            toolState.textSize = next
+            toolState.showToast("Text \(Int(next)) pt")
+        default:
+            break
+        }
+    }
+
+    private func scrollBy(dy: CGFloat) {
+        let minY = -scrollView.contentInset.top
+        let maxY = max(minY, scrollView.contentSize.height - scrollView.bounds.height + scrollView.contentInset.bottom)
+        let targetY = max(minY, min(maxY, scrollView.contentOffset.y + dy))
+        scrollView.setContentOffset(CGPoint(x: scrollView.contentOffset.x, y: targetY), animated: true)
     }
 
     @objc private func kbEscape() {
@@ -3010,20 +3283,20 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
             }
         }
 
-        // Otherwise create a brand new text box right where the user tapped!
-        let boxW = min(240.0, max(120.0, Double(pv.pageSize.width) - 24.0))
-        let clampedX = max(10.0, min(Double(pv.pageSize.width) - boxW - 10.0, Double(localPt.x) - 10.0))
-        let clampedY = max(10.0, min(Double(pv.pageSize.height) - 36.0, Double(localPt.y) - 10.0))
+        // Otherwise create a brand new text box snapped cleanly to the page's printed line grid!
+        let slot = pageSlots[idx]
+        let placement = TemplateLineGrid.placement(for: localPt, slot: slot, isHobonichi: isHoboDoc)
         let fresh = InkTextBox(
-            x: (clampedX * 100).rounded() / 100,
-            y: (clampedY * 100).rounded() / 100,
-            w: (boxW * 100).rounded() / 100,
+            x: Double(placement.origin.x),
+            y: Double(placement.origin.y),
+            w: placement.width,
             text: "",
-            fontSize: toolState.textSize,
+            fontSize: placement.recommendedFontSize ?? toolState.textSize,
             color: toolState.activeTextColorHex,
             fontName: toolState.textFont.rawValue,
             bold: toolState.textBold,
-            bgColor: toolState.textBgHex.isEmpty ? nil : toolState.textBgHex
+            bgColor: toolState.textBgHex.isEmpty ? nil : toolState.textBgHex,
+            lineHeight: placement.lineHeight
         )
         openTextBoxEditor(for: fresh, original: nil, on: pv, pageFrame: frame)
     }
@@ -3042,9 +3315,12 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         toolState.textBold = (box.bold == true)
         toolState.textBgHex = box.bgColor ?? ""
 
+        let slot = slotIndexByKey[pv.pageKey].flatMap { pageSlots.indices.contains($0) ? pageSlots[$0] : nil }
         let editor = InlineTextBoxEditorView(
             pageKey: pv.pageKey,
             pageFrame: pageFrame,
+            slot: slot,
+            isHobonichi: isHoboDoc,
             box: box,
             originalBox: original
         )
@@ -3053,6 +3329,9 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
             guard let self else { return }
             self.idleCheckTimer?.cancel()
             self.syncManager?.cancelScheduledSync(for: self.relativePath)
+        }
+        editor.onBoldToggled = { [weak self] isBold in
+            self?.toolState.textBold = isBold
         }
         editor.onCommitRequested = { [weak self] in
             self?.commitActiveTextBox()
@@ -3118,7 +3397,8 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
                            || orig.x != finalBox.x || orig.y != finalBox.y || orig.w != finalBox.w
                            || orig.fontSize != finalBox.fontSize || orig.color != finalBox.color
                            || orig.fontName != finalBox.fontName || orig.bold != finalBox.bold
-                           || orig.bgColor != finalBox.bgColor)
+                           || orig.bgColor != finalBox.bgColor
+                           || orig.lineHeight != finalBox.lineHeight)
             if changed {
                 list.removeAll { $0.id == orig.id }
                 list.append(finalBox)

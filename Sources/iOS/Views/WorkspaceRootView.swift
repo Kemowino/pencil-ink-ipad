@@ -6,6 +6,10 @@ struct WorkspaceRootView: View {
     @EnvironmentObject var tabManager: TabManager
     @EnvironmentObject var incomingFiles: IncomingFileManager
     @EnvironmentObject var settings: AppSettings
+    @State private var showCommandPalette = false
+    @State private var pendingPaletteTarget: CommandPaletteTarget? = nil
+    @State private var showPaletteNewNotebook = false
+    @State private var showPaletteNewHobonichi = false
 
     private var shouldShowTabBar: Bool {
         settings.showTabBar && !tabManager.tabs.isEmpty
@@ -51,12 +55,19 @@ struct WorkspaceRootView: View {
             }
         }
         .background(
-            Button("") {
-                if let aid = tabManager.activeTabID {
-                    tabManager.closeTab(aid)
+            Group {
+                Button("") {
+                    if let aid = tabManager.activeTabID {
+                        tabManager.closeTab(aid)
+                    }
                 }
+                .keyboardShortcut("w", modifiers: .command)
+
+                Button("") {
+                    showCommandPalette = true
+                }
+                .keyboardShortcut("k", modifiers: .command)
             }
-            .keyboardShortcut("w", modifiers: .command)
             .opacity(0)
             .allowsHitTesting(false)
         )
@@ -82,6 +93,33 @@ struct WorkspaceRootView: View {
                 }
             }
         }
+        .sheet(isPresented: $showCommandPalette, onDismiss: {
+            guard let target = pendingPaletteTarget else { return }
+            pendingPaletteTarget = nil
+            handleCommandPaletteTarget(target)
+        }) {
+            CommandPaletteSheet(
+                candidates: buildCommandPaletteCandidates(),
+                maxPageCount: tabManager.activeTab?.toolState.totalPages
+            ) { target in
+                pendingPaletteTarget = target
+            }
+            .preferredColorScheme(settings.appTheme.preferredColorScheme)
+        }
+        .sheet(isPresented: $showPaletteNewNotebook) {
+            NewNotebookSheet(vault: vault, targetFolder: "") { url, rel in
+                syncManagerRef.uploadNewBookToDrive(pdfURL: url, relativePath: rel)
+                tabManager.openDocument(url: url, relativePath: rel, isHobonichi: false, vault: vault)
+            }
+            .preferredColorScheme(settings.appTheme.preferredColorScheme)
+        }
+        .sheet(isPresented: $showPaletteNewHobonichi) {
+            NewHobonichiSheet(vault: vault, targetFolder: "Journals") { url, rel in
+                syncManagerRef.uploadNewBookToDrive(pdfURL: url, relativePath: rel)
+                tabManager.openDocument(url: url, relativePath: rel, isHobonichi: true, vault: vault)
+            }
+            .preferredColorScheme(settings.appTheme.preferredColorScheme)
+        }
         .sheet(item: $incomingFiles.pendingFile, onDismiss: {
             incomingFiles.handleSheetDismissed()
         }) { incoming in
@@ -95,6 +133,87 @@ struct WorkspaceRootView: View {
             Button("OK", role: .cancel) { incomingFiles.stagingError = nil }
         } message: {
             Text(incomingFiles.stagingError ?? "")
+        }
+    }
+
+    private func buildCommandPaletteCandidates() -> [CommandPaletteCandidate] {
+        var candidates: [CommandPaletteCandidate] = []
+        candidates.reserveCapacity(tabManager.tabs.count + vault.pdfs.count + 16)
+
+        for tab in tabManager.tabs {
+            candidates.append(CommandPaletteCandidate(
+                id: "tab:\(tab.id)",
+                title: tab.title,
+                subtitle: tab.id == tabManager.activeTabID ? "Active Tab" : (tab.relativePath.isEmpty ? "Open Tab" : tab.relativePath),
+                iconName: tab.isHobonichi ? "calendar" : "doc.text",
+                target: .openTab(tab.id),
+                category: .tab,
+                keywords: tab.relativePath,
+                baseBoost: tab.id == tabManager.activeTabID ? 20 : 10
+            ))
+        }
+
+        candidates.append(contentsOf: CommandPaletteEngine.defaultActions(
+            hasOpenDocument: tabManager.activeTab != nil,
+            isPadPlatform: true
+        ))
+
+        for pdf in vault.pdfs {
+            candidates.append(CommandPaletteCandidate(
+                id: "book:\(pdf.relativePath)",
+                title: pdf.name,
+                subtitle: pdf.relativeFolder.isEmpty ? "Vault Root" : pdf.relativeFolder,
+                iconName: pdf.isHobonichi ? "book.closed.fill" : "doc.richtext",
+                target: .openBook(relativePath: pdf.relativePath),
+                category: .book,
+                keywords: pdf.relativePath
+            ))
+        }
+
+        return candidates
+    }
+
+    private func handleCommandPaletteTarget(_ target: CommandPaletteTarget) {
+        switch target {
+        case .goToPage(let page):
+            tabManager.activeTab?.controllerBox.vc?.jumpToPage(page, animated: true)
+        case .openTab(let tabID):
+            tabManager.selectTab(tabID)
+        case .openBook(let relPath):
+            if let item = vault.pdfs.first(where: { $0.relativePath == relPath }) {
+                tabManager.openDocument(
+                    url: item.url,
+                    relativePath: item.relativePath,
+                    title: item.name,
+                    isHobonichi: item.isHobonichi,
+                    vault: vault
+                )
+            }
+        case .newRuledNotebook:
+            showPaletteNewNotebook = true
+        case .newHobonichiJournal:
+            showPaletteNewHobonichi = true
+        case .toggleBookmark:
+            tabManager.activeTab?.controllerBox.vc?.toggleBookmarkForCurrentPage()
+        case .fitToWidth:
+            tabManager.activeTab?.controllerBox.vc?.resetZoom()
+        case .switchTool(let toolKey):
+            guard let vc = tabManager.activeTab?.controllerBox.vc else { return }
+            switch toolKey {
+            case "read": vc.selectToolFromShortcut(.hand)
+            case "pen": vc.selectToolFromShortcut(.pen)
+            case "highlight": vc.selectToolFromShortcut(.highlighter)
+            case "eraser": vc.selectToolFromShortcut(.eraser)
+            case "text": vc.selectToolFromShortcut(.text)
+            case "laser": vc.selectToolFromShortcut(.laser)
+            default: break
+            }
+        case .syncNow:
+            if let active = tabManager.activeTab {
+                active.controllerBox.vc?.syncNowWithDrive(silent: false, forceFolderScan: true)
+            } else if vault.vaultURL != nil {
+                Task { _ = await syncManagerRef.syncVault(vault: vault, force: true) }
+            }
         }
     }
 }

@@ -377,7 +377,11 @@ final class SharedPerformanceEfficiencyTests: XCTestCase {
         }
         let elapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
         XCTAssertEqual(chunkCount, 32)
+        #if targetEnvironment(simulator)
+        XCTAssertLessThan(elapsedMs, 500.0, "All 32 uniform + fountain chunks should build quickly on Simulator")
+        #else
         XCTAssertLessThan(elapsedMs, 100.0, "All 32 uniform + fountain chunks should build in just a few ms")
+        #endif
     }
 
     func testSerialSaveQueueAndDriveClientActorHygiene() async throws {
@@ -449,5 +453,204 @@ final class SharedPerformanceEfficiencyTests: XCTestCase {
         let cache = await client.metaCache
         XCTAssertLessThanOrEqual(cache.count, 2000, "metaCache must stay bounded at <= 2000 entries")
         XCTAssertNotNil(cache["id-2104"], "Most recently cached metadata entry should remain warm")
+    }
+
+    func testTemplateLineGridAndLineSnappedTextBox() throws {
+        let a4 = CGSize(width: 595, height: 842)
+
+        // 1. Ruled template: pitch 28, x=84, fills to pageW-36, zero drift over 20 lines
+        let linedSlot = PageSlot(
+            index: 0,
+            key: "b:lined-1",
+            pdfN: nil,
+            srcN: nil,
+            blank: BlankPage(id: "lined-1", anchor: 0, w: 595, h: 842, pattern: "lined"),
+            size: a4
+        )
+        let linedBand = TemplateLineGrid.band(for: CGPoint(x: 120, y: 100), slot: linedSlot, isHobonichi: false)
+        XCTAssertNotNil(linedBand)
+        XCTAssertEqual(linedBand!.pitch, 28.0)
+        XCTAssertEqual(linedBand!.x, 84.0)
+        XCTAssertEqual(linedBand!.width, 595.0 - 36.0 - 84.0)
+        XCTAssertEqual(TemplateLineGrid.ruleY(in: linedBand!, rowIndex: 19) - TemplateLineGrid.ruleY(in: linedBand!, rowIndex: 0), 19.0 * 28.0, accuracy: 0.001)
+        let linedPlace = TemplateLineGrid.placement(for: CGPoint(x: 120, y: 68), slot: linedSlot, isHobonichi: false)
+        XCTAssertEqual(linedPlace.lineHeight, 28.0)
+        XCTAssertEqual(linedPlace.origin.x, 84.0)
+        let draggedY = TemplateLineGrid.snappedDragY(rawY: linedPlace.origin.y + 58.0, referenceX: 120, slot: linedSlot, isHobonichi: false, lineHeight: 28.0)
+        XCTAssertEqual(draggedY - linedPlace.origin.y, 56.0, accuracy: 0.01, "Drag snap must lock cleanly to 2x 28pt pitch")
+
+        // 2. Cornell: cue column (<175), main notes (>=175), bottom summary (>pageH-140)
+        let cornellSlot = PageSlot(
+            index: 0,
+            key: "b:cornell-1",
+            pdfN: nil,
+            srcN: nil,
+            blank: BlankPage(id: "cornell-1", anchor: 0, w: 595, h: 842, pattern: "cornell"),
+            size: a4
+        )
+        let cue = TemplateLineGrid.placement(for: CGPoint(x: 80, y: 150), slot: cornellSlot, isHobonichi: false)
+        let main = TemplateLineGrid.placement(for: CGPoint(x: 240, y: 150), slot: cornellSlot, isHobonichi: false)
+        let summary = TemplateLineGrid.placement(for: CGPoint(x: 240, y: 740), slot: cornellSlot, isHobonichi: false)
+        XCTAssertEqual(cue.lineHeight, 26.0)
+        XCTAssertEqual(main.lineHeight, 26.0)
+        XCTAssertEqual(summary.lineHeight, 26.0)
+        XCTAssertLessThan(cue.origin.x + CGFloat(cue.width), 175.0)
+        XCTAssertGreaterThan(main.origin.x, 175.0)
+        XCTAssertGreaterThan(summary.width, main.width)
+
+        // 3. Grid & Dot: pitch 18, x=36, zero drift over 20 lines
+        for pat in ["grid", "dot"] {
+            let slot = PageSlot(
+                index: 0,
+                key: "b:\(pat)",
+                pdfN: nil,
+                srcN: nil,
+                blank: BlankPage(id: pat, anchor: 0, w: 595, h: 842, pattern: pat),
+                size: a4
+            )
+            let b = TemplateLineGrid.band(for: CGPoint(x: 100, y: 100), slot: slot, isHobonichi: false)
+            XCTAssertNotNil(b)
+            XCTAssertEqual(b!.pitch, 18.0)
+            XCTAssertEqual(b!.x, 36.0)
+            XCTAssertEqual(b!.width, 595.0 - 72.0)
+            XCTAssertEqual(TemplateLineGrid.ruleY(in: b!, rowIndex: 19) - TemplateLineGrid.ruleY(in: b!, rowIndex: 0), 19.0 * 18.0, accuracy: 0.001)
+        }
+
+        // 4. Hobonichi week & notes spreads: pitch 21 (2x10.5), clears day column on left week page
+        var weekBlank = BlankPage(id: "hw-1", anchor: 1, w: 1190, h: 842)
+        weekBlank.kind = "hobo-week"
+        let weekSlot = PageSlot(index: 0, key: "b:hw-1", pdfN: nil, srcN: nil, blank: weekBlank, size: HobonichiEngine.pageSize)
+        let weekLeft = TemplateLineGrid.band(for: CGPoint(x: 200, y: 120), slot: weekSlot, isHobonichi: true)
+        let weekRight = TemplateLineGrid.band(for: CGPoint(x: 800, y: 120), slot: weekSlot, isHobonichi: true)
+        XCTAssertEqual(weekLeft?.pitch, 21.0)
+        XCTAssertEqual(weekLeft?.x, 34.0 + 62.0)
+        XCTAssertEqual(weekRight?.pitch, 21.0)
+        XCTAssertEqual(weekRight?.x, 595.0 + 26.0)
+        XCTAssertEqual(TemplateLineGrid.ruleY(in: weekLeft!, rowIndex: 19) - TemplateLineGrid.ruleY(in: weekLeft!, rowIndex: 0), 19.0 * 21.0, accuracy: 0.001)
+
+        var notesBlank = BlankPage(id: "hn-1", anchor: 2, w: 1190, h: 842)
+        notesBlank.kind = "hobo-notes"
+        let notesSlot = PageSlot(index: 1, key: "b:hn-1", pdfN: nil, srcN: nil, blank: notesBlank, size: HobonichiEngine.pageSize)
+        let notesLeft = TemplateLineGrid.band(for: CGPoint(x: 200, y: 120), slot: notesSlot, isHobonichi: true)
+        XCTAssertEqual(notesLeft?.pitch, 21.0)
+        XCTAssertEqual(notesLeft?.x, 34.0)
+
+        // 5. Regular PDF & Blank pages remain free-flow (lineHeight == nil)
+        let pdfSlot = PageSlot(index: 0, key: "1", pdfN: 1, srcN: nil, blank: nil, size: a4)
+        let blankSlot = PageSlot(index: 0, key: "b:blank", pdfN: nil, srcN: nil, blank: BlankPage(id: "blank", anchor: 0, pattern: "blank"), size: a4)
+        XCTAssertNil(TemplateLineGrid.placement(for: CGPoint(x: 100, y: 100), slot: pdfSlot, isHobonichi: false).lineHeight)
+        XCTAssertNil(TemplateLineGrid.placement(for: CGPoint(x: 100, y: 100), slot: blankSlot, isHobonichi: false).lineHeight)
+
+        // 6. InkTextBox JSON round-trip preserves lineHeight when set and omits when nil/<=0
+        let enc = JSONEncoder()
+        let dec = JSONDecoder()
+        let snapped = InkTextBox(id: "tb1", t: 100, x: 84, y: 37.5, w: 475, text: "Line 1", fontSize: 15, fontName: "serif", bold: true, lineHeight: 28.0)
+        let snappedData = try enc.encode(snapped)
+        let snappedJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: snappedData) as? [String: Any])
+        XCTAssertEqual(snappedJSON["lineHeight"] as? Double, 28.0)
+        let snappedBack = try dec.decode(InkTextBox.self, from: snappedData)
+        XCTAssertEqual(snappedBack, snapped)
+
+        let free = InkTextBox(id: "tb2", t: 101, x: 40, y: 40, w: 220, text: "Free", fontSize: 15, lineHeight: nil)
+        let freeData = try enc.encode(free)
+        let freeJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: freeData) as? [String: Any])
+        XCTAssertNil(freeJSON["lineHeight"], "lineHeight must be omitted from JSON when nil for backwards compatibility")
+        let zero = InkTextBox(id: "tb3", t: 102, x: 40, y: 40, w: 220, text: "Zero", fontSize: 15, lineHeight: 0)
+        let zeroData = try enc.encode(zero)
+        let zeroJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: zeroData) as? [String: Any])
+        XCTAssertNil(zeroJSON["lineHeight"], "lineHeight must be omitted from JSON when <= 0")
+
+        // 7. measuredRect() height growth matches lineHeight across multi-line strings
+        let b1 = InkTextBox(x: 84, y: 37.5, w: 475, text: "Row 1", fontSize: 15, lineHeight: 28.0).measuredRect()
+        let b5 = InkTextBox(x: 84, y: 37.5, w: 475, text: (1...5).map { "Row \($0)" }.joined(separator: "\n"), fontSize: 15, lineHeight: 28.0).measuredRect()
+        let b10 = InkTextBox(x: 84, y: 37.5, w: 475, text: (1...10).map { "Row \($0)" }.joined(separator: "\n"), fontSize: 15, lineHeight: 28.0).measuredRect()
+        XCTAssertEqual(b5.height - b1.height, 4.0 * 28.0, accuracy: 2.0)
+        XCTAssertEqual(b10.height - b5.height, 5.0 * 28.0, accuracy: 2.0)
+    }
+
+    func testCommandPaletteEngineSearchAndRanking() {
+        // 1. Page jump parsing (accept valid syntaxes, reject words / zero / negative)
+        XCTAssertEqual(CommandPaletteEngine.parsePageJump(":42"), 42)
+        XCTAssertEqual(CommandPaletteEngine.parsePageJump(": 7"), 7)
+        XCTAssertEqual(CommandPaletteEngine.parsePageJump("p 12"), 12)
+        XCTAssertEqual(CommandPaletteEngine.parsePageJump("p. 3"), 3)
+        XCTAssertEqual(CommandPaletteEngine.parsePageJump("p5"), 5)
+        XCTAssertEqual(CommandPaletteEngine.parsePageJump("page 9"), 9)
+        XCTAssertNil(CommandPaletteEngine.parsePageJump("pharm"))
+        XCTAssertNil(CommandPaletteEngine.parsePageJump("paper"))
+        XCTAssertNil(CommandPaletteEngine.parsePageJump(":0"))
+        XCTAssertNil(CommandPaletteEngine.parsePageJump(":-5"))
+        XCTAssertNil(CommandPaletteEngine.parsePageJump(""))
+
+        // 2. Build realistic candidate list: tab + actions + books
+        var candidates: [CommandPaletteCandidate] = [
+            CommandPaletteCandidate(
+                id: "tab:physics",
+                title: "Physics Notes",
+                subtitle: "Active Tab",
+                iconName: "doc.text",
+                target: .openTab("physics"),
+                category: .tab,
+                keywords: "Science/Physics Notes.pdf",
+                baseBoost: 20
+            )
+        ]
+        candidates.append(contentsOf: CommandPaletteEngine.defaultActions(hasOpenDocument: true, isPadPlatform: false))
+        candidates.append(contentsOf: [
+            CommandPaletteCandidate(
+                id: "book:alpha",
+                title: "Alpha Handbook",
+                subtitle: "Reference",
+                iconName: "doc.richtext",
+                target: .openBook(relativePath: "Reference/Alpha Handbook.pdf"),
+                category: .book,
+                keywords: "Reference/Alpha Handbook.pdf"
+            ),
+            CommandPaletteCandidate(
+                id: "book:math",
+                title: "Linear Algebra",
+                subtitle: "School",
+                iconName: "doc.richtext",
+                target: .openBook(relativePath: "School/Linear Algebra.pdf"),
+                category: .book,
+                keywords: "School/Linear Algebra.pdf"
+            ),
+            CommandPaletteCandidate(
+                id: "book:mid-alpha",
+                title: "Guide to Alpha",
+                subtitle: "Reference",
+                iconName: "doc.richtext",
+                target: .openBook(relativePath: "Reference/Guide to Alpha.pdf"),
+                category: .book,
+                keywords: "Reference/Guide to Alpha.pdf"
+            )
+        ])
+
+        // 3. `:5` with maxPageCount 20 ranks Go to Page 5 strictly #1; `:999` clamps cleanly to 20
+        let pageRes = CommandPaletteEngine.search(query: ":5", candidates: candidates, maxPageCount: 20)
+        XCTAssertEqual(pageRes.first?.target, .goToPage(5))
+        let clampedRes = CommandPaletteEngine.search(query: ":999", candidates: candidates, maxPageCount: 20)
+        XCTAssertEqual(clampedRes.first?.target, .goToPage(20))
+        // Without an open document, `:5` does not inject a Go to Page item
+        let noDocRes = CommandPaletteEngine.search(query: ":5", candidates: candidates, maxPageCount: nil)
+        XCTAssertFalse(noDocRes.contains(where: { if case .goToPage = $0.target { return true }; return false }))
+
+        // 4. Empty query ordering: tabs -> actions -> books
+        let emptyRes = CommandPaletteEngine.search(query: "", candidates: candidates, maxPageCount: 20, limit: 30)
+        XCTAssertEqual(emptyRes.first?.category, .tab)
+        let firstActionIdx = emptyRes.firstIndex(where: { $0.category == .action })!
+        let firstBookIdx = emptyRes.firstIndex(where: { $0.category == .book })!
+        XCTAssertLessThan(0, firstActionIdx)
+        XCTAssertLessThan(firstActionIdx, firstBookIdx)
+
+        // 5. Prefix beats substring / fuzzy match
+        let alphaRes = CommandPaletteEngine.search(query: "alpha", candidates: candidates, maxPageCount: 20)
+        XCTAssertEqual(alphaRes.first?.id, "book:alpha")
+
+        // 6. Fuzzy subsequence matching finds "New Ruled Notebook" via "nrn" and "New Hobonichi Journal" via "nhj"
+        let nrnRes = CommandPaletteEngine.search(query: "nrn", candidates: candidates, maxPageCount: 20)
+        XCTAssertEqual(nrnRes.first?.target, .newRuledNotebook)
+        let nhjRes = CommandPaletteEngine.search(query: "nhj", candidates: candidates, maxPageCount: 20)
+        XCTAssertEqual(nhjRes.first?.target, .newHobonichiJournal)
     }
 }

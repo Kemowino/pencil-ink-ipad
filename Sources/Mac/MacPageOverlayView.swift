@@ -85,12 +85,6 @@ final class MacPageOverlayView: NSView {
         "position": NSNull()
     ]
 
-    private nonisolated static func makeWrappingParagraphStyle() -> NSParagraphStyle {
-        let p = NSMutableParagraphStyle()
-        p.lineBreakMode = .byWordWrapping
-        return p.copy() as! NSParagraphStyle
-    }
-
     override var isFlipped: Bool { true }
     override var isOpaque: Bool { false }
 
@@ -411,7 +405,6 @@ final class MacPageOverlayView: NSView {
             ctx.restoreGState()
         }
 
-        let para = makeWrappingParagraphStyle()
         for box in boxes {
             if box.id == hiddenID { continue }
             let trimmed = box.text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -431,12 +424,13 @@ final class MacPageOverlayView: NSView {
 
             let textColor = NSColor.cached(hex: box.color)
             let font = box.resolvedFont()
+            let para = box.resolvedParagraphStyle()
             let attrs: [NSAttributedString.Key: Any] = [
                 .font: font,
                 .foregroundColor: textColor,
                 .paragraphStyle: para
             ]
-            let drawRect = rect.insetBy(dx: 6, dy: 4)
+            let drawRect = rect.insetBy(dx: TemplateLineGrid.padX, dy: TemplateLineGrid.padY)
             (box.text as NSString).draw(
                 with: drawRect,
                 options: [.usesLineFragmentOrigin, .usesFontLeading],

@@ -44,11 +44,12 @@ Native PDF reader, annotator, Hobonichi planner, and Obsidian-compatible `.ink.j
 
 ## Build & Test on GitHub
 
-`.github/workflows/build-ipa.yml` runs on `macos-latest` on `push` or `pull_request` to `main`/`master`, or manual `workflow_dispatch`:
+`.github/workflows/build-ipa.yml` runs on `macos-26-intel` (`timeout-minutes: 35`, with PR-safe concurrency cancelling stale non-`main` runs) on `push` to `main`/`master`, `pull_request` to `main`/`master`/`release/v6.0.0`, or manual `workflow_dispatch`:
 
 1. Installs `xcodegen`, removes 4 obsolete Mac source files if present, and runs `xcodegen generate`.
 2. Builds unsigned Release **iOS/iPadOS** `.app` (`xcodebuild -scheme PencilInkNative -configuration Release -sdk iphoneos -destination 'generic/platform=iOS'`) and packages `PencilInkNative.ipa`.
 3. Builds unsigned Release **Intel `x86_64` macOS** `.app` (`xcodebuild -scheme PencilInkMac -configuration Release -destination 'generic/platform=macOS' ARCHS="x86_64"`).
-4. Runs **macOS tests** in Debug with ad-hoc signing (`xcodebuild -scheme PencilInkMac -configuration Debug -destination 'platform=macOS' test`). Note: `PencilInkNativeTests` exists in `project.yml` but is not currently run in CI.
-5. Ad-hoc signs the macOS `.app` and zips it into `PencilInkNative-macOS.zip`.
-6. Uploads both `PencilInkNative.ipa` and `PencilInkNative-macOS.zip` as workflow artifacts (30-day retention). Creates/updates the GitHub Release tagged `v<CFBundleShortVersionString>` from `project.yml` **only on `push` to `main` or `master`** (skipped on pull requests and `workflow_dispatch`).
+4. Runs **macOS tests** (`PencilInkMacTests`) in Debug with ad-hoc signing (`xcodebuild -scheme PencilInkMac -configuration Debug -destination 'platform=macOS' test`).
+5. Dynamically picks an available iPad Simulator via `xcrun simctl list devices available` and runs **iOS/iPadOS tests** (`PencilInkNativeTests`) in Debug with ad-hoc signing (`-destination "platform=iOS Simulator,id=$SIM_ID"`).
+6. Ad-hoc signs the macOS `.app` and zips it into `PencilInkNative-macOS.zip`, and packages a clean source snapshot archive `PencilInkNative-v<CFBundleShortVersionString>-source.zip` (containing only `Sources/`, `Tests/`, `project.yml`, `GEMINI.md`, `.github/workflows/`, and `README.md` if present).
+7. Uploads `PencilInkNative.ipa`, `PencilInkNative-macOS.zip`, and the `-source.zip` snapshot as workflow artifacts (30-day retention). Creates/updates the GitHub Release tagged `v<CFBundleShortVersionString>` from `project.yml` **only on `push` to `main` or `master`** (skipped on pull requests and `workflow_dispatch`).

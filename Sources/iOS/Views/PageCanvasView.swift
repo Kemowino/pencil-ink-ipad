@@ -1348,9 +1348,9 @@ final class PageCanvasView: UIView {
             let attrs: [NSAttributedString.Key: Any] = [
                 .font: font,
                 .foregroundColor: textColor,
-                .paragraphStyle: Self.wrappingParagraphStyle
+                .paragraphStyle: box.resolvedParagraphStyle()
             ]
-            let drawRect = rect.insetBy(dx: 6, dy: 4)
+            let drawRect = rect.insetBy(dx: TemplateLineGrid.padX, dy: TemplateLineGrid.padY)
             (box.text as NSString).draw(with: drawRect, options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: attrs, context: nil)
         }
     }

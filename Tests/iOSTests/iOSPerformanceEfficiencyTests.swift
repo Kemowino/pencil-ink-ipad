@@ -61,7 +61,12 @@ final class iOSPerformanceEfficiencyTests: XCTestCase {
         }
         PageRasterCache.shared.store(surface: surf, zoomScale: 1.0, key: key)
         PageRasterCache.shared.recycleSurface(surf)
-        Thread.sleep(forTimeInterval: 0.25) // let async background disk write flush
+        PageRasterCache.shared.waitForPendingDiskWritesForTesting()
+        XCTAssertGreaterThan(
+            PageRasterCache.shared.diskCacheBytesSync(),
+            0,
+            "Expected PageRasterCache Tier-2 SSD cache directory to contain written .plz4 file"
+        )
 
         let metrics: [XCTMetric] = [XCTClockMetric(), XCTCPUMetric(), XCTMemoryMetric()]
         let opts = XCTMeasureOptions()
@@ -76,6 +81,7 @@ final class iOSPerformanceEfficiencyTests: XCTestCase {
 
         // Verify Tier-2 SSD zero-copy slice hit after RAM eviction
         PageRasterCache.shared.removeAllRAM()
+        PageRasterCache.shared.waitForPendingDiskWritesForTesting()
         let diskHit = PageRasterCache.shared.lookupAndInflate(key: key)
         XCTAssertNotNil(diskHit, "Expected Tier-2 SSD LZ4 cache hit")
         if let s = diskHit?.surface { PageRasterCache.shared.recycleSurface(s) }
