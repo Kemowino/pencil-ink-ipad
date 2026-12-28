@@ -540,7 +540,7 @@ final class SharedPerformanceEfficiencyTests: XCTestCase {
         // 6. InkTextBox JSON round-trip preserves lineHeight when set and omits when nil/<=0
         let enc = JSONEncoder()
         let dec = JSONDecoder()
-        let snapped = InkTextBox(id: "tb1", t: 100, x: 84, y: 37.5, w: 475, text: "Line 1", fontSize: 15, lineHeight: 28.0)
+        let snapped = InkTextBox(id: "tb1", t: 100, x: 84, y: 37.5, w: 475, text: "Line 1", fontSize: 15, fontName: "serif", bold: true, lineHeight: 28.0)
         let snappedData = try enc.encode(snapped)
         let snappedJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: snappedData) as? [String: Any])
         XCTAssertEqual(snappedJSON["lineHeight"] as? Double, 28.0)
