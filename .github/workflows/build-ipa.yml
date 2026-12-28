@@ -23,7 +23,22 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install XcodeGen
-        run: brew install xcodegen
+        run: |
+          TMP_XG=$(mktemp -d)
+          if curl -fsSL "https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.artifactbundle.zip" -o "$TMP_XG/xcodegen.artifactbundle.zip" \
+            && unzip -q "$TMP_XG/xcodegen.artifactbundle.zip" -d "$TMP_XG" \
+            && XG_BIN=$(find "$TMP_XG" -type f -name xcodegen | head -n 1) \
+            && [ -n "$XG_BIN" ]; then
+            sudo mkdir -p /usr/local/bin
+            sudo cp "$XG_BIN" /usr/local/bin/xcodegen
+            sudo chmod +x /usr/local/bin/xcodegen
+            /usr/local/bin/xcodegen --version
+          else
+            echo "Prebuilt XcodeGen download failed; falling back to Homebrew."
+            brew install xcodegen
+            xcodegen --version
+          fi
+          rm -rf "$TMP_XG"
 
       - name: Generate Xcode project
         run: |
