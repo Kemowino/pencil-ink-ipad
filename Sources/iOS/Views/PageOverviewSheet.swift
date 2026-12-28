@@ -295,7 +295,7 @@ struct PageOverviewSheet: View {
                 }
                 .disabled(slots.count <= 1)
             } label: {
-                let meta = controllerBox.vc?.pageTitleAndTag(for: slot) ?? ("", "")
+                let meta: (title: String, tag: String) = controllerBox.vc?.pageTitleAndTag(for: slot) ?? (title: "", tag: "")
                 VStack(spacing: 2) {
                     HStack(spacing: 3) {
                         Text("\(slot.index + 1)")

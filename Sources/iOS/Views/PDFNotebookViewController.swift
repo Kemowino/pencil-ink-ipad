@@ -2157,7 +2157,7 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         let curSlot = slotsCopy[safe: curIdx]
         let label = (hobo && curSlot != nil) ? HobonichiEngine.slotLabel(for: curSlot!, doc: inkDoc) : ""
         let onNotes = hobo && curSlot != nil && (curSlot!.pdfN == 2 || curSlot!.blank?.kind == "hobo-notes")
-        let curMeta = curSlot.map { DocumentNoteSearch.getPageTitleAndTag(for: $0, in: inkDoc) } ?? ("", "")
+        let curMeta: (title: String, tag: String) = curSlot.map { DocumentNoteSearch.getPageTitleAndTag(for: $0, in: inkDoc) } ?? (title: "", tag: "")
         if hobo, let firstSlot = slotsCopy.first, firstSlot.pdfN == 1, let pv0 = mountedPageViews[firstSlot.key] {
             pv0.updateHobonichiData(doc: inkDoc, allSlots: slotsCopy)
         }

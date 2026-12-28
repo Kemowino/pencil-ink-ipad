@@ -514,7 +514,7 @@ enum HobonichiEngine {
     ) -> (targetKey: String, addedSpreads: Bool) {
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         let ensured = ensureCurrentWeek(in: &doc, referenceDate: referenceDate)
-        guard !trimmed.isEmpty else { return ensured }
+        guard !trimmed.isEmpty else { return (ensured.targetKey, ensured.addedAny) }
 
         let targetKey = ensured.targetKey
         let wId = targetKey.hasPrefix("b:") ? String(targetKey.dropFirst(2)) : targetKey
