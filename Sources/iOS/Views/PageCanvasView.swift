@@ -1345,13 +1345,8 @@ final class PageCanvasView: UIView {
 
             let textColor = UIColor.cached(hex: box.color)
             let font = box.resolvedUIFont()
-            let attrs: [NSAttributedString.Key: Any] = [
-                .font: font,
-                .foregroundColor: textColor,
-                .paragraphStyle: box.resolvedParagraphStyle()
-            ]
             let drawRect = rect.insetBy(dx: TemplateLineGrid.padX, dy: TemplateLineGrid.padY)
-            (box.text as NSString).draw(with: drawRect, options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: attrs, context: nil)
+            ChecklistNoteHelper.drawTextBox(box, in: ctx, font: font, textColor: textColor, para: box.resolvedParagraphStyle(), drawRect: drawRect)
         }
     }
 

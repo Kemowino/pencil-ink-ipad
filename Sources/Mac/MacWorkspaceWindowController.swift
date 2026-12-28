@@ -289,9 +289,12 @@ final class MacWorkspaceWindowController: NSWindowController,
     // Pinned Library tab VC
     private let libraryVC: MacLibraryViewController
 
-    // Reusable Reader Workspace (Sidebar + Options Bar + Zero-Scroll Canvas)
+    // Reusable Reader Workspace (Sidebar + Hobonichi Ribbon + Options Bar + Zero-Scroll Canvas)
     private let readerSplitVC = NSSplitViewController()
     private let sidebarVC = MacSidebarViewController()
+    private let hobonichiRibbonBar = MacHobonichiRibbonBar()
+    private var hobonichiRibbonHeightConstraint: NSLayoutConstraint?
+    private var lastNonNotesPageIndex: Int = 0
     private let optionsBar = MacToolOptionsBar()
     private var optionsBarHeightConstraint: NSLayoutConstraint?
     private var isTabStripAutoHidden: Bool = false
@@ -499,6 +502,15 @@ final class MacWorkspaceWindowController: NSWindowController,
         let canvasHostVC = NSViewController()
         let canvasHostView = NSView(frame: NSRect(x: 0, y: 0, width: 920, height: 740))
 
+        hobonichiRibbonBar.translatesAutoresizingMaskIntoConstraints = false
+        hobonichiRibbonBar.isHidden = true
+        hobonichiRibbonBar.onJumpIndex = { [weak self] in self?.jumpToHobonichiIndex() }
+        hobonichiRibbonBar.onJumpThisWeek = { [weak self] in self?.jumpToTodayJournalAction() }
+        hobonichiRibbonBar.onToggleNotes = { [weak self] in self?.toggleHobonichiNotes() }
+        hobonichiRibbonBar.onNamePage = { [weak self] in self?.nameCurrentPageAction() }
+        hobonichiRibbonBar.onExpandWeeks = { [weak self] count in self?.expandHobonichiWeeks(count) }
+        hobonichiRibbonBar.onAddBackNotes = { [weak self] in self?.addHobonichiBackNotes() }
+
         optionsBar.translatesAutoresizingMaskIntoConstraints = false
         optionsBar.isHidden = true
         optionsBar.alphaValue = 0.0
@@ -506,16 +518,17 @@ final class MacWorkspaceWindowController: NSWindowController,
         optionsBar.onDuplicateTextBox = { [weak self] in self?.duplicateActiveTextBox() }
         optionsBar.onDeleteTextBox = { [weak self] in self?.deleteActiveTextBox() }
         optionsBar.onCommitTextBox = { [weak self] in self?.commitActiveTextBox() }
-        canvasHostView.addSubview(optionsBar)
 
         canvasView.translatesAutoresizingMaskIntoConstraints = false
         canvasView.topChromeInset = 38
         canvasView.canvasDelegate = self
         canvasHostView.addSubview(canvasView)
-        // Ensure optionsBar renders above canvasView (below the 38pt tab strip when Highlight/Text is active)
-        optionsBar.removeFromSuperview()
+        // Ensure ribbon & optionsBar render above canvasView (below the 38pt tab strip)
+        canvasHostView.addSubview(hobonichiRibbonBar)
         canvasHostView.addSubview(optionsBar)
 
+        let ribbonH = hobonichiRibbonBar.heightAnchor.constraint(equalToConstant: 0)
+        hobonichiRibbonHeightConstraint = ribbonH
         let barH = optionsBar.heightAnchor.constraint(equalToConstant: 0)
         optionsBarHeightConstraint = barH
 
@@ -525,7 +538,12 @@ final class MacWorkspaceWindowController: NSWindowController,
             canvasView.trailingAnchor.constraint(equalTo: canvasHostView.trailingAnchor),
             canvasView.bottomAnchor.constraint(equalTo: canvasHostView.bottomAnchor),
 
-            optionsBar.topAnchor.constraint(equalTo: canvasHostView.topAnchor, constant: 38),
+            hobonichiRibbonBar.topAnchor.constraint(equalTo: canvasHostView.topAnchor, constant: 38),
+            hobonichiRibbonBar.leadingAnchor.constraint(equalTo: canvasHostView.leadingAnchor),
+            hobonichiRibbonBar.trailingAnchor.constraint(equalTo: canvasHostView.trailingAnchor),
+            ribbonH,
+
+            optionsBar.topAnchor.constraint(equalTo: hobonichiRibbonBar.bottomAnchor),
             optionsBar.leadingAnchor.constraint(equalTo: canvasHostView.leadingAnchor),
             optionsBar.trailingAnchor.constraint(equalTo: canvasHostView.trailingAnchor),
             barH
@@ -968,7 +986,15 @@ final class MacWorkspaceWindowController: NSWindowController,
                 scrollY: session.savedScrollY,
                 pageIndex: session.savedPageIndex
             )
-            sidebarVC.configure(document: res.document, bookmarks: currentBookmarkItems(for: session))
+            sidebarVC.configure(
+                document: res.document,
+                bookmarks: currentBookmarkItems(for: session),
+                noteSearchProvider: { [weak session] q in
+                    guard let s = session, let r = s.virtualResult else { return [] }
+                    return DocumentNoteSearch.search(query: q, doc: s.inkDoc, slots: r.slots, isHobonichi: r.isHobonichi)
+                }
+            )
+            updateHobonichiRibbonState()
             updatePageIndicatorAndBookmarkUI()
             startSmartDriveSync(for: session)
             window?.makeFirstResponder(canvasView)
@@ -1071,7 +1097,32 @@ final class MacWorkspaceWindowController: NSWindowController,
             pageField.stringValue = "—"
             bookmarkButton.image = Self.iconBookmark
             bookmarkButton.contentTintColor = nil
+            hobonichiRibbonBar.isHidden = true
+            hobonichiRibbonHeightConstraint?.constant = 0
+            canvasView.topChromeInset = 38
         }
+    }
+
+    private func updateHobonichiRibbonState() {
+        guard let session = activeReaderSession, let res = session.virtualResult, res.isHobonichi else {
+            hobonichiRibbonBar.isHidden = true
+            hobonichiRibbonHeightConstraint?.constant = 0
+            canvasView.topChromeInset = 38
+            return
+        }
+        hobonichiRibbonBar.isHidden = false
+        hobonichiRibbonHeightConstraint?.constant = 32
+        canvasView.topChromeInset = 70
+        let idx = max(0, min(res.slots.count - 1, canvasView.currentPageIndex))
+        let slot = res.slots[idx]
+        let kind = HobonichiEngine.slotKind(for: slot, isHobo: true)
+        let meta = DocumentNoteSearch.getPageTitleAndTag(for: slot, in: session.inkDoc)
+        hobonichiRibbonBar.update(
+            isOnIndex: kind == "hobo-index",
+            isOnNotes: kind == "hobo-notes",
+            currentPageTitle: meta.title,
+            currentPageTag: meta.tag
+        )
     }
 
     private func updateOptionsBarVisibility() {
@@ -1176,8 +1227,16 @@ final class MacWorkspaceWindowController: NSWindowController,
         if let idx = preservePageIndex, idx >= 0, idx < res.slots.count {
             canvasView.goToPage(at: idx, triggerSettle: true)
         }
-        sidebarVC.configure(document: res.document, bookmarks: currentBookmarkItems(for: session))
+        sidebarVC.configure(
+            document: res.document,
+            bookmarks: currentBookmarkItems(for: session),
+            noteSearchProvider: { [weak session] q in
+                guard let s = session, let r = s.virtualResult else { return [] }
+                return DocumentNoteSearch.search(query: q, doc: s.inkDoc, slots: r.slots, isHobonichi: r.isHobonichi)
+            }
+        )
         lastDisplayedPage = -1
+        updateHobonichiRibbonState()
         updatePageIndicatorAndBookmarkUI()
         window?.makeFirstResponder(canvasView)
     }
@@ -1256,10 +1315,13 @@ final class MacWorkspaceWindowController: NSWindowController,
     private func currentBookmarkItems(for session: MacTabSession) -> [MacBookmarkItem] {
         guard let res = session.virtualResult else { return [] }
         var out: [MacBookmarkItem] = []
-        for (idx, slot) in res.slots.enumerated() where session.inkDoc.isBookmarked(slot.key) {
-            let custom = session.inkDoc.bookmarks[slot.key]?.title ?? ""
-            let label = custom.isEmpty ? "Page \(idx + 1)" : custom
-            out.append(MacBookmarkItem(key: slot.key, pageIndex: idx, label: label))
+        for (idx, slot) in res.slots.enumerated() {
+            let isBm = session.inkDoc.isBookmarked(slot.key)
+            let meta = DocumentNoteSearch.getPageTitleAndTag(for: slot, in: session.inkDoc)
+            guard isBm || !meta.title.isEmpty || !meta.tag.isEmpty else { continue }
+            let baseLabel = res.isHobonichi ? HobonichiEngine.slotLabel(for: slot, doc: session.inkDoc) : "Page \(idx + 1)"
+            let label = meta.title.isEmpty ? baseLabel : meta.title
+            out.append(MacBookmarkItem(key: slot.key, pageIndex: idx, label: label, tag: meta.tag))
         }
         return out
     }
@@ -1643,6 +1705,339 @@ final class MacWorkspaceWindowController: NSWindowController,
         openTextBoxEditor(for: fresh, original: nil, on: overlay)
     }
 
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, didRequestNamePageAt pageIndex: Int) {
+        presentNamePageDialog(forPageIndex: pageIndex)
+    }
+
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, didSingleClickInReadModeAt pagePoint: CGPoint, pageIndex: Int, overlay: MacPageOverlayView) -> Bool {
+        guard let session = activeReaderSession, let res = session.virtualResult,
+              pageIndex >= 0, pageIndex < res.slots.count else { return false }
+        let slot = res.slots[pageIndex]
+
+        // 1. Check clickable checkboxes inside any committed InkTextBox on this page
+        if let boxes = session.inkDoc.texts[slot.key], !boxes.isEmpty {
+            for (i, box) in boxes.enumerated().reversed() {
+                if let updated = ChecklistNoteHelper.toggleCheckbox(at: pagePoint, in: box) {
+                    var next = boxes
+                    next[i] = updated
+                    session.inkDoc.texts[slot.key] = next
+                    session.inkDoc.updated = max(session.inkDoc.updated, updated.t)
+                    pushUndo(.texts(pageKey: slot.key, added: [updated], removed: [box]), on: session)
+                    overlay.setContent(
+                        strokes: session.inkDoc.pages[slot.key] ?? [],
+                        textBoxes: next,
+                        hiddenTextBoxID: nil,
+                        dirtyPageRect: box.measuredRect().union(updated.measuredRect()).insetBy(dx: -8, dy: -8)
+                    )
+                    scheduleSave(for: session)
+                    return true
+                }
+            }
+        }
+
+        // 2. Interactive Hobonichi Index / Mini-Calendar hit-testing
+        if res.isHobonichi,
+           let target = HobonichiEngine.hitTestSpread(at: pagePoint, slot: slot, doc: session.inkDoc, allSlots: res.slots, isHobo: true) {
+            handleHobonichiTapTarget(target, in: session)
+            return true
+        }
+        return false
+    }
+
+    private func handleHobonichiTapTarget(_ target: HoboTapTarget, in session: MacTabSession) {
+        guard let res = session.virtualResult else { return }
+        switch target {
+        case .index:
+            jumpToHobonichiIndex()
+        case .slotKey(let key):
+            if let idx = res.slotIndexByKey[key] {
+                canvasView.goToPage(at: idx, triggerSettle: true)
+            }
+        case .month(let ym):
+            if let mIdx = res.slots.firstIndex(where: { $0.blank?.kind == "hobo-month" && $0.blank?.ym == ym }) {
+                canvasView.goToPage(at: mIdx, triggerSettle: true)
+                return
+            }
+            if let wIdx = res.slots.firstIndex(where: { $0.blank?.kind == "hobo-week" && ($0.blank?.monday ?? "").hasPrefix(ym) }) {
+                canvasView.goToPage(at: wIdx, triggerSettle: true)
+                return
+            }
+            // Auto-create the tapped month spread if not present yet
+            let d = HobonichiEngine.parseDate(ym)
+            let entries = HobonichiEngine.buildPlannerEntries(startDate: d, numWeeks: 1, existingBlanks: session.inkDoc.blanks, startNotePages: 0)
+            if !entries.isEmpty, let url = session.pdfURL {
+                for b in entries { session.inkDoc.blanks[b.id] = b }
+                session.inkDoc.updated = max(session.inkDoc.updated, Int64(Date().timeIntervalSince1970 * 1000))
+                var docCopy = session.inkDoc
+                if let rebuilt = MacVirtualPDFBuilder.build(from: url, inkDoc: &docCopy) {
+                    session.inkDoc = docCopy
+                    let targetIdx = rebuilt.slots.firstIndex(where: { $0.blank?.kind == "hobo-month" && $0.blank?.ym == ym }) ?? 0
+                    applyVirtualResult(rebuilt, to: session, preservePageIndex: targetIdx)
+                    scheduleSave(for: session)
+                }
+            }
+        }
+    }
+
+    private func jumpToHobonichiIndex() {
+        guard let session = activeReaderSession, let res = session.virtualResult, res.isHobonichi else { return }
+        canvasView.goToPage(at: 0, triggerSettle: true)
+    }
+
+    @objc func jumpToTodayJournalAction() {
+        let targetSession: MacTabSession?
+        if let active = activeReaderSession, active.virtualResult?.isHobonichi == true {
+            targetSession = active
+        } else if let openHobo = tabs.first(where: { !$0.isLibrary && $0.virtualResult?.isHobonichi == true }) {
+            switchToTab(id: openHobo.id)
+            targetSession = openHobo
+        } else if let firstHobo = vault.pdfs.first(where: { $0.isHobonichi }) {
+            openPDFTab(at: firstHobo.url, relativePath: firstHobo.relativePath)
+            return
+        } else {
+            return
+        }
+        guard let session = targetSession, let url = session.pdfURL else { return }
+        let ensured = HobonichiEngine.ensureCurrentWeek(in: &session.inkDoc)
+        if ensured.addedAny {
+            var docCopy = session.inkDoc
+            if let rebuilt = MacVirtualPDFBuilder.build(from: url, inkDoc: &docCopy) {
+                session.inkDoc = docCopy
+                let idx = rebuilt.slotIndexByKey[ensured.targetKey] ?? 0
+                applyVirtualResult(rebuilt, to: session, preservePageIndex: idx)
+                scheduleSave(for: session)
+                return
+            }
+        }
+        if let idx = session.virtualResult?.slotIndexByKey[ensured.targetKey] {
+            canvasView.goToPage(at: idx, triggerSettle: true)
+        }
+    }
+
+    private func toggleHobonichiNotes() {
+        guard let session = activeReaderSession, let res = session.virtualResult, res.isHobonichi else { return }
+        let cur = max(0, min(res.slots.count - 1, canvasView.currentPageIndex))
+        let kind = HobonichiEngine.slotKind(for: res.slots[cur], isHobo: true)
+        if kind == "hobo-notes" {
+            canvasView.goToPage(at: max(0, min(res.slots.count - 1, lastNonNotesPageIndex)), triggerSettle: true)
+        } else {
+            lastNonNotesPageIndex = cur
+            if let nIdx = res.slots.firstIndex(where: { $0.pdfN == 2 || $0.blank?.kind == "hobo-notes" }) {
+                canvasView.goToPage(at: nIdx, triggerSettle: true)
+            }
+        }
+    }
+
+    private func expandHobonichiWeeks(_ count: Int) {
+        guard let session = activeReaderSession, let res = session.virtualResult, res.isHobonichi, let url = session.pdfURL else { return }
+        let cal = HobonichiEngine.calendar
+        let existingMondays = session.inkDoc.blanks.values.compactMap { $0.kind == "hobo-week" ? $0.monday : nil }.sorted()
+        let startDate: Date
+        if let last = existingMondays.last {
+            startDate = cal.date(byAdding: .day, value: 7, to: HobonichiEngine.parseDate(last)) ?? Date()
+        } else {
+            startDate = Date()
+        }
+        let added = HobonichiEngine.buildPlannerEntries(startDate: startDate, numWeeks: count, existingBlanks: session.inkDoc.blanks, startNotePages: 0)
+        guard !added.isEmpty else { return }
+        for b in added { session.inkDoc.blanks[b.id] = b }
+        session.inkDoc.updated = max(session.inkDoc.updated, Int64(Date().timeIntervalSince1970 * 1000))
+        let keepIdx = canvasView.currentPageIndex
+        var docCopy = session.inkDoc
+        if let rebuilt = MacVirtualPDFBuilder.build(from: url, inkDoc: &docCopy) {
+            session.inkDoc = docCopy
+            applyVirtualResult(rebuilt, to: session, preservePageIndex: min(keepIdx, max(0, rebuilt.slots.count - 1)))
+            scheduleSave(for: session)
+        }
+    }
+
+    private func addHobonichiBackNotes() {
+        guard let session = activeReaderSession, let res = session.virtualResult, res.isHobonichi, let url = session.pdfURL else { return }
+        var maxNum = 1
+        for b in session.inkDoc.blanks.values where b.kind == "hobo-notes" {
+            maxNum = max(maxNum, b.noteNum ?? 1)
+        }
+        let nextNum = maxNum + 1
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        var b = BlankPage(
+            id: "hn-\(nextNum)",
+            anchor: 2,
+            parent: "2",
+            ord: nextNum,
+            w: Double(HobonichiEngine.pageWidth),
+            h: Double(HobonichiEngine.pageHeight),
+            t: nowMs
+        )
+        b.kind = "hobo-notes"
+        b.noteNum = nextNum
+        session.inkDoc.blanks[b.id] = b
+        session.inkDoc.updated = max(session.inkDoc.updated, nowMs)
+        var docCopy = session.inkDoc
+        if let rebuilt = MacVirtualPDFBuilder.build(from: url, inkDoc: &docCopy) {
+            session.inkDoc = docCopy
+            let idx = rebuilt.slotIndexByKey["b:\(b.id)"] ?? max(0, rebuilt.slots.count - 1)
+            applyVirtualResult(rebuilt, to: session, preservePageIndex: idx)
+            scheduleSave(for: session)
+        }
+    }
+
+    @objc func nameCurrentPageAction() {
+        presentNamePageDialog(forPageIndex: canvasView.currentPageIndex)
+    }
+
+    private func presentNamePageDialog(forPageIndex pageIndex: Int) {
+        guard let session = activeReaderSession, let res = session.virtualResult,
+              pageIndex >= 0, pageIndex < res.slots.count else { return }
+        let slot = res.slots[pageIndex]
+        let existing = DocumentNoteSearch.getPageTitleAndTag(for: slot, in: session.inkDoc)
+
+        let alert = NSAlert()
+        alert.messageText = "Name / Tag Page \(pageIndex + 1)"
+        alert.informativeText = "Titles and #tags appear in Search, Bookmarks, Command Palette, and the Hobonichi Master Index."
+
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 64))
+        let titleField = NSTextField(frame: NSRect(x: 0, y: 34, width: 320, height: 24))
+        titleField.placeholderString = "Page title (e.g. Cardiology Summary)"
+        titleField.stringValue = existing.title
+        let tagField = NSTextField(frame: NSRect(x: 0, y: 4, width: 320, height: 24))
+        tagField.placeholderString = "#tags (e.g. #study #exam)"
+        tagField.stringValue = existing.tag
+        container.addSubview(titleField)
+        container.addSubview(tagField)
+        alert.accessoryView = container
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = titleField
+
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        DocumentNoteSearch.setPageTitleAndTag(
+            title: titleField.stringValue,
+            tag: tagField.stringValue,
+            for: slot,
+            in: &session.inkDoc
+        )
+        if res.isHobonichi {
+            canvasView.refreshHobonichiSnapshot(
+                doc: session.inkDoc,
+                slots: res.slots,
+                invalidatedIndices: Array(Set([0, pageIndex]))
+            )
+        }
+        sidebarVC.updateBookmarks(currentBookmarkItems(for: session))
+        updateHobonichiRibbonState()
+        updatePageIndicatorAndBookmarkUI()
+        scheduleSave(for: session)
+    }
+
+    @objc func quickCaptureAction() {
+        let hoboPDFs = vault.pdfs.filter { $0.isHobonichi }
+        guard !hoboPDFs.isEmpty else {
+            let alert = NSAlert()
+            alert.messageText = "No Hobonichi Journal Found"
+            alert.informativeText = "Create a Hobonichi Weeks journal in your Library first to use Quick Daily Capture."
+            alert.addButton(withTitle: "New Hobonichi Journal…")
+            alert.addButton(withTitle: "Cancel")
+            if alert.runModal() == .alertFirstButtonReturn {
+                showLibraryTab(focusSearch: false)
+                libraryVC.createJournalFromShortcut()
+            }
+            return
+        }
+
+        let alert = NSAlert()
+        alert.messageText = "Quick Daily Capture"
+        alert.informativeText = "Appends a line-snapped note to today's Hobonichi Week spread without leaving your current tab."
+
+        let hasPicker = hoboPDFs.count > 1
+        let panelH: CGFloat = hasPicker ? 118 : 86
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 380, height: panelH))
+        let popup = NSPopUpButton(frame: NSRect(x: 0, y: panelH - 28, width: 380, height: 24))
+        if hasPicker {
+            for item in hoboPDFs { popup.addItem(withTitle: item.name) }
+            if let activeRel = activeReaderSession?.relativePath,
+               let idx = hoboPDFs.firstIndex(where: { $0.relativePath == activeRel }) {
+                popup.selectItem(at: idx)
+            }
+            container.addSubview(popup)
+        }
+
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 380, height: hasPicker ? 82 : 84))
+        scroll.hasVerticalScroller = true
+        scroll.borderType = .bezelBorder
+        let tv = NSTextView(frame: scroll.bounds)
+        tv.font = NSFont.systemFont(ofSize: 13)
+        tv.isRichText = false
+        scroll.documentView = tv
+        container.addSubview(scroll)
+
+        alert.accessoryView = container
+        alert.addButton(withTitle: "Capture to Today")
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = tv
+
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let noteText = tv.string.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !noteText.isEmpty else { return }
+        let chosen = hoboPDFs[hasPicker ? max(0, min(hoboPDFs.count - 1, popup.indexOfSelectedItem)) : 0]
+
+        // If the target journal is already open in a tab, update it in memory & save cleanly via serial saveQueue
+        if let openSession = tabs.first(where: { !$0.isLibrary && $0.relativePath.lowercased() == chosen.relativePath.lowercased() }),
+           let url = openSession.pdfURL {
+            let res = HobonichiEngine.appendQuickCapture(noteText, into: &openSession.inkDoc)
+            if res.addedSpreads {
+                var docCopy = openSession.inkDoc
+                if let rebuilt = MacVirtualPDFBuilder.build(from: url, inkDoc: &docCopy) {
+                    openSession.inkDoc = docCopy
+                    openSession.virtualResult = rebuilt
+                    if activeTabID == openSession.id {
+                        let curIdx = canvasView.currentPageIndex
+                        applyVirtualResult(rebuilt, to: openSession, preservePageIndex: curIdx)
+                    }
+                }
+            } else if activeTabID == openSession.id {
+                let boxes = openSession.inkDoc.texts[res.targetKey] ?? []
+                canvasView.refreshOverlay(forPageKey: res.targetKey, strokes: openSession.inkDoc.pages[res.targetKey] ?? [], textBoxes: boxes)
+                if let vr = openSession.virtualResult, vr.isHobonichi {
+                    var invalid = [0]
+                    if let idx = vr.slotIndexByKey[res.targetKey] { invalid.append(idx) }
+                    canvasView.refreshHobonichiSnapshot(doc: openSession.inkDoc, slots: vr.slots, invalidatedIndices: invalid)
+                }
+            }
+            scheduleSave(for: openSession)
+            return
+        }
+
+        // Otherwise append directly on the serial saveQueue + trigger Drive sync without switching tabs!
+        let targetURL = chosen.url
+        let rel = chosen.relativePath
+        saveQueue.async { [weak self] in
+            var loaded = InkDocument.load(for: targetURL)
+            if loaded.name.isEmpty { loaded.name = rel }
+            _ = HobonichiEngine.appendQuickCapture(noteText, into: &loaded)
+            do {
+                try loaded.save(for: targetURL)
+                let savedSnapshot = loaded
+                Task { @MainActor [weak self] in
+                    self?.syncManager.scheduleBookSync(
+                        pdfURL: targetURL,
+                        relativePath: rel,
+                        delaySeconds: 0.4,
+                        localDocProvider: { savedSnapshot },
+                        onMerged: { merged in
+                            DispatchQueue.global(qos: .utility).async {
+                                var m = merged
+                                m.name = rel
+                                try? m.save(for: targetURL)
+                            }
+                        }
+                    )
+                }
+            } catch {
+                NSLog("[PencilInkMac] Quick capture save failed for %@: %@", rel, error.localizedDescription)
+            }
+        }
+    }
+
     func zeroCanvasDidRequestToggleBookmark(_ view: MacZeroScrollCanvasView) {
         toggleBookmarkAction()
     }
@@ -1693,6 +2088,10 @@ final class MacWorkspaceWindowController: NSWindowController,
                 keywords: tab.relativePath,
                 baseBoost: 20
             ))
+        }
+        if let active = activeReaderSession, let res = active.virtualResult {
+            let noteHits = DocumentNoteSearch.namedEntries(doc: active.inkDoc, slots: res.slots, isHobonichi: res.isHobonichi)
+            candidates.append(contentsOf: CommandPaletteEngine.noteCandidates(from: noteHits))
         }
         for pdf in vault.pdfs {
             candidates.append(CommandPaletteCandidate(
@@ -1758,6 +2157,8 @@ final class MacWorkspaceWindowController: NSWindowController,
             window?.makeFirstResponder(canvasView)
         case .syncNow:
             syncNowAction()
+        case .quickCapture:
+            quickCaptureAction()
         }
     }
 
@@ -2309,7 +2710,11 @@ final class MacWorkspaceWindowController: NSWindowController,
     }
 
     func sidebarDidSelectSearchResult(_ item: MacSearchResultItem) {
-        canvasView.revealSelection(item.selection)
+        if let sel = item.selection {
+            canvasView.revealSelection(sel)
+        } else {
+            canvasView.goToPage(at: item.pageIndex, triggerSettle: true)
+        }
         updatePageIndicatorAndBookmarkUI()
     }
 
@@ -2507,6 +2912,9 @@ final class MacWorkspaceWindowController: NSWindowController,
             lastDisplayedBookmarked = marked
             bookmarkButton.image = marked ? Self.iconBookmarkFilled : Self.iconBookmark
             bookmarkButton.contentTintColor = marked ? .systemOrange : nil
+        }
+        if session.virtualResult?.isHobonichi == true {
+            updateHobonichiRibbonState()
         }
     }
 

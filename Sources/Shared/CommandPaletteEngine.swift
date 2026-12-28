@@ -21,6 +21,7 @@ enum CommandPaletteTarget: Equatable {
     case fitToWidth
     case switchTool(String) // "read" | "pen" | "highlight" | "eraser" | "text" | "laser"
     case syncNow
+    case quickCapture
 }
 
 struct CommandPaletteCandidate: Equatable {
@@ -278,6 +279,17 @@ enum CommandPaletteEngine {
                 baseBoost: 40
             ),
             CommandPaletteCandidate(
+                id: "act:quick-capture",
+                title: "Quick Capture to Today's Journal",
+                subtitle: "Append a line-snapped note to today's Hobonichi week",
+                iconName: "square.and.pencil",
+                shortcutHint: "Cmd+Shift+J",
+                target: .quickCapture,
+                category: .action,
+                keywords: "quick capture journal daily today hobonichi memo note",
+                baseBoost: 48
+            ),
+            CommandPaletteCandidate(
                 id: "act:sync",
                 title: "Sync Now",
                 subtitle: "Sync annotations & vault with Google Drive",
@@ -385,5 +397,21 @@ enum CommandPaletteEngine {
             }
         }
         return actions
+    }
+
+    static func noteCandidates(from hits: [NoteSearchHit]) -> [CommandPaletteCandidate] {
+        hits.map { hit in
+            CommandPaletteCandidate(
+                id: "docnote:\(hit.id)",
+                title: hit.title,
+                subtitle: hit.snippet,
+                iconName: hit.kind == .tag ? "tag" : "bookmark.fill",
+                shortcutHint: "P.\(hit.pageNumber)",
+                target: .goToPage(hit.pageNumber),
+                category: .book,
+                keywords: "\(hit.title) \(hit.snippet) \(hit.badge)",
+                baseBoost: hit.score
+            )
+        }
     }
 }

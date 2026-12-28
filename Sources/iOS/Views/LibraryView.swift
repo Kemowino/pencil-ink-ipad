@@ -75,6 +75,7 @@ private struct DeleteFolderAlertMessage: View {
 
 struct LibraryView: View {
     let syncManager: DriveSyncManager
+    var onQuickCapture: (() -> Void)? = nil
     @EnvironmentObject var vault: VaultManager
     @EnvironmentObject var tabManager: TabManager
     @EnvironmentObject var settings: AppSettings
@@ -392,6 +393,15 @@ struct LibraryView: View {
             .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .automatic), prompt: activeSection == .journals ? "Search journals" : "Search documents & folders")
             .toolbar {
                 ToolbarItemGroup(placement: .topBarTrailing) {
+                    if let onQuickCapture = onQuickCapture {
+                        Button(action: onQuickCapture) {
+                            Image(systemName: "square.and.pencil")
+                                .font(.system(size: 16.5, weight: .regular))
+                                .foregroundColor(.primary.opacity(0.82))
+                        }
+                        .accessibilityLabel("Quick Daily Capture")
+                    }
+
                     SyncStatusDotButton(syncManager: syncManager) {
                         showSyncSettings = true
                     }

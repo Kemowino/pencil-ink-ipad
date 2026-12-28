@@ -17,6 +17,12 @@ struct CoverPalette: Identifiable, Equatable {
     var spineColor: PlatformColor { PlatformColor(hex: spineHex) }
 }
 
+enum HoboTapTarget: Equatable {
+    case index
+    case month(ym: String)
+    case slotKey(String)
+}
+
 enum HobonichiEngine {
     static let pageWidth: CGFloat = 1190
     static let pageHeight: CGFloat = 842
@@ -303,7 +309,7 @@ enum HobonichiEngine {
 
         switch kind {
         case "hobo-week":
-            drawWeekSpread(in: ctx, W: W, H: H, mid: mid, mondayStr: slot.blank?.monday)
+            drawWeekSpread(in: ctx, W: W, H: H, mid: mid, mondayStr: slot.blank?.monday, doc: doc, allSlots: allSlots)
         case "hobo-month":
             drawMonthSpread(in: ctx, W: W, H: H, ymStr: slot.blank?.ym)
         case "hobo-index":
@@ -311,6 +317,265 @@ enum HobonichiEngine {
         default:
             drawNotesSpread(in: ctx, W: W, H: H, mid: mid, slot: slot, doc: doc, kind: kind)
         }
+    }
+
+    // MARK: - Shared Spread Geometry & Interactive Hit-Testing
+
+    private struct IndexLayout {
+        let padL: CGFloat = 36
+        let padR: CGFloat = 28
+        let topY: CGFloat = 58
+        let botY: CGFloat
+        let mid: CGFloat
+        let cardW: CGFloat
+        let cardH: CGFloat
+        let gapX: CGFloat = 12
+        let gapY: CGFloat = 12
+        let tableLeft: CGFloat
+        let tableRight: CGFloat
+        let colSplit: CGFloat
+        let rowStep: CGFloat = 21
+
+        init(W: CGFloat, H: CGFloat) {
+            self.botY = H - 30
+            self.mid = W * 0.5
+            let gridW = mid - padL - padR
+            let gridH = botY - topY
+            self.cardW = (gridW - gapX * 2) / 3.0
+            self.cardH = (gridH - gapY * 3) / 4.0
+            self.tableLeft = mid + 28
+            self.tableRight = W - 36
+            self.colSplit = tableLeft + 92
+        }
+
+        func cardRect(monthZeroBased m: Int) -> CGRect {
+            let r = m / 3
+            let c = m % 3
+            return CGRect(x: padL + CGFloat(c) * (cardW + gapX), y: topY + CGFloat(r) * (cardH + gapY), width: cardW, height: cardH)
+        }
+    }
+
+    private struct IndexRowEntry {
+        let slot: PageSlot
+        let ref: String
+        let label: String
+        let isNote: Bool
+        let rowRect: CGRect
+    }
+
+    private static func activeYearAndList(from doc: InkDocument) -> (activeYear: Int, sortedYears: [Int]) {
+        var years = Set<Int>()
+        for b in doc.blanks.values {
+            if b.kind == "hobo-week", let m = b.monday, let y = Int(m.prefix(4)) { years.insert(y) }
+            else if b.kind == "hobo-month", let ym = b.ym, let y = Int(ym.prefix(4)) { years.insert(y) }
+        }
+        let sorted = years.sorted()
+        let active = sorted.first ?? calendar.component(.year, from: Date())
+        return (active, sorted)
+    }
+
+    private static func indexEntries(doc: InkDocument, allSlots: [PageSlot], layout: IndexLayout) -> [IndexRowEntry] {
+        var entries: [IndexRowEntry] = []
+        var rowIdx = 1
+        for s in allSlots {
+            if s.pdfN == 1 { continue }
+            let isBm = doc.isBookmarked(s.key)
+            let isNote = (s.pdfN == 2 || s.blank?.kind == "hobo-notes")
+            let title = s.blank?.title ?? doc.bookmarks[s.key]?.title ?? ""
+            if !isBm && !(isNote && !title.isEmpty) { continue }
+            if layout.topY + CGFloat(rowIdx + 1) * layout.rowStep > layout.botY + 2 { break }
+            let yTop = layout.topY + CGFloat(rowIdx) * layout.rowStep
+            let ref = isNote ? "P.\(s.index + 1) (N-\(s.pdfN == 2 ? 1 : (s.blank?.noteNum ?? 1)))" : "P. \(s.index + 1)"
+            let label = title.isEmpty ? slotLabel(for: s, doc: doc) : title
+            entries.append(IndexRowEntry(
+                slot: s,
+                ref: ref,
+                label: String(label.prefix(44)),
+                isNote: isNote,
+                rowRect: CGRect(x: layout.tableLeft, y: yTop, width: layout.tableRight - layout.tableLeft, height: layout.rowStep)
+            ))
+            rowIdx += 1
+        }
+        return entries
+    }
+
+    private static func weekMiniCalRect(W: CGFloat, H: CGFloat) -> CGRect {
+        let botY = H - 30
+        let rRight = W - 34
+        return CGRect(x: rRight - 154, y: botY - 118, width: 148, height: 112)
+    }
+
+    /// Computes active weeks/months once per draw pass in O(N) so mini-month day loops allocate zero objects.
+    private static func activeActivityKeys(in doc: InkDocument, allSlots: [PageSlot]) -> (weeks: Set<String>, months: Set<String>) {
+        var weeks = Set<String>()
+        var months = Set<String>()
+        let cal = calendar
+        for s in allSlots {
+            let hasInk = !(doc.pages[s.key]?.isEmpty ?? true)
+            let hasText = !(doc.texts[s.key]?.isEmpty ?? true)
+            guard hasInk || hasText, let b = s.blank else { continue }
+            if b.kind == "hobo-week", let monStr = b.monday, !monStr.isEmpty {
+                weeks.insert(monStr)
+                if monStr.count >= 7 {
+                    months.insert(String(monStr.prefix(7)))
+                }
+                let mon = parseDate(monStr)
+                if let sun = cal.date(byAdding: .day, value: 6, to: mon) {
+                    let sy = cal.component(.year, from: sun)
+                    let sm = cal.component(.month, from: sun)
+                    months.insert(String(format: "%04d-%02d", sy, sm))
+                }
+            } else if b.kind == "hobo-month", let ym = b.ym, !ym.isEmpty {
+                months.insert(ym)
+            }
+        }
+        return (weeks, months)
+    }
+
+    /// Pure, zero-allocation hit-test against Hobonichi interactive mini-months, mini-calendar, and Master Index rows.
+    static func hitTestSpread(
+        at pagePt: CGPoint,
+        slot: PageSlot,
+        doc: InkDocument,
+        allSlots: [PageSlot],
+        isHobo: Bool
+    ) -> HoboTapTarget? {
+        guard let kind = slotKind(for: slot, isHobo: isHobo) else { return nil }
+        let W = slot.size.width
+        let H = slot.size.height
+
+        switch kind {
+        case "hobo-index":
+            let layout = IndexLayout(W: W, H: H)
+            let (activeYear, _) = activeYearAndList(from: doc)
+            for m in 0..<12 {
+                if layout.cardRect(monthZeroBased: m).contains(pagePt) {
+                    return .month(ym: String(format: "%04d-%02d", activeYear, m + 1))
+                }
+            }
+            if pagePt.x >= layout.tableLeft && pagePt.x <= layout.tableRight && pagePt.y >= layout.topY + layout.rowStep {
+                let entries = indexEntries(doc: doc, allSlots: allSlots, layout: layout)
+                for e in entries where e.rowRect.contains(pagePt) {
+                    return .slotKey(e.slot.key)
+                }
+            }
+            return nil
+
+        case "hobo-week":
+            let calRect = weekMiniCalRect(W: W, H: H)
+            guard calRect.contains(pagePt) else { return nil }
+            if pagePt.y <= calRect.minY + 17.0 {
+                return .index
+            }
+            let mon = parseDate(slot.blank?.monday)
+            let y = calendar.component(.year, from: mon)
+            let m = calendar.component(.month, from: mon)
+            return .month(ym: String(format: "%04d-%02d", y, m))
+
+        default:
+            return nil
+        }
+    }
+
+    /// Ensures today's Week spread (and its containing Month spread) exists inside `doc`.
+    @discardableResult
+    static func ensureCurrentWeek(
+        in doc: inout InkDocument,
+        referenceDate: Date = Date()
+    ) -> (targetKey: String, addedAny: Bool) {
+        let mon = mondayOf(referenceDate)
+        let wId = "hw-\(dateStr(mon))"
+        let entries = buildPlannerEntries(
+            startDate: mon,
+            numWeeks: 1,
+            existingBlanks: doc.blanks,
+            startNotePages: 0
+        )
+        var addedAny = false
+        for b in entries {
+            if doc.blanks[b.id] == nil {
+                doc.blanks[b.id] = b
+                addedAny = true
+            }
+        }
+        if addedAny {
+            doc.updated = max(doc.updated, Int64(Date().timeIntervalSince1970 * 1000))
+        }
+        return ("b:\(wId)", addedAny)
+    }
+
+    /// Appends a cleanly line-snapped `InkTextBox` onto today's Week spread (right memo page),
+    /// stacking neatly below any existing right-side notes without overlapping.
+    @discardableResult
+    static func appendQuickCapture(
+        _ rawText: String,
+        into doc: inout InkDocument,
+        referenceDate: Date = Date()
+    ) -> (targetKey: String, addedSpreads: Bool) {
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ensured = ensureCurrentWeek(in: &doc, referenceDate: referenceDate)
+        guard !trimmed.isEmpty else { return ensured }
+
+        let targetKey = ensured.targetKey
+        let wId = targetKey.hasPrefix("b:") ? String(targetKey.dropFirst(2)) : targetKey
+        let weekBlank = doc.blanks[wId]
+        let weekSlot = PageSlot(index: 0, key: targetKey, pdfN: nil, srcN: nil, blank: weekBlank, size: pageSize)
+        let band = TemplateLineGrid.band(for: CGPoint(x: pageWidth * 0.75, y: 100), slot: weekSlot, isHobonichi: true)
+
+        let existingRight = (doc.texts[targetKey] ?? []).filter { $0.x >= Double(pageWidth * 0.5) }
+        let calRect = weekMiniCalRect(W: pageWidth, H: pageHeight)
+        let maxSafeBottom = calRect.minY - 10.0
+
+        let linePitch = band?.pitch ?? 21.0
+        let fontSize = band?.recommendedFontSize ?? 12.5
+        let boxX = Double(band?.x ?? (pageWidth * 0.5 + 26.0))
+        let boxW = Double(band?.width ?? (pageWidth * 0.5 - 60.0))
+
+        var desiredY: CGFloat
+        if let maxBottom = existingRight.map({ $0.measuredRect().maxY }).max(), let b = band {
+            let nextRuleProbe = maxBottom + 4.0 + TemplateLineGrid.padY + linePitch - TemplateLineGrid.baselineGap
+            let rowIdx = max(0, Int(ceil((nextRuleProbe - b.firstRuleY) / b.pitch)))
+            let snappedRule = TemplateLineGrid.ruleY(in: b, rowIndex: rowIdx)
+            desiredY = max(2.0, TemplateLineGrid.boxOriginY(forRuleY: snappedRule, pitch: b.pitch))
+        } else if let b = band {
+            let snappedRule = TemplateLineGrid.ruleY(in: b, rowIndex: 0)
+            desiredY = max(2.0, TemplateLineGrid.boxOriginY(forRuleY: snappedRule, pitch: b.pitch))
+        } else {
+            desiredY = 72.0
+        }
+
+        // Keep stacked quick-captures cleanly above the bottom-right mini calendar when filling up
+        let probeBox = InkTextBox(x: boxX, y: Double(desiredY), w: boxW, text: trimmed, fontSize: fontSize, lineHeight: Double(linePitch))
+        let estHeight = probeBox.measuredRect().height
+        if desiredY + estHeight > maxSafeBottom {
+            let clamped = max(56.0, maxSafeBottom - estHeight)
+            desiredY = TemplateLineGrid.snappedDragY(
+                rawY: clamped,
+                referenceX: CGFloat(boxX),
+                slot: weekSlot,
+                isHobonichi: true,
+                lineHeight: Double(linePitch)
+            )
+        }
+
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let box = InkTextBox(
+            id: InkStroke.newID(),
+            t: nowMs,
+            x: (boxX * 100).rounded() / 100,
+            y: (Double(desiredY) * 100).rounded() / 100,
+            w: (boxW * 100).rounded() / 100,
+            text: trimmed,
+            fontSize: fontSize,
+            color: "#1c1c1e",
+            fontName: "sans",
+            bold: false,
+            bgColor: nil,
+            lineHeight: Double(linePitch)
+        )
+        doc.texts[targetKey, default: []].append(box)
+        doc.updated = max(doc.updated, nowMs)
+        return (targetKey, ensured.addedAny)
     }
 
     private static func drawBasePaper(in ctx: CGContext, W: CGFloat, H: CGFloat) {
@@ -361,7 +626,15 @@ enum HobonichiEngine {
         ns.draw(in: CGRect(x: x, y: pt.y, width: min(maxWidth, sz.width + 4), height: sz.height + 2), withAttributes: attrs)
     }
 
-    private static func drawMiniMonth(in ctx: CGContext, rect: CGRect, year: Int, monthZeroBased: Int, highlightMonday: String = "") {
+    private static func drawMiniMonth(
+        in ctx: CGContext,
+        rect: CGRect,
+        year: Int,
+        monthZeroBased: Int,
+        highlightMonday: String = "",
+        activeWeeks: Set<String> = [],
+        activeMonths: Set<String> = []
+    ) {
         ctx.saveGState()
         ctx.setFillColor(creamColor.cgColor)
         ctx.fill(rect.insetBy(dx: -3, dy: -3))
@@ -369,9 +642,14 @@ enum HobonichiEngine {
         ctx.setLineWidth(0.7)
         ctx.stroke(rect)
 
+        let ymKey = String(format: "%04d-%02d", year, monthZeroBased + 1)
         let title = "\(monthsShort[monthZeroBased].uppercased()) \(year)"
         drawText(title, at: CGPoint(x: rect.minX + 6, y: rect.minY + 4), font: .systemFont(ofSize: 8.5, weight: .bold), color: inkColor)
         drawText(String(format: "%02d", monthZeroBased + 1), at: CGPoint(x: rect.maxX - 6, y: rect.minY + 4.5), font: .systemFont(ofSize: 8, weight: .semibold), color: mutedColor, align: .right)
+        if activeMonths.contains(ymKey) {
+            ctx.setFillColor(redColor.withAlphaComponent(0.85).cgColor)
+            ctx.fillEllipse(in: CGRect(x: rect.maxX - 22, y: rect.minY + 7.2, width: 3.6, height: 3.6))
+        }
 
         let colW = (rect.width - 8) / 7.0
         let rowH = (rect.height - 28) / 7.0
@@ -391,6 +669,18 @@ enum HobonichiEngine {
         let firstDow = (wd + 5) % 7 // Mon=0..Sun=6
         let daysInMonth = cal.range(of: .day, in: .month, for: first)?.count ?? 30
 
+        // Precompute active-week row bitmask once per card (zero allocations inside day loop)
+        var activeRowMask: Int = 0
+        if !activeWeeks.isEmpty {
+            let firstMon = mondayOf(first)
+            for row in 0..<6 {
+                if let rowMon = cal.date(byAdding: .day, value: row * 7, to: firstMon),
+                   activeWeeks.contains(dateStr(rowMon)) {
+                    activeRowMask |= (1 << row)
+                }
+            }
+        }
+
         if !highlightMonday.isEmpty {
             for d in 1...daysInMonth {
                 var dc = DateComponents(); dc.year = year; dc.month = monthZeroBased + 1; dc.day = d
@@ -407,6 +697,15 @@ enum HobonichiEngine {
             }
         }
 
+        // Draw subtle activity dots on week rows containing ink/typed notes
+        if activeRowMask != 0 {
+            ctx.setFillColor(blueColor.withAlphaComponent(0.75).cgColor)
+            for row in 0..<6 where (activeRowMask & (1 << row)) != 0 {
+                let ry = startY + 10 + CGFloat(row) * rowH + rowH * 0.45
+                ctx.fillEllipse(in: CGRect(x: rect.minX + 1.5, y: ry - 1.25, width: 2.5, height: 2.5))
+            }
+        }
+
         let dayFont = PlatformFont.systemFont(ofSize: 7.2, weight: .medium)
         for d in 1...daysInMonth {
             let cell = firstDow + d - 1
@@ -418,7 +717,7 @@ enum HobonichiEngine {
         ctx.restoreGState()
     }
 
-    private static func drawWeekSpread(in ctx: CGContext, W: CGFloat, H: CGFloat, mid: CGFloat, mondayStr: String?) {
+    private static func drawWeekSpread(in ctx: CGContext, W: CGFloat, H: CGFloat, mid: CGFloat, mondayStr: String?, doc: InkDocument, allSlots: [PageSlot]) {
         let cal = calendar
         let mon = parseDate(mondayStr)
         let sun = cal.date(byAdding: .day, value: 6, to: mon) ?? mon
@@ -497,8 +796,9 @@ enum HobonichiEngine {
 
         drawGrid(in: ctx, x0: rLeft, y0: topY, x1: rRight, y1: botY)
 
-        let calRect = CGRect(x: rRight - 154, y: botY - 118, width: 148, height: 112)
-        drawMiniMonth(in: ctx, rect: calRect, year: monY, monthZeroBased: monM, highlightMonday: dateStr(mon))
+        let activity = activeActivityKeys(in: doc, allSlots: allSlots)
+        let calRect = weekMiniCalRect(W: W, H: H)
+        drawMiniMonth(in: ctx, rect: calRect, year: monY, monthZeroBased: monM, highlightMonday: dateStr(mon), activeWeeks: activity.weeks, activeMonths: activity.months)
     }
 
     private static func drawMonthSpread(in ctx: CGContext, W: CGFloat, H: CGFloat, ymStr: String?) {
@@ -569,73 +869,55 @@ enum HobonichiEngine {
     }
 
     private static func drawIndexSpread(in ctx: CGContext, W: CGFloat, H: CGFloat, mid: CGFloat, doc: InkDocument, allSlots: [PageSlot]) {
-        let padL: CGFloat = 36, padR: CGFloat = 28, topY: CGFloat = 58, botY: CGFloat = H - 30
-        var years = Set<Int>()
-        for b in doc.blanks.values {
-            if b.kind == "hobo-week", let m = b.monday, let y = Int(m.prefix(4)) { years.insert(y) }
-            else if b.kind == "hobo-month", let ym = b.ym, let y = Int(ym.prefix(4)) { years.insert(y) }
-        }
-        let sortedYears = years.sorted()
-        let activeYear = sortedYears.first ?? calendar.component(.year, from: Date())
+        let layout = IndexLayout(W: W, H: H)
+        let (activeYear, sortedYears) = activeYearAndList(from: doc)
+        let activity = activeActivityKeys(in: doc, allSlots: allSlots)
 
-        drawText("HOBONICHI WEEKS · \(activeYear)", at: CGPoint(x: padL, y: topY - 34), font: .systemFont(ofSize: 18, weight: .heavy), color: inkColor)
+        drawText("HOBONICHI WEEKS · \(activeYear)", at: CGPoint(x: layout.padL, y: layout.topY - 34), font: .systemFont(ofSize: 18, weight: .heavy), color: inkColor)
         let sub = sortedYears.count > 1 ? "YEARS: \(sortedYears.map(String.init).joined(separator: " · "))" : "YEAR-AT-A-GLANCE & GLOSSARY"
-        drawText(sub, at: CGPoint(x: mid - padR, y: topY - 26), font: .systemFont(ofSize: 8.5, weight: .semibold), color: mutedColor, align: .right)
-
-        let gridW = mid - padL - padR
-        let gridH = botY - topY
-        let gapX: CGFloat = 12, gapY: CGFloat = 12
-        let cardW = (gridW - gapX * 2) / 3.0
-        let cardH = (gridH - gapY * 3) / 4.0
+        drawText(sub, at: CGPoint(x: layout.mid - layout.padR, y: layout.topY - 26), font: .systemFont(ofSize: 8.5, weight: .semibold), color: mutedColor, align: .right)
 
         for m in 0..<12 {
-            let r = m / 3
-            let c = m % 3
-            let rect = CGRect(x: padL + CGFloat(c) * (cardW + gapX), y: topY + CGFloat(r) * (cardH + gapY), width: cardW, height: cardH)
-            drawMiniMonth(in: ctx, rect: rect, year: activeYear, monthZeroBased: m)
+            drawMiniMonth(
+                in: ctx,
+                rect: layout.cardRect(monthZeroBased: m),
+                year: activeYear,
+                monthZeroBased: m,
+                activeWeeks: activity.weeks,
+                activeMonths: activity.months
+            )
         }
 
         // Right Page: Glossary & Master Index
-        let rLeft = mid + 28, rRight = W - 36
-        drawText("GLOSSARY & MASTER INDEX", at: CGPoint(x: rLeft, y: topY - 30), font: .systemFont(ofSize: 15, weight: .heavy), color: inkColor)
-        drawText("BOOKMARKS & BACK NOTES", at: CGPoint(x: rRight, y: topY - 24), font: .systemFont(ofSize: 8, weight: .semibold), color: mutedColor, align: .right)
+        let rLeft = layout.tableLeft, rRight = layout.tableRight
+        drawText("GLOSSARY & MASTER INDEX", at: CGPoint(x: rLeft, y: layout.topY - 30), font: .systemFont(ofSize: 15, weight: .heavy), color: inkColor)
+        drawText("BOOKMARKS & BACK NOTES", at: CGPoint(x: rRight, y: layout.topY - 24), font: .systemFont(ofSize: 8, weight: .semibold), color: mutedColor, align: .right)
 
-        drawGrid(in: ctx, x0: rLeft, y0: topY, x1: rRight, y1: botY)
+        drawGrid(in: ctx, x0: rLeft, y0: layout.topY, x1: rRight, y1: layout.botY)
         ctx.setStrokeColor(inkColor.cgColor)
         ctx.setLineWidth(0.9)
-        ctx.move(to: CGPoint(x: rLeft, y: topY)); ctx.addLine(to: CGPoint(x: rRight, y: topY))
-        ctx.move(to: CGPoint(x: rLeft, y: botY)); ctx.addLine(to: CGPoint(x: rRight, y: botY))
+        ctx.move(to: CGPoint(x: rLeft, y: layout.topY)); ctx.addLine(to: CGPoint(x: rRight, y: layout.topY))
+        ctx.move(to: CGPoint(x: rLeft, y: layout.botY)); ctx.addLine(to: CGPoint(x: rRight, y: layout.botY))
         ctx.strokePath()
 
-        let rowStep: CGFloat = 21
-        let colSplit = rLeft + 92
         ctx.setStrokeColor(gridStrong.cgColor)
         ctx.setLineWidth(0.6)
-        ctx.move(to: CGPoint(x: colSplit, y: topY)); ctx.addLine(to: CGPoint(x: colSplit, y: botY))
-        var y = topY + rowStep
-        while y < botY - 4 {
+        ctx.move(to: CGPoint(x: layout.colSplit, y: layout.topY)); ctx.addLine(to: CGPoint(x: layout.colSplit, y: layout.botY))
+        var y = layout.topY + layout.rowStep
+        while y < layout.botY - 4 {
             ctx.move(to: CGPoint(x: rLeft, y: y)); ctx.addLine(to: CGPoint(x: rRight, y: y))
-            y += rowStep
+            y += layout.rowStep
         }
         ctx.strokePath()
 
-        drawText("PAGE / REF", at: CGPoint(x: rLeft + 6, y: topY + 6), font: .systemFont(ofSize: 7.8, weight: .bold), color: mutedColor)
-        drawText("BOOKMARKED SPREAD / BACK NOTE", at: CGPoint(x: colSplit + 10, y: topY + 6), font: .systemFont(ofSize: 7.8, weight: .bold), color: mutedColor)
+        drawText("PAGE / REF", at: CGPoint(x: rLeft + 6, y: layout.topY + 6), font: .systemFont(ofSize: 7.8, weight: .bold), color: mutedColor)
+        drawText("BOOKMARKED SPREAD / BACK NOTE", at: CGPoint(x: layout.colSplit + 10, y: layout.topY + 6), font: .systemFont(ofSize: 7.8, weight: .bold), color: mutedColor)
 
-        var rowIdx = 1
-        for s in allSlots {
-            if s.pdfN == 1 { continue }
-            let isBm = doc.isBookmarked(s.key)
-            let isNote = (s.pdfN == 2 || s.blank?.kind == "hobo-notes")
-            let title = s.blank?.title ?? doc.bookmarks[s.key]?.title ?? ""
-            if !isBm && !(isNote && !title.isEmpty) { continue }
-            if topY + CGFloat(rowIdx + 1) * rowStep > botY + 2 { break }
-            let ry = topY + CGFloat(rowIdx) * rowStep + 5
-            let ref = isNote ? "P.\(s.index + 1) (N-\(s.pdfN == 2 ? 1 : (s.blank?.noteNum ?? 1)))" : "P. \(s.index + 1)"
-            drawText(ref, at: CGPoint(x: rLeft + 6, y: ry), font: .systemFont(ofSize: 8.8, weight: .bold), color: isNote ? blueColor : redColor)
-            let label = title.isEmpty ? slotLabel(for: s, doc: doc) : title
-            drawText(String(label.prefix(44)), at: CGPoint(x: colSplit + 10, y: ry), font: .systemFont(ofSize: 9.2, weight: .semibold), color: inkColor, maxWidth: rRight - colSplit - 18)
-            rowIdx += 1
+        let entries = indexEntries(doc: doc, allSlots: allSlots, layout: layout)
+        for e in entries {
+            let ry = e.rowRect.minY + 5
+            drawText(e.ref, at: CGPoint(x: rLeft + 6, y: ry), font: .systemFont(ofSize: 8.8, weight: .bold), color: e.isNote ? blueColor : redColor)
+            drawText(e.label, at: CGPoint(x: layout.colSplit + 10, y: ry), font: .systemFont(ofSize: 9.2, weight: .semibold), color: inkColor, maxWidth: rRight - layout.colSplit - 18)
         }
     }
 

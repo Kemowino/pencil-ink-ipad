@@ -17,12 +17,30 @@ struct MacBookmarkItem {
     let key: String
     let pageIndex: Int
     let label: String
+    let tag: String
+
+    init(key: String, pageIndex: Int, label: String, tag: String = "") {
+        self.key = key
+        self.pageIndex = pageIndex
+        self.label = label
+        self.tag = tag
+    }
 }
 
 struct MacSearchResultItem {
     let pageIndex: Int
     let snippet: String
-    let selection: PDFSelection
+    let selection: PDFSelection?
+    let badge: String?
+    let title: String?
+
+    init(pageIndex: Int, snippet: String, selection: PDFSelection?, badge: String? = nil, title: String? = nil) {
+        self.pageIndex = pageIndex
+        self.snippet = snippet
+        self.selection = selection
+        self.badge = badge
+        self.title = title
+    }
 }
 
 @MainActor
@@ -52,6 +70,7 @@ final class MacSidebarViewController: NSViewController,
     private var outlineGeneration: Int = 0
     private var isSidebarExpanded = false
     private var bookmarks: [MacBookmarkItem] = []
+    private var noteSearchProvider: ((String) -> [NoteSearchHit])?
     private var searchResults: [MacSearchResultItem] = []
 
     private static let outlineFont = NSFont.systemFont(ofSize: 12.5)
@@ -96,7 +115,7 @@ final class MacSidebarViewController: NSViewController,
         view.addSubview(tabControl)
 
         searchField.translatesAutoresizingMaskIntoConstraints = false
-        searchField.placeholderString = "Search PDF text…"
+        searchField.placeholderString = "Search titles, #tags, notes & PDF…"
         searchField.delegate = self
         searchField.isHidden = true
         view.addSubview(searchField)
@@ -199,9 +218,10 @@ final class MacSidebarViewController: NSViewController,
         return ok
     }
 
-    func configure(document: PDFDocument?, bookmarks: [MacBookmarkItem]) {
+    func configure(document: PDFDocument?, bookmarks: [MacBookmarkItem], noteSearchProvider: ((String) -> [NoteSearchHit])? = nil) {
         self.pdfDocument = document
         self.bookmarks = bookmarks
+        self.noteSearchProvider = noteSearchProvider
         self.outlineRoots = []
         self.outlineLoaded = false
         self.outlineGeneration &+= 1
@@ -339,7 +359,7 @@ final class MacSidebarViewController: NSViewController,
         guard mode == .search else { return }
         searchDebounce?.cancel()
         let query = searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard query.count >= 2, let doc = pdfDocument else {
+        guard query.count >= 2 || (query.hasPrefix("#") && query.count >= 2) else {
             _ = bumpSearchGeneration()
             searchResults = []
             searchStatusLabel.stringValue = ""
@@ -347,8 +367,27 @@ final class MacSidebarViewController: NSViewController,
             updateVisibility()
             return
         }
+        // Instantaneous in-memory Note/Title/#Tag hits (zero latency!)
+        let instantNoteHits = (noteSearchProvider?(query) ?? []).map { hit in
+            MacSearchResultItem(
+                pageIndex: hit.slotIndex,
+                snippet: hit.snippet,
+                selection: nil,
+                badge: hit.badge,
+                title: hit.title
+            )
+        }
+        searchResults = instantNoteHits
+        searchStatusLabel.stringValue = instantNoteHits.isEmpty ? "Searching…" : "\(instantNoteHits.count) notes · searching PDF…"
+        tableView.reloadData()
+        updateVisibility()
+
+        guard let doc = pdfDocument else {
+            _ = bumpSearchGeneration()
+            searchStatusLabel.stringValue = instantNoteHits.isEmpty ? "0 matches" : "\(instantNoteHits.count) matches"
+            return
+        }
         let gen = bumpSearchGeneration()
-        searchStatusLabel.stringValue = "Searching…"
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.searchQueue.async { [weak self] in
@@ -387,8 +426,9 @@ final class MacSidebarViewController: NSViewController,
 
                 DispatchQueue.main.async {
                     guard self.isSearchGenerationCurrent(gen) else { return }
-                    self.searchResults = items
-                    self.searchStatusLabel.stringValue = items.isEmpty ? "0 matches" : "\(items.count)\(hasMore ? "+" : "") matches"
+                    let merged = instantNoteHits + items
+                    self.searchResults = merged
+                    self.searchStatusLabel.stringValue = merged.isEmpty ? "0 matches" : "\(merged.count)\(hasMore ? "+" : "") matches"
                     self.tableView.reloadData()
                     self.updateVisibility()
                 }
@@ -496,11 +536,16 @@ final class MacSidebarViewController: NSViewController,
         if mode == .bookmarks, row < bookmarks.count {
             let b = bookmarks[row]
             cell.textField?.stringValue = b.label
-            sub?.stringValue = "Page \(b.pageIndex + 1)"
+            sub?.stringValue = b.tag.isEmpty ? "Page \(b.pageIndex + 1)" : "Page \(b.pageIndex + 1) · \(b.tag)"
         } else if mode == .search, row < searchResults.count {
             let s = searchResults[row]
-            cell.textField?.stringValue = "Page \(s.pageIndex + 1)"
-            sub?.stringValue = s.snippet
+            if let badge = s.badge, let title = s.title {
+                cell.textField?.stringValue = "[\(badge)] \(title)"
+                sub?.stringValue = "P.\(s.pageIndex + 1) · \(s.snippet)"
+            } else {
+                cell.textField?.stringValue = "Page \(s.pageIndex + 1)"
+                sub?.stringValue = s.snippet
+            }
         }
         return cell
     }

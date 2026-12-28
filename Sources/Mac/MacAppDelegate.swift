@@ -218,7 +218,7 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidatio
             return !hasReader
         case #selector(menuExportAnnotatedPDF), #selector(menuToggleSidebar),
              #selector(menuModeRead), #selector(menuModePen), #selector(menuModeHighlight), #selector(menuModeEraser), #selector(menuModeTextBox),
-             #selector(menuToggleBookmark), #selector(menuZoomIn), #selector(menuZoomOut),
+             #selector(menuToggleBookmark), #selector(menuNamePage), #selector(menuZoomIn), #selector(menuZoomOut),
              #selector(menuZoomFit), #selector(menuToggleTwoUp):
             return hasReader
         case #selector(menuToggleHighQualityImages):
@@ -262,6 +262,9 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidatio
     @objc private func menuLibraryBack() { workspaceController?.navigateLibraryBack() }
     @objc private func menuLibraryForward() { workspaceController?.navigateLibraryForward() }
     @objc private func menuToggleBookmark() { workspaceController?.toggleBookmarkAction() }
+    @objc private func menuNamePage() { workspaceController?.nameCurrentPageAction() }
+    @objc private func menuJumpToday() { workspaceController?.jumpToTodayJournalAction() }
+    @objc private func menuQuickCapture() { workspaceController?.quickCaptureAction() }
     @objc private func menuZoomIn() { workspaceController?.zoomInAction() }
     @objc private func menuZoomOut() { workspaceController?.zoomOutAction() }
     @objc private func menuZoomFit() { workspaceController?.zoomToFitAction() }
@@ -310,7 +313,7 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidatio
         fileMenu.addItem(withTitle: "Choose Vault Folder…", action: #selector(chooseVaultAction), keyEquivalent: "O")
         fileMenu.addItem(withTitle: "Open PDF…", action: #selector(openPDFPanelAction), keyEquivalent: "o")
         let expItem = NSMenuItem(title: "Export Annotated PDF…", action: #selector(menuExportAnnotatedPDF), keyEquivalent: "E")
-        expItem.keyEquivalentModifierMask = [.command, .shift]
+        expItem.keyEquivalentModifierMask = [.command, .option, .shift]
         fileMenu.addItem(expItem)
         fileMenu.addItem(.separator())
         fileMenu.addItem(withTitle: "Close Tab / Window", action: #selector(closeTabOrWindowAction), keyEquivalent: "w")
@@ -358,6 +361,15 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidatio
         hlSel.keyEquivalentModifierMask = [.command, .shift]
         toolsMenu.addItem(hlSel)
         toolsMenu.addItem(withTitle: "Toggle Page Bookmark", action: #selector(menuToggleBookmark), keyEquivalent: "d")
+        let namePageItem = NSMenuItem(title: "Name / Tag Page…", action: #selector(menuNamePage), keyEquivalent: "E")
+        namePageItem.keyEquivalentModifierMask = [.command, .shift]
+        toolsMenu.addItem(namePageItem)
+        let todayItem = NSMenuItem(title: "Jump to Today / This Week", action: #selector(menuJumpToday), keyEquivalent: "T")
+        todayItem.keyEquivalentModifierMask = [.command, .shift]
+        toolsMenu.addItem(todayItem)
+        let capItem = NSMenuItem(title: "Quick Daily Capture…", action: #selector(menuQuickCapture), keyEquivalent: "J")
+        capItem.keyEquivalentModifierMask = [.command, .shift]
+        toolsMenu.addItem(capItem)
         toolsMenu.addItem(.separator())
         let diagItem = NSMenuItem(title: "Performance & Battery Self-Test…", action: #selector(showDiagnosticsWindow), keyEquivalent: "b")
         diagItem.keyEquivalentModifierMask = [.command, .option]

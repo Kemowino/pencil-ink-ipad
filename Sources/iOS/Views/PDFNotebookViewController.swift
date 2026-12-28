@@ -120,6 +120,8 @@ final class NotebookHUDState: ObservableObject {
     @Published var isCurrentPageBookmarked: Bool = false
     @Published var isOnHoboIndex: Bool = true
     @Published var isOnHoboNotes: Bool = false
+    @Published var currentPageTitle: String = ""
+    @Published var currentPageTag: String = ""
     /// Auto-hides top/side chrome while scrolling down in Hand / Scroll mode (flips at most once per direction change!).
     @Published var isScrollChromeHidden: Bool = false
 }
@@ -294,11 +296,23 @@ private final class LineSnappedUITextView: UITextView {
         cmdEnter.wantsPriorityOverSystemBehavior = true
         cmds.append(cmdEnter)
 
+        let checklist = UIKeyCommand(input: "l", modifierFlags: [.command, .shift], action: #selector(handleChecklistToggleKey))
+        checklist.wantsPriorityOverSystemBehavior = true
+        cmds.append(checklist)
+
         return cmds + (super.keyCommands ?? [])
     }
 
     @objc private func handleBoldKey() {
         onToggleBoldShortcut?()
+    }
+
+    @objc private func handleChecklistToggleKey() {
+        let curText = text ?? ""
+        let res = ChecklistNoteHelper.toggleChecklistPrefix(text: curText, selectedRange: selectedRange)
+        text = res.newText
+        selectedRange = res.newSelectedRange
+        delegate?.textViewDidChange?(self)
     }
 
     @objc private func handleCommitKey() {
@@ -1551,6 +1565,8 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         handSingleTap.cancelsTouchesInView = false
         handSingleTap.delaysTouchesBegan = false
         handSingleTap.delaysTouchesEnded = false
+        // Strictly finger-only: never intercepts Apple Pencil / 3rd-party stylus input!
+        handSingleTap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
         handSingleTap.require(toFail: handDoubleTap)
         handSingleTap.delegate = self
         scrollView.addGestureRecognizer(handSingleTap)
@@ -1622,11 +1638,41 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
     @objc private func handleHandSingleTap(_ gr: UITapGestureRecognizer) {
         guard gr.state == .ended,
               toolState.tool == .hand,
-              activeTextEditor == nil,
-              AppSettings.shared.autoHideToolbarInScrollMode else { return }
+              activeTextEditor == nil else { return }
         let ptInView = gr.location(in: view)
         // Ignore taps on the bottom page pill button
         if pagePillButton.frame.insetBy(dx: -12, dy: -12).contains(ptInView) { return }
+
+        // Check clickable checkboxes & interactive Hobonichi spread targets BEFORE chrome toggle!
+        let docPt = gr.location(in: documentContainer)
+        let idx = firstPageIndex(withMaxYAtLeast: docPt.y)
+        if idx < pageFrames.count, pageFrames[idx].contains(docPt), let slot = pageSlots[safe: idx] {
+            let frame = pageFrames[idx]
+            let localPt = CGPoint(x: docPt.x - frame.minX, y: docPt.y - frame.minY)
+            if let boxes = inkDoc.texts[slot.key], !boxes.isEmpty {
+                for (i, box) in boxes.enumerated().reversed() {
+                    if let updated = ChecklistNoteHelper.toggleCheckbox(at: localPt, in: box) {
+                        var next = boxes
+                        next[i] = updated
+                        inkDoc.texts[slot.key] = next
+                        inkDoc.updated = max(inkDoc.updated, updated.t)
+                        pageView(forKey: slot.key)?.setTextBoxes(next)
+                        pushUndo(.texts(pageKey: slot.key, added: [updated], removed: [box]))
+                        scheduleSave()
+                        Haptics.selection()
+                        return
+                    }
+                }
+            }
+            if isHoboDoc,
+               let target = HobonichiEngine.hitTestSpread(at: localPt, slot: slot, doc: inkDoc, allSlots: pageSlots, isHobo: true) {
+                handleHoboTapTarget(target)
+                Haptics.selection()
+                return
+            }
+        }
+
+        guard AppSettings.shared.autoHideToolbarInScrollMode else { return }
         if toolState.hud.isScrollChromeHidden {
             setScrollChromeHidden(false)
         } else {
@@ -2111,8 +2157,12 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         let curSlot = slotsCopy[safe: curIdx]
         let label = (hobo && curSlot != nil) ? HobonichiEngine.slotLabel(for: curSlot!, doc: inkDoc) : ""
         let onNotes = hobo && curSlot != nil && (curSlot!.pdfN == 2 || curSlot!.blank?.kind == "hobo-notes")
+        let curMeta = curSlot.map { DocumentNoteSearch.getPageTitleAndTag(for: $0, in: inkDoc) } ?? ("", "")
         if hobo, let firstSlot = slotsCopy.first, firstSlot.pdfN == 1, let pv0 = mountedPageViews[firstSlot.key] {
             pv0.updateHobonichiData(doc: inkDoc, allSlots: slotsCopy)
+        }
+        if hobo, let cs = curSlot, cs.pdfN != 1, let pvc = mountedPageViews[cs.key] {
+            pvc.updateHobonichiData(doc: inkDoc, allSlots: slotsCopy)
         }
         DispatchQueue.main.async {
             let countChanged = self.toolState.pageSlots.count != slotsCopy.count
@@ -2132,6 +2182,12 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
             }
             self.toolState.currentSlotLabel = label
             self.toolState.isOnHoboNotes = onNotes
+            if self.toolState.hud.currentPageTitle != curMeta.title {
+                self.toolState.hud.currentPageTitle = curMeta.title
+            }
+            if self.toolState.hud.currentPageTag != curMeta.tag {
+                self.toolState.hud.currentPageTag = curMeta.tag
+            }
             if self.toolState.currentPage > slotsCopy.count {
                 self.toolState.currentPage = max(1, slotsCopy.count)
             }
@@ -2874,6 +2930,103 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
 
 
     // MARK: - Hobonichi Techo Weeks Navigation & Auto-Expansion
+
+    func pageTitleAndTag(for slot: PageSlot) -> (title: String, tag: String) {
+        DocumentNoteSearch.getPageTitleAndTag(for: slot, in: inkDoc)
+    }
+
+    func searchNotesAndTags(_ query: String) -> [NoteSearchHit] {
+        DocumentNoteSearch.search(query: query, doc: inkDoc, slots: pageSlots, isHobonichi: isHoboDoc)
+    }
+
+    func namedNoteEntriesForPalette() -> [NoteSearchHit] {
+        DocumentNoteSearch.namedEntries(doc: inkDoc, slots: pageSlots, isHobonichi: isHoboDoc)
+    }
+
+    func presentNamePageAlert(forSlotIndex slotIndex: Int? = nil) {
+        let idx = slotIndex ?? (toolState.currentPage - 1)
+        guard let slot = pageSlots[safe: idx] else { return }
+        let existing = DocumentNoteSearch.getPageTitleAndTag(for: slot, in: inkDoc)
+
+        let alert = UIAlertController(
+            title: "Name / Tag Page \(idx + 1)",
+            message: "Appears in Search, Bookmarks, Command Palette, and the Hobonichi Master Index.",
+            preferredStyle: .alert
+        )
+        alert.addTextField { tf in
+            tf.placeholder = "Page title (e.g. Cardiology Summary)"
+            tf.text = existing.title
+            tf.autocapitalizationType = .sentences
+            tf.clearButtonMode = .whileEditing
+        }
+        alert.addTextField { tf in
+            tf.placeholder = "#tags (e.g. #study #exam)"
+            tf.text = existing.tag
+            tf.autocapitalizationType = .none
+            tf.autocorrectionType = .no
+            tf.clearButtonMode = .whileEditing
+        }
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Save", style: .default) { [weak self, weak alert] _ in
+            guard let self, let fields = alert?.textFields else { return }
+            let newTitle = fields.first?.text ?? ""
+            let newTag = fields.count > 1 ? (fields[1].text ?? "") : ""
+            DocumentNoteSearch.setPageTitleAndTag(title: newTitle, tag: newTag, for: slot, in: &self.inkDoc)
+            self.syncDocumentMetadataToUI()
+            self.scheduleSave()
+            self.toolState.showToast("Page updated")
+        })
+        if let presenter = presentedViewController {
+            presenter.present(alert, animated: true)
+        } else {
+            present(alert, animated: true)
+        }
+    }
+
+    func appendQuickCaptureInMemory(_ text: String) {
+        let res = HobonichiEngine.appendQuickCapture(text, into: &inkDoc)
+        if res.addedSpreads {
+            inkDoc.layoutBlanks()
+            rebuildPageViews(focusKey: nil)
+        } else {
+            pageView(forKey: res.targetKey)?.setTextBoxes(inkDoc.texts[res.targetKey] ?? [])
+            syncDocumentMetadataToUI()
+        }
+        scheduleSave()
+        toolState.showToast("Captured to today's journal")
+    }
+
+    private func handleHoboTapTarget(_ target: HoboTapTarget) {
+        switch target {
+        case .index:
+            jumpToHoboIndex()
+        case .slotKey(let key):
+            if let idx = pageSlots.firstIndex(where: { $0.key == key }) {
+                jumpToPage(idx + 1, animated: true)
+            }
+        case .month(let ym):
+            if let mIdx = pageSlots.firstIndex(where: { $0.blank?.kind == "hobo-month" && $0.blank?.ym == ym }) {
+                jumpToPage(mIdx + 1, animated: true)
+                return
+            }
+            if let wIdx = pageSlots.firstIndex(where: { $0.blank?.kind == "hobo-week" && ($0.blank?.monday ?? "").hasPrefix(ym) }) {
+                jumpToPage(wIdx + 1, animated: true)
+                return
+            }
+            let added = HobonichiEngine.buildPlannerEntries(
+                startDate: HobonichiEngine.parseDate(ym),
+                numWeeks: 1,
+                existingBlanks: inkDoc.blanks,
+                startNotePages: 0
+            )
+            if !added.isEmpty {
+                for b in added { inkDoc.blanks[b.id] = b }
+                inkDoc.layoutBlanks()
+                rebuildPageViews(focusKey: InkDocument.blankKey("hm-\(ym)"))
+                scheduleSave()
+            }
+        }
+    }
 
     func jumpToHoboIndex() {
         guard isHoboDoc else { return }
