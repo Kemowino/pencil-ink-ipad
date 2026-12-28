@@ -19,6 +19,7 @@ enum MacToolMode: Int, CaseIterable {
     case highlighter = 2
     case eraser = 3
     case textBox = 4
+    case studyTape = 5
 
     var title: String {
         switch self {
@@ -27,6 +28,7 @@ enum MacToolMode: Int, CaseIterable {
         case .highlighter: return "Highlight"
         case .eraser: return "Eraser"
         case .textBox: return "Text Box"
+        case .studyTape: return "Tape"
         }
     }
 }
@@ -230,6 +232,65 @@ final class MacPreferences {
         return textColors[max(0, min(textColors.count - 1, textColorIndex))]
     }
 
+    var tapeColors: [String] = ["#e8a838", "#4d90d9", "#d95f5f", "#4ca87a"]
+    var tapeColorIndex: Int = 0 {
+        didSet { schedulePersist(); notifyTools() }
+    }
+    var activeTapeColorHex: String {
+        guard !tapeColors.isEmpty else { return "#e8a838" }
+        return tapeColors[max(0, min(tapeColors.count - 1, tapeColorIndex))]
+    }
+
+    var quickPresets: [QuickToolPreset] = QuickToolPreset.defaults {
+        didSet { schedulePersist(); notifyTools() }
+    }
+
+    func applyPreset(_ preset: QuickToolPreset) -> MacToolMode {
+        if preset.tool == "highlighter" {
+            if let idx = hlColors.firstIndex(where: { $0.caseInsensitiveCompare(preset.colorHex) == .orderedSame }) {
+                hlColorIndex = idx
+            } else {
+                hlColors[0] = preset.colorHex
+                hlColorIndex = 0
+            }
+            if let sIdx = hlSizes.enumerated().min(by: { abs($0.element - preset.size) < abs($1.element - preset.size) })?.offset {
+                hlSizeIndex = sIdx
+            }
+            return .highlighter
+        } else {
+            if let idx = penColors.firstIndex(where: { $0.caseInsensitiveCompare(preset.colorHex) == .orderedSame }) {
+                penColorIndex = idx
+            } else {
+                penColors[0] = preset.colorHex
+                penColorIndex = 0
+            }
+            if let sIdx = penSizes.enumerated().min(by: { abs($0.element - preset.size) < abs($1.element - preset.size) })?.offset {
+                penSizeIndex = sIdx
+            }
+            penStyle = (preset.style == "fountain") ? "fountain" : "ball"
+            return .pen
+        }
+    }
+
+    func saveCurrentToolToPreset(at index: Int, mode: MacToolMode) {
+        guard index >= 0, index < quickPresets.count else { return }
+        var copy = quickPresets[index]
+        if mode == .highlighter {
+            copy.tool = "highlighter"
+            copy.colorHex = activeHlColorHex
+            copy.size = activeHlSize
+            copy.style = "ball"
+            copy.name = "HL \(index + 1)"
+        } else {
+            copy.tool = "pen"
+            copy.colorHex = activePenColorHex
+            copy.size = activePenSize
+            copy.style = penStyle
+            copy.name = "Pen \(index + 1)"
+        }
+        quickPresets[index] = copy
+    }
+
     private struct Snapshot: Codable {
         var syncMode: String?
         var highQualityImages: Bool?
@@ -257,6 +318,8 @@ final class MacPreferences {
         var textFont: String?
         var textBold: Bool?
         var textBgHex: String?
+        var tapeColorIndex: Int?
+        var quickPresets: [QuickToolPreset]?
     }
 
     private init() {
@@ -303,6 +366,8 @@ final class MacPreferences {
         if let f = s.textFont, ["sans", "serif", "mono"].contains(f) { textFont = f }
         if let b = s.textBold { textBold = b }
         if let bg = s.textBgHex { textBgHex = bg }
+        if let ti = s.tapeColorIndex { tapeColorIndex = max(0, min(tapeColors.count - 1, ti)) }
+        if let qp = s.quickPresets, !qp.isEmpty { quickPresets = qp }
     }
 
     private func schedulePersist() {
@@ -346,7 +411,9 @@ final class MacPreferences {
             textSize: textSize,
             textFont: textFont,
             textBold: textBold,
-            textBgHex: textBgHex
+            textBgHex: textBgHex,
+            tapeColorIndex: tapeColorIndex,
+            quickPresets: quickPresets
         )
         if let data = try? JSONEncoder().encode(snap) {
             UserDefaults.standard.set(data, forKey: key)

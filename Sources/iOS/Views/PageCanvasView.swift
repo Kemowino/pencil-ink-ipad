@@ -337,7 +337,7 @@ final class PageCanvasView: UIView {
     }
 
     private func syncStaticInkVisibility(dirtyRect: CGRect? = nil) {
-        let hasContent = !staticInkView.strokes.isEmpty || !staticInkView.textBoxes.isEmpty
+        let hasContent = !staticInkView.strokes.isEmpty || !staticInkView.textBoxes.isEmpty || !staticInkView.tapes.isEmpty
         if hasContent {
             let wasHidden = staticInkView.isHidden
             if wasHidden {
@@ -542,6 +542,22 @@ final class PageCanvasView: UIView {
         staticInkView.textBoxes = boxes
         staticInkView.hiddenTextBoxID = hiddenID
         syncStaticInkVisibility()
+    }
+
+    func setTapes(_ tapes: [StudyTapeItem], dirtyRect: CGRect? = nil) {
+        staticInkView.tapes = tapes
+        syncStaticInkVisibility(dirtyRect: dirtyRect)
+    }
+
+    func updateLiveTapeRect(_ pageRect: CGRect?, colorHex: String, zoomScale: CGFloat = 1.0) {
+        guard let r = pageRect else {
+            clearLiveOverlay()
+            return
+        }
+        let lv = ensureLiveOverlayView()
+        lv.mode = .tapeRect(rect: r, colorHex: colorHex)
+        lv.isHidden = false
+        lv.setNeedsDisplay()
     }
 
     func setHiddenTextBoxID(_ id: String?) {
@@ -1253,25 +1269,38 @@ final class PageCanvasView: UIView {
                 ctx.setFillColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
                 ctx.fill(CGRect(origin: .zero, size: slot.size))
             }
+            ctx.saveGState()
             ctx.translateBy(x: 0, y: slot.size.height)
             ctx.scaleBy(x: 1, y: -1)
             PlatformGraphics.drawPDFPageEdgeToEdge(
                 cgPage,
                 in: ctx,
-                targetW: slot.size.width,
+                targetW: slot.hasExtendedMargin ? slot.originalWidth : slot.size.width,
                 targetH: slot.size.height
             )
+            ctx.restoreGState()
+            if slot.hasExtendedMargin {
+                StudyToolsEngine.drawExtendedMargin(slot: slot, in: ctx)
+            }
         } else if let pdfN = slot.effectivePDFPageNumber, let page = pdfDoc?.page(at: pdfN - 1) {
             if !skipWhiteFill {
                 ctx.setFillColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
                 ctx.fill(CGRect(origin: .zero, size: slot.size))
             }
+            ctx.saveGState()
             ctx.translateBy(x: 0, y: slot.size.height)
             ctx.scaleBy(x: 1, y: -1)
             ctx.concatenate(page.transform(for: .cropBox))
             page.draw(with: .cropBox, to: ctx)
+            ctx.restoreGState()
+            if slot.hasExtendedMargin {
+                StudyToolsEngine.drawExtendedMargin(slot: slot, in: ctx)
+            }
         } else {
-            slot.template.draw(in: ctx, size: slot.size)
+            slot.template.draw(in: ctx, size: CGSize(width: slot.originalWidth, height: slot.size.height))
+            if slot.hasExtendedMargin {
+                StudyToolsEngine.drawExtendedMargin(slot: slot, in: ctx)
+            }
         }
         ctx.restoreGState()
     }
@@ -1384,15 +1413,19 @@ private final class StaticInkView: UIView {
     var pendingLayerStrokeIDs: Set<String> = []
     var textBoxes: [InkTextBox] = []
     var hiddenTextBoxID: String? = nil
+    var tapes: [StudyTapeItem] = []
 
     override func draw(_ rect: CGRect) {
-        guard (!strokes.isEmpty || !textBoxes.isEmpty), let ctx = UIGraphicsGetCurrentContext() else { return }
+        guard (!strokes.isEmpty || !textBoxes.isEmpty || !tapes.isEmpty), let ctx = UIGraphicsGetCurrentContext() else { return }
         if !strokes.isEmpty {
             let skipIDs = pendingLayerStrokeIDs.isEmpty ? hiddenStrokeIDs : hiddenStrokeIDs.union(pendingLayerStrokeIDs)
             PageCanvasView.drawStrokes(strokes, in: ctx, clipRect: rect, hiddenIDs: skipIDs)
         }
         if !textBoxes.isEmpty {
             PageCanvasView.drawTextBoxes(textBoxes, in: ctx, clipRect: rect, hiddenID: hiddenTextBoxID)
+        }
+        if !tapes.isEmpty {
+            StudyToolsEngine.drawTapes(tapes, in: ctx, clipRect: rect)
         }
     }
 }
@@ -1405,6 +1438,7 @@ private final class LiveInkOverlayView: UIView {
         case laser(points: [LaserPoint], color: UIColor, showTrail: Bool, zoomScale: CGFloat, now: CFTimeInterval)
         case lassoDrawing(poly: [CGPoint], zoomScale: CGFloat)
         case lassoSelected(selection: LassoSelection, zoomScale: CGFloat)
+        case tapeRect(rect: CGRect, colorHex: String)
     }
 
     var mode: Mode = .none
@@ -1550,6 +1584,19 @@ private final class LiveInkOverlayView: UIView {
                 ctx.fillEllipse(in: cr)
                 ctx.strokeEllipse(in: cr)
             }
+            ctx.restoreGState()
+
+        case let .tapeRect(r, colorHex):
+            guard r.width > 1, r.height > 1 else { return }
+            ctx.saveGState()
+            let path = CGPath(roundedRect: r, cornerWidth: 3.5, cornerHeight: 3.5, transform: nil)
+            ctx.setFillColor(UIColor.cached(hex: colorHex).withAlphaComponent(0.76).cgColor)
+            ctx.addPath(path)
+            ctx.fillPath()
+            ctx.setStrokeColor(UIColor.black.withAlphaComponent(0.35).cgColor)
+            ctx.setLineWidth(1.0)
+            ctx.addPath(path)
+            ctx.strokePath()
             ctx.restoreGState()
         }
     }

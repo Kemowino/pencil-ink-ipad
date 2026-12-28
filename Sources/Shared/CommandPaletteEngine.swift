@@ -19,9 +19,14 @@ enum CommandPaletteTarget: Equatable {
     case newHobonichiJournal
     case toggleBookmark
     case fitToWidth
-    case switchTool(String) // "read" | "pen" | "highlight" | "eraser" | "text" | "laser"
+    case switchTool(String) // "read" | "pen" | "highlight" | "eraser" | "text" | "laser" | "tape"
     case syncNow
     case quickCapture
+    case toggleExtendedMargin
+    case revealAllTape
+    case coverAllTape
+    case togglePinPage
+    case manageLayers
 }
 
 struct CommandPaletteCandidate: Equatable {
@@ -379,6 +384,72 @@ enum CommandPaletteEngine {
                     target: .switchTool("text"),
                     category: .action,
                     keywords: "tool text type note box",
+                    baseBoost: 32
+                ),
+                CommandPaletteCandidate(
+                    id: "act:tool-tape",
+                    title: "Switch to Study Tape Tool",
+                    subtitle: "Drag occlusion strips over answers to self-quiz",
+                    iconName: "rectangle.fill.on.rectangle.fill",
+                    shortcutHint: "Shift+S",
+                    target: .switchTool("tape"),
+                    category: .action,
+                    keywords: "study tape quiz occlude mask cover recall",
+                    baseBoost: 36
+                ),
+                CommandPaletteCandidate(
+                    id: "act:ext-margin",
+                    title: "Toggle Extended Right Margin",
+                    subtitle: "Add or hide a +40% lined/grid note margin beside the page",
+                    iconName: "sidebar.right",
+                    shortcutHint: "",
+                    target: .toggleExtendedMargin,
+                    category: .action,
+                    keywords: "extended right margin cornell notes width expand",
+                    baseBoost: 34
+                ),
+                CommandPaletteCandidate(
+                    id: "act:tape-reveal",
+                    title: "Reveal All Study Tape",
+                    subtitle: "Peek all occlusion strips on the current page",
+                    iconName: "eye",
+                    shortcutHint: "",
+                    target: .revealAllTape,
+                    category: .action,
+                    keywords: "study tape reveal show peek all",
+                    baseBoost: 31
+                ),
+                CommandPaletteCandidate(
+                    id: "act:tape-cover",
+                    title: "Cover All Study Tape",
+                    subtitle: "Hide answers under all strips on the current page",
+                    iconName: "eye.slash",
+                    shortcutHint: "",
+                    target: .coverAllTape,
+                    category: .action,
+                    keywords: "study tape cover hide mask all quiz",
+                    baseBoost: 30
+                ),
+                CommandPaletteCandidate(
+                    id: "act:pin-page",
+                    title: "Pin / Unpin Current Page",
+                    subtitle: "Add or remove this page from the quick reference bar",
+                    iconName: "pin",
+                    shortcutHint: "",
+                    target: .togglePinPage,
+                    category: .action,
+                    keywords: "pin reference formula table sheet bookmark",
+                    baseBoost: 33
+                ),
+                CommandPaletteCandidate(
+                    id: "act:layers",
+                    title: "Manage Layers",
+                    subtitle: "Add, rename, or toggle annotation layers",
+                    iconName: "square.3.layers.3d",
+                    shortcutHint: "",
+                    target: .manageLayers,
+                    category: .action,
+                    keywords: "layers annotations hide show toggle organize",
                     baseBoost: 32
                 )
             ])

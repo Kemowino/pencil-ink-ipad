@@ -70,6 +70,7 @@ final class MacSidebarViewController: NSViewController,
     private var outlineGeneration: Int = 0
     private var isSidebarExpanded = false
     private var bookmarks: [MacBookmarkItem] = []
+    private var annotatedItems: [MacBookmarkItem] = []
     private var noteSearchProvider: ((String) -> [NoteSearchHit])?
     private var searchResults: [MacSearchResultItem] = []
 
@@ -78,7 +79,7 @@ final class MacSidebarViewController: NSViewController,
     private static let rowTitleFont = NSFont.systemFont(ofSize: 12, weight: .semibold)
     private static let rowSubFont = NSFont.systemFont(ofSize: 11)
 
-    private let tabControl = NSSegmentedControl(labels: ["Outline", "Bookmarks", "Search"], trackingMode: .selectOne, target: nil, action: nil)
+    private let tabControl = NSSegmentedControl(labels: ["Outline", "Bookmarks", "Annotated", "Search"], trackingMode: .selectOne, target: nil, action: nil)
     private let searchField = NSSearchField()
     private let searchStatusLabel = NSTextField(labelWithString: "")
 
@@ -96,7 +97,7 @@ final class MacSidebarViewController: NSViewController,
     nonisolated(unsafe) private var searchGeneration: Int = 0
     private let searchQueue = DispatchQueue(label: "com.pencilink.mac.search", qos: .userInitiated)
 
-    private enum Mode: Int { case outline = 0, bookmarks = 1, search = 2 }
+    private enum Mode: Int { case outline = 0, bookmarks = 1, annotated = 2, search = 3 }
     private var mode: Mode = .outline
 
     override func loadView() {
@@ -286,6 +287,14 @@ final class MacSidebarViewController: NSViewController,
         }
     }
 
+    func updateAnnotated(_ items: [MacBookmarkItem]) {
+        self.annotatedItems = items
+        if isSidebarExpanded && mode == .annotated {
+            tableView.reloadData()
+            updateVisibility()
+        }
+    }
+
     func focusSearch() {
         isSidebarExpanded = true
         mode = .search
@@ -321,6 +330,10 @@ final class MacSidebarViewController: NSViewController,
         } else if mode == .bookmarks {
             emptyLabel.stringValue = "No bookmarked pages yet.\nClick the bookmark button in the toolbar."
             emptyLabel.isHidden = !bookmarks.isEmpty
+            tableView.rowHeight = 36
+        } else if mode == .annotated {
+            emptyLabel.stringValue = "No annotated pages yet.\nDraw, add notes, bookmark, pin, or place Study Tape."
+            emptyLabel.isHidden = !annotatedItems.isEmpty
             tableView.rowHeight = 36
         } else {
             emptyLabel.stringValue = searchField.stringValue.count < 2
@@ -499,7 +512,11 @@ final class MacSidebarViewController: NSViewController,
     // MARK: - NSTableViewDataSource & Delegate
 
     func numberOfRows(in tableView: NSTableView) -> Int {
-        mode == .bookmarks ? bookmarks.count : searchResults.count
+        switch mode {
+        case .bookmarks: return bookmarks.count
+        case .annotated: return annotatedItems.count
+        case .search, .outline: return searchResults.count
+        }
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
@@ -537,6 +554,10 @@ final class MacSidebarViewController: NSViewController,
             let b = bookmarks[row]
             cell.textField?.stringValue = b.label
             sub?.stringValue = b.tag.isEmpty ? "Page \(b.pageIndex + 1)" : "Page \(b.pageIndex + 1) · \(b.tag)"
+        } else if mode == .annotated, row < annotatedItems.count {
+            let b = annotatedItems[row]
+            cell.textField?.stringValue = b.label
+            sub?.stringValue = b.tag.isEmpty ? "Page \(b.pageIndex + 1)" : "Page \(b.pageIndex + 1) · \(b.tag)"
         } else if mode == .search, row < searchResults.count {
             let s = searchResults[row]
             if let badge = s.badge, let title = s.title {
@@ -555,6 +576,8 @@ final class MacSidebarViewController: NSViewController,
         guard row >= 0 else { return }
         if mode == .bookmarks, row < bookmarks.count {
             delegate?.sidebarDidSelectPage(at: bookmarks[row].pageIndex)
+        } else if mode == .annotated, row < annotatedItems.count {
+            delegate?.sidebarDidSelectPage(at: annotatedItems[row].pageIndex)
         } else if mode == .search, row < searchResults.count {
             delegate?.sidebarDidSelectSearchResult(searchResults[row])
         }

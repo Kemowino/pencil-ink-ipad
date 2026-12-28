@@ -3,7 +3,8 @@ import SwiftUI
 private enum OverviewTab: Int, CaseIterable {
     case thumbnails = 0
     case bookmarks = 1
-    case outlines = 2
+    case annotated = 2
+    case outlines = 3
 }
 
 struct PageOverviewSheet: View {
@@ -31,10 +32,15 @@ struct PageOverviewSheet: View {
     }
 
     private var displayedSlots: [PageSlot] {
-        if activeTab == .bookmarks {
+        switch activeTab {
+        case .bookmarks:
             return slots.filter { toolState.bookmarkedKeys.contains($0.key) }
+        case .annotated:
+            let keys = controllerBox.vc?.annotatedPageKeys() ?? []
+            return slots.filter { keys.contains($0.key) }
+        case .thumbnails, .outlines:
+            return slots
         }
-        return slots
     }
 
     private var trimmedSearch: String {
@@ -55,8 +61,9 @@ struct PageOverviewSheet: View {
             VStack(spacing: 0) {
                 // Goodnotes 3-Tab Header: Thumbnails | Bookmarks | Outlines
                 Picker("View", selection: $activeTab) {
-                    Text("Thumbnails").tag(OverviewTab.thumbnails)
+                    Text("All").tag(OverviewTab.thumbnails)
                     Text("Bookmarks (\(toolState.bookmarkedKeys.count))").tag(OverviewTab.bookmarks)
+                    Text("Annotated").tag(OverviewTab.annotated)
                     Text("Outlines").tag(OverviewTab.outlines)
                 }
                 .pickerStyle(.segmented)
@@ -92,9 +99,11 @@ struct PageOverviewSheet: View {
                         Image(systemName: "bookmark")
                             .font(.system(size: 40, weight: .light))
                             .foregroundColor(.secondary)
-                        Text("No Bookmarked Pages")
+                        Text(activeTab == .annotated ? "No Annotated Pages" : "No Bookmarked Pages")
                             .font(.headline)
-                        Text("Tap the ribbon on the corner of any page thumbnail to bookmark it.")
+                        Text(activeTab == .annotated
+                             ? "Draw, type notes, bookmark, pin, or place Study Tape to collect study pages here."
+                             : "Tap the ribbon on the corner of any page thumbnail to bookmark it.")
                             .font(.subheadline)
                             .foregroundColor(.secondary)
                             .multilineTextAlignment(.center)
@@ -285,6 +294,21 @@ struct PageOverviewSheet: View {
                     Haptics.light()
                 } label: {
                     Label(isMarked ? "Remove Bookmark" : "Add Bookmark", systemImage: isMarked ? "bookmark.slash" : "bookmark")
+                }
+                Button {
+                    controllerBox.vc?.togglePin(forSlotIndex: slot.index)
+                    Haptics.light()
+                } label: {
+                    let pinned = controllerBox.vc?.isPinned(forKey: slot.key) == true
+                    Label(pinned ? "Unpin Reference Page" : "Pin Reference Page", systemImage: pinned ? "pin.slash" : "pin")
+                }
+                Button {
+                    controllerBox.vc?.toggleExtendedMargin(forSlotIndex: slot.index)
+                    thumbnails.removeValue(forKey: slot.key)
+                    Haptics.light()
+                } label: {
+                    let ext = controllerBox.vc?.hasExtendedMargin(forKey: slot.key) == true
+                    Label(ext ? "Reset Right Margin" : "Extend Right Margin (+40%)", systemImage: "sidebar.right")
                 }
                 Divider()
                 Button(role: .destructive) {

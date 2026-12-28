@@ -779,4 +779,86 @@ final class SharedPerformanceEfficiencyTests: XCTestCase {
         XCTAssertEqual(removed.newText, "Write tests")
         XCTAssertEqual(removed.newSelectedRange.location, 5)
     }
+
+    func testStudyTapeLayersExtendedMarginAndCRDT() throws {
+        // 1. Study Tape hit-test, toggle reveal, Reveal/Cover All, and JSON omission when empty
+        let enc = JSONEncoder()
+        let dec = JSONDecoder()
+        let emptyDoc = InkDocument.empty(name: "Clean.pdf")
+        let emptyData = try enc.encode(emptyDoc)
+        let emptyJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: emptyData) as? [String: Any])
+        XCTAssertNil(emptyJSON["tapes"])
+        XCTAssertNil(emptyJSON["layers"])
+        XCTAssertNil(emptyJSON["extendedMargins"])
+        XCTAssertNil(emptyJSON["pinnedPages"])
+
+        var doc = InkDocument.empty(name: "Bio.pdf")
+        let t1 = StudyTapeItem(id: "tp1", t: 100, x: 50, y: 100, w: 120, h: 24, color: "#e8a838")
+        let t2 = StudyTapeItem(id: "tp2", t: 101, x: 50, y: 200, w: 120, h: 24, color: "#4d90d9")
+        doc.tapes["1"] = [t1, t2]
+        XCTAssertEqual(StudyTapeItem.hitTest(at: CGPoint(x: 90, y: 112), in: doc.tapes["1"]!), 0)
+        XCTAssertNil(StudyTapeItem.hitTest(at: CGPoint(x: 400, y: 400), in: doc.tapes["1"]!))
+        let rev = StudyToolsEngine.toggleTapeReveal(id: "tp1", onPageKey: "1", in: &doc)
+        XCTAssertEqual(rev?.isRevealed, true)
+        XCTAssertEqual(StudyToolsEngine.setAllTapeRevealed(true, onPageKey: "1", in: &doc), 1)
+        XCTAssertEqual(StudyToolsEngine.setAllTapeRevealed(false, onPageKey: "1", in: &doc), 2)
+
+        // 2. Annotation layers filtering + WireCodec CompactStroke.layerId round-trip + legacy nil compatibility
+        let examLayer = StudyToolsEngine.addLayer(name: "Exam Notes", to: &doc)
+        let sDefault = InkStroke(id: "s-def", t: 10, tool: "pen", style: "ball", color: "#1c1c1e", size: 2.0, pts: [10, 10, 0.5, 20, 20, 0.5], straight: false, _bakedSmooth: nil, _smoothLevel: nil, _sens: nil, _smartShape: nil)
+        let sExam = InkStroke(id: "s-ex", t: 11, tool: "pen", style: "ball", color: "#ff3b30", size: 2.0, pts: [30, 30, 0.5, 40, 40, 0.5], straight: false, _bakedSmooth: nil, _smoothLevel: nil, _sens: nil, _smartShape: nil, layerId: examLayer.id)
+        doc.pages["1"] = [sDefault, sExam]
+        let shard = try WireCodec.encodePageShard(key: "1", strokes: [sDefault, sExam])
+        let decodedShard = try XCTUnwrap(WireCodec.decodePageShard(shard))
+        XCTAssertNil(decodedShard.strokes[0].layerId)
+        XCTAssertEqual(decodedShard.strokes[1].layerId, examLayer.id)
+
+        XCTAssertEqual(StudyToolsEngine.visibleStrokes(forPageKey: "1", in: doc).count, 2)
+        StudyToolsEngine.toggleLayerVisibility(id: examLayer.id, in: &doc)
+        let visAfterHide = StudyToolsEngine.visibleStrokes(forPageKey: "1", in: doc)
+        XCTAssertEqual(visAfterHide.count, 1)
+        XCTAssertEqual(visAfterHide[0].id, "s-def")
+
+        // 3. Extended Right Margin expands PageSlot width while preserving originalWidth & annotatedPageKeys O(N) filter
+        _ = StudyToolsEngine.toggleExtendedMargin(forPageKey: "5", template: "grid", fraction: 0.40, in: &doc)
+        _ = StudyToolsEngine.togglePinnedPage(forPageKey: "10", in: &doc)
+        let sizes = Array(repeating: CGSize(width: 500, height: 700), count: 1000)
+        let slots = doc.buildPageSlots(pdfPageSizes: sizes)
+        XCTAssertEqual(slots[4].originalWidth, 500)
+        XCTAssertEqual(slots[4].size.width, 700)
+        XCTAssertTrue(slots[4].hasExtendedMargin)
+        let annKeys = doc.annotatedPageKeys(slots: slots)
+        XCTAssertEqual(annKeys, Set(["1", "5", "10"]))
+
+        // 4. StudyExtrasLogPayload round-trip + DriveSyncManager CRDT merge
+        let payloadA = WireCodec.StudyExtrasLogPayload(
+            v: 1,
+            tapes: ["1": [t1]],
+            layers: [examLayer],
+            extendedMargins: doc.extendedMargins,
+            pinnedPages: doc.pinnedPages
+        )
+        let gzA = try WireCodec.gzipCompress(enc.encode(payloadA))
+        let entryA = try XCTUnwrap(DriveSyncManager.parseRemoteEntryStatic(name: "study.ipad.json.gz", bytes: gzA))
+        var t1Revealed = t1
+        t1Revealed.revealed = true
+        t1Revealed.t = 999_999
+        let payloadB = WireCodec.StudyExtrasLogPayload(v: 1, tapes: ["1": [t1Revealed]])
+        let gzB = try WireCodec.gzipCompress(enc.encode(payloadB))
+        let entryB = try XCTUnwrap(DriveSyncManager.parseRemoteEntryStatic(name: "study.mac.json.gz", bytes: gzB))
+        let combined = DriveSyncManager.combineRemoteEntriesStatic(entryA, entryB)
+        XCTAssertEqual(combined.tapes?["1"]?.first?.isRevealed, true)
+        XCTAssertEqual(combined.layers?.first?.id, examLayer.id)
+        XCTAssertEqual(combined.extendedMargins?["5"]?.template, "grid")
+        XCTAssertEqual(combined.pinnedPages?["10"]?.on, true)
+
+        // 5. CommandPaletteEngine includes all Milestone 3A study actions
+        let actions = CommandPaletteEngine.defaultActions(hasOpenDocument: true, isPadPlatform: true)
+        XCTAssertTrue(actions.contains(where: { $0.target == .toggleExtendedMargin }))
+        XCTAssertTrue(actions.contains(where: { $0.target == .revealAllTape }))
+        XCTAssertTrue(actions.contains(where: { $0.target == .coverAllTape }))
+        XCTAssertTrue(actions.contains(where: { $0.target == .togglePinPage }))
+        XCTAssertTrue(actions.contains(where: { $0.target == .manageLayers }))
+        XCTAssertTrue(actions.contains(where: { $0.target == .switchTool("tape") }))
+    }
 }

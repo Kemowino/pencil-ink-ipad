@@ -188,6 +188,62 @@ final class AppSettings: ObservableObject {
     @Published var syncMode: SyncBehaviorMode = .smart { didSet { persist() } }
     @Published var pdfRenderQuality: PDFRenderQuality = .platformDefault { didSet { persist() } }
     @Published var compactToolbar: Bool = false { didSet { persist() } }
+    @Published var quickPresets: [QuickToolPreset] = QuickToolPreset.defaults { didSet { persist() } }
+    @Published var tapeColors: [String] = ["#e8a838", "#4d90d9", "#d95f5f", "#4ca87a"]
+    @Published var tapeColorIndex: Int = 0 { didSet { persist() } }
+
+    var activeTapeColorHex: String {
+        guard !tapeColors.isEmpty else { return "#e8a838" }
+        return tapeColors[max(0, min(tapeColors.count - 1, tapeColorIndex))]
+    }
+
+    func applyPreset(_ preset: QuickToolPreset) -> DrawingTool {
+        let p = ToolPaletteStore.shared
+        if preset.tool == "highlighter" {
+            if let idx = p.hlColors.firstIndex(where: { $0.caseInsensitiveCompare(preset.colorHex) == .orderedSame }) {
+                p.hlColorIndex = idx
+            } else {
+                p.hlColors[0] = preset.colorHex
+                p.hlColorIndex = 0
+            }
+            if let sIdx = p.hlSizes.enumerated().min(by: { abs($0.element - preset.size) < abs($1.element - preset.size) })?.offset {
+                p.hlSizeIndex = sIdx
+            }
+            return .highlighter
+        } else {
+            if let idx = p.penColors.firstIndex(where: { $0.caseInsensitiveCompare(preset.colorHex) == .orderedSame }) {
+                p.penColorIndex = idx
+            } else {
+                p.penColors[0] = preset.colorHex
+                p.penColorIndex = 0
+            }
+            if let sIdx = p.penSizes.enumerated().min(by: { abs($0.element - preset.size) < abs($1.element - preset.size) })?.offset {
+                p.penSizeIndex = sIdx
+            }
+            p.penStyle = (preset.style == "fountain") ? .fountain : (preset.style == "brush" ? .brush : .ball)
+            return .pen
+        }
+    }
+
+    func saveCurrentToolToPreset(at index: Int, activeTool: DrawingTool) {
+        guard index >= 0, index < quickPresets.count else { return }
+        let p = ToolPaletteStore.shared
+        var copy = quickPresets[index]
+        if activeTool == .highlighter {
+            copy.tool = "highlighter"
+            copy.colorHex = p.activeHlColorHex
+            copy.size = p.activeHlSize
+            copy.style = "ball"
+            copy.name = "HL \(index + 1)"
+        } else {
+            copy.tool = "pen"
+            copy.colorHex = p.activePenColorHex
+            copy.size = p.activePenSize
+            copy.style = p.penStyle.rawValue
+            copy.name = "Pen \(index + 1)"
+        }
+        quickPresets[index] = copy
+    }
 
     private let storageKey = "pencilink.native.appsettings.v1"
     private var loading = false
@@ -267,6 +323,8 @@ final class AppSettings: ObservableObject {
         var syncPollSeconds: Double?
         var pdfRenderQuality: PDFRenderQuality?
         var compactToolbar: Bool?
+        var quickPresets: [QuickToolPreset]?
+        var tapeColorIndex: Int?
     }
 
     private init() {
@@ -300,6 +358,8 @@ final class AppSettings: ObservableObject {
         }
         if let v = s.pdfRenderQuality { pdfRenderQuality = v }
         if let v = s.compactToolbar { compactToolbar = v }
+        if let v = s.quickPresets, !v.isEmpty { quickPresets = v }
+        if let v = s.tapeColorIndex { tapeColorIndex = max(0, min(tapeColors.count - 1, v)) }
     }
 
     private var persistWorkItem: DispatchWorkItem?
@@ -333,7 +393,9 @@ final class AppSettings: ObservableObject {
             syncMode: syncMode,
             syncPollSeconds: nil,
             pdfRenderQuality: pdfRenderQuality,
-            compactToolbar: compactToolbar
+            compactToolbar: compactToolbar,
+            quickPresets: quickPresets,
+            tapeColorIndex: tapeColorIndex
         )
         if let data = try? JSONEncoder().encode(snap) {
             UserDefaults.standard.set(data, forKey: storageKey)
