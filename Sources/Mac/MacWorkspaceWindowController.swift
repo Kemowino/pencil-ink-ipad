@@ -1651,10 +1651,6 @@ final class MacWorkspaceWindowController: NSWindowController,
         zoomToFitAction()
     }
 
-    func windowDidResignKey(_ notification: Notification) {
-        canvasView.resetSpacebarPanState()
-    }
-
     func stepActiveToolSize(delta: Int) {
         let prefs = MacPreferences.shared
         switch canvasView.toolMode {
@@ -1672,6 +1668,7 @@ final class MacWorkspaceWindowController: NSWindowController,
         case .read:
             break
         }
+        optionsBar.syncFromPreferences()
         optionsBar.update(for: canvasView.toolMode, hasActiveTextBox: activeTextEditor != nil)
     }
 
@@ -2800,6 +2797,7 @@ final class MacWorkspaceWindowController: NSWindowController,
 
     func windowDidResignKey(_ notification: Notification) {
         lastResignedAt = Date()
+        canvasView.resetSpacebarPanState()
     }
 
     func windowWillClose(_ notification: Notification) {

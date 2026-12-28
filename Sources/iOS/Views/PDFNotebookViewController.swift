@@ -830,10 +830,21 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
 
     override var canBecomeFirstResponder: Bool { true }
 
+    private static func containsTextInputFirstResponder(in root: UIView) -> Bool {
+        if (root is UITextView || root is UITextField) && root.isFirstResponder {
+            return true
+        }
+        for sub in root.subviews {
+            if containsTextInputFirstResponder(in: sub) { return true }
+        }
+        return false
+    }
+
     private func isTextInputFirstResponder() -> Bool {
         if activeTextEditor != nil { return true }
-        guard let fr = view.window?.firstResponder else { return false }
-        return fr is UITextView || fr is UITextField
+        if presentedViewController != nil { return true }
+        guard let win = viewIfLoaded?.window else { return false }
+        return Self.containsTextInputFirstResponder(in: win)
     }
 
     override var keyCommands: [UIKeyCommand]? {
