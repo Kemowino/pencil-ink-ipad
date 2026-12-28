@@ -231,23 +231,29 @@ enum WireCodec {
         var layers: [AnnotationLayer]
         var extendedMargins: [String: ExtendedMarginSpec]
         var pinnedPages: [String: PageMark]
+        var images: [String: [InkImageItem]]
+        var links: [String: [PageDeepLink]]
 
         init(
             v: Int = 1,
             tapes: [String: [StudyTapeItem]] = [:],
             layers: [AnnotationLayer] = [],
             extendedMargins: [String: ExtendedMarginSpec] = [:],
-            pinnedPages: [String: PageMark] = [:]
+            pinnedPages: [String: PageMark] = [:],
+            images: [String: [InkImageItem]] = [:],
+            links: [String: [PageDeepLink]] = [:]
         ) {
             self.v = v
             self.tapes = tapes
             self.layers = layers
             self.extendedMargins = extendedMargins
             self.pinnedPages = pinnedPages
+            self.images = images
+            self.links = links
         }
 
         enum CodingKeys: String, CodingKey {
-            case v, tapes, layers, extendedMargins, pinnedPages
+            case v, tapes, layers, extendedMargins, pinnedPages, images, links
         }
 
         init(from decoder: Decoder) throws {
@@ -257,6 +263,8 @@ enum WireCodec {
             layers = (try? c.decode([AnnotationLayer].self, forKey: .layers)) ?? []
             extendedMargins = (try? c.decode([String: ExtendedMarginSpec].self, forKey: .extendedMargins)) ?? [:]
             pinnedPages = (try? c.decode([String: PageMark].self, forKey: .pinnedPages)) ?? [:]
+            images = (try? c.decode([String: [InkImageItem]].self, forKey: .images)) ?? [:]
+            links = (try? c.decode([String: [PageDeepLink]].self, forKey: .links)) ?? [:]
         }
     }
 

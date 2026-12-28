@@ -483,4 +483,339 @@ enum StudyToolsEngine {
         doc.updated = max(doc.updated, nowMs)
         return nowOn
     }
+
+    static func visibleImages(forPageKey key: String, in doc: InkDocument) -> [InkImageItem] {
+        let all = doc.images[key] ?? []
+        guard !doc.layers.isEmpty, !all.isEmpty else { return all }
+        let hidden = hiddenLayerIDs(in: doc)
+        guard !hidden.isEmpty else { return all }
+        return all.filter { !hidden.contains(effectiveLayerID($0.layerId)) }
+    }
+
+    static func hitTestDeepLink(at pagePt: CGPoint, in links: [PageDeepLink]) -> Int? {
+        PageDeepLink.hitTest(at: pagePt, in: links)
+    }
+
+    /// Draws compact, high-contrast opaque page-link pills inside a flipped top-down page-point CGContext.
+    /// Zero blurs, zero shadows.
+    static func drawDeepLinks(_ links: [PageDeepLink], in ctx: CGContext, clipRect: CGRect? = nil) {
+        guard !links.isEmpty else { return }
+        ctx.saveGState()
+        let font = TextBoxRenderCache.shared.font(name: "sans", size: 9.5, bold: true)
+        for link in links {
+            let r = link.pillRect()
+            if let clip = clipRect, !r.insetBy(dx: -4, dy: -4).intersects(clip) {
+                continue
+            }
+            let path = CGPath(roundedRect: r, cornerWidth: r.height * 0.5, cornerHeight: r.height * 0.5, transform: nil)
+            let isCrossBook = (link.targetBookPath != nil && !(link.targetBookPath?.isEmpty ?? true))
+            let bgCol = isCrossBook
+                ? PlatformColor(red: 0.19, green: 0.34, blue: 0.62, alpha: 0.96)
+                : PlatformColor(red: 0.13, green: 0.45, blue: 0.40, alpha: 0.96)
+            ctx.setFillColor(bgCol.cgColor)
+            ctx.addPath(path)
+            ctx.fillPath()
+            ctx.setStrokeColor(PlatformColor.white.withAlphaComponent(0.32).cgColor)
+            ctx.setLineWidth(0.8)
+            ctx.addPath(path)
+            ctx.strokePath()
+
+            let label = link.displayText() as NSString
+            #if canImport(UIKit)
+            UIGraphicsPushContext(ctx)
+            label.draw(
+                in: CGRect(x: r.minX + 9, y: r.minY + 3.2, width: r.width - 18, height: r.height - 4),
+                withAttributes: [
+                    .font: font,
+                    .foregroundColor: PlatformColor.white
+                ]
+            )
+            UIGraphicsPopContext()
+            #elseif canImport(AppKit)
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: true)
+            label.draw(
+                in: CGRect(x: r.minX + 9, y: r.minY + 3.2, width: r.width - 18, height: r.height - 4),
+                withAttributes: [
+                    .font: font,
+                    .foregroundColor: PlatformColor.white
+                ]
+            )
+            NSGraphicsContext.restoreGraphicsState()
+            #endif
+        }
+        ctx.restoreGState()
+    }
+}
+
+// MARK: - Pasted & Cropped Images
+
+struct InkImageItem: Codable, Identifiable, Equatable, Sendable {
+    var id: String
+    var t: Int64
+    var x: Double
+    var y: Double
+    var w: Double
+    var h: Double
+    var ext: String?
+    var cropX: Double?
+    var cropY: Double?
+    var cropW: Double?
+    var cropH: Double?
+    var layerId: String?
+
+    init(
+        id: String = "img-\(InkStroke.newID())",
+        t: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
+        x: Double,
+        y: Double,
+        w: Double,
+        h: Double,
+        ext: String? = nil,
+        cropX: Double? = nil,
+        cropY: Double? = nil,
+        cropW: Double? = nil,
+        cropH: Double? = nil,
+        layerId: String? = nil
+    ) {
+        self.id = id
+        self.t = t
+        self.x = x
+        self.y = y
+        self.w = max(24.0, w)
+        self.h = max(24.0, h)
+        self.ext = (ext?.lowercased() == "png") ? "png" : nil
+        self.cropX = cropX
+        self.cropY = cropY
+        self.cropW = cropW
+        self.cropH = cropH
+        if let lid = layerId, !lid.isEmpty, lid != StudyToolsEngine.defaultLayerID {
+            self.layerId = lid
+        } else {
+            self.layerId = nil
+        }
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, t, x, y, w, h, ext, cropX, cropY, cropW, cropH, layerId
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        if let ti = try? c.decode(Int64.self, forKey: .t) { t = ti }
+        else if let td = try? c.decode(Double.self, forKey: .t) { t = Int64(td.rounded()) }
+        else { t = 0 }
+        x = (try? c.decode(Double.self, forKey: .x)) ?? 40
+        y = (try? c.decode(Double.self, forKey: .y)) ?? 40
+        w = max(24.0, (try? c.decode(Double.self, forKey: .w)) ?? 180)
+        h = max(24.0, (try? c.decode(Double.self, forKey: .h)) ?? 120)
+        let e = try? c.decode(String.self, forKey: .ext)
+        ext = (e?.lowercased() == "png") ? "png" : nil
+        cropX = try? c.decode(Double.self, forKey: .cropX)
+        cropY = try? c.decode(Double.self, forKey: .cropY)
+        cropW = try? c.decode(Double.self, forKey: .cropW)
+        cropH = try? c.decode(Double.self, forKey: .cropH)
+        let lid = try? c.decode(String.self, forKey: .layerId)
+        layerId = (lid != nil && !lid!.isEmpty && lid != StudyToolsEngine.defaultLayerID) ? lid : nil
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(t, forKey: .t)
+        try c.encode(x, forKey: .x)
+        try c.encode(y, forKey: .y)
+        try c.encode(w, forKey: .w)
+        try c.encode(h, forKey: .h)
+        if ext == "png" { try c.encode("png", forKey: .ext) }
+        if hasCrop {
+            try c.encode(cropX, forKey: .cropX)
+            try c.encode(cropY, forKey: .cropY)
+            try c.encode(cropW, forKey: .cropW)
+            try c.encode(cropH, forKey: .cropH)
+        }
+        if let lid = layerId, !lid.isEmpty, lid != StudyToolsEngine.defaultLayerID {
+            try c.encode(lid, forKey: .layerId)
+        }
+    }
+
+    var formatExtension: String { (ext?.lowercased() == "png") ? "png" : "jpg" }
+    var assetFilename: String { InkAssetStore.assetFilename(id: id, ext: formatExtension) }
+
+    var hasCrop: Bool {
+        guard let cx = cropX, let cy = cropY, let cw = cropW, let ch = cropH else { return false }
+        return cw > 0.02 && ch > 0.02 && (cx > 0.002 || cy > 0.002 || cw < 0.998 || ch < 0.998)
+    }
+
+    func normalizedCropRect() -> CGRect? {
+        guard hasCrop, let cx = cropX, let cy = cropY, let cw = cropW, let ch = cropH else { return nil }
+        let x0 = max(0.0, min(0.95, cx))
+        let y0 = max(0.0, min(0.95, cy))
+        let rw = max(0.05, min(1.0 - x0, cw))
+        let rh = max(0.05, min(1.0 - y0, ch))
+        return CGRect(x: x0, y: y0, width: rw, height: rh)
+    }
+
+    func rect() -> CGRect {
+        CGRect(x: CGFloat(x), y: CGFloat(y), width: CGFloat(w), height: CGFloat(h))
+    }
+
+    static func hitTest(at pagePt: CGPoint, in items: [InkImageItem]) -> Int? {
+        guard !items.isEmpty else { return nil }
+        for idx in stride(from: items.count - 1, through: 0, by: -1) {
+            if items[idx].rect().insetBy(dx: -6, dy: -6).contains(pagePt) {
+                return idx
+            }
+        }
+        return nil
+    }
+
+    /// Returns "nw", "ne", "se", "sw" if `pagePt` is near a resize/crop corner handle, or nil.
+    func hitTestCornerHandle(at pagePt: CGPoint, tolerance: CGFloat = 12.0) -> String? {
+        let r = rect()
+        let handles: [(String, CGPoint)] = [
+            ("nw", CGPoint(x: r.minX, y: r.minY)),
+            ("ne", CGPoint(x: r.maxX, y: r.minY)),
+            ("se", CGPoint(x: r.maxX, y: r.maxY)),
+            ("sw", CGPoint(x: r.minX, y: r.maxY))
+        ]
+        for (name, pt) in handles {
+            if hypot(pagePt.x - pt.x, pagePt.y - pt.y) <= tolerance {
+                return name
+            }
+        }
+        return nil
+    }
+}
+
+// MARK: - Page-to-Page Deep Links
+
+struct PageDeepLink: Codable, Identifiable, Equatable, Sendable {
+    var id: String
+    var t: Int64
+    var x: Double
+    var y: Double
+    var label: String
+    var targetPageKey: String
+    var targetBookPath: String?
+
+    init(
+        id: String = "lnk-\(InkStroke.newID())",
+        t: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
+        x: Double,
+        y: Double,
+        label: String,
+        targetPageKey: String,
+        targetBookPath: String? = nil
+    ) {
+        self.id = id
+        self.t = t
+        self.x = x
+        self.y = y
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.label = trimmed.isEmpty ? "P.\(targetPageKey)" : String(trimmed.prefix(36))
+        self.targetPageKey = targetPageKey
+        if let path = targetBookPath?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty {
+            self.targetBookPath = path
+        } else {
+            self.targetBookPath = nil
+        }
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, t, x, y, label, targetPageKey, targetBookPath
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        if let ti = try? c.decode(Int64.self, forKey: .t) { t = ti }
+        else if let td = try? c.decode(Double.self, forKey: .t) { t = Int64(td.rounded()) }
+        else { t = 0 }
+        x = (try? c.decode(Double.self, forKey: .x)) ?? 40
+        y = (try? c.decode(Double.self, forKey: .y)) ?? 40
+        label = (try? c.decode(String.self, forKey: .label)) ?? "Link"
+        targetPageKey = (try? c.decode(String.self, forKey: .targetPageKey)) ?? "1"
+        let p = try? c.decode(String.self, forKey: .targetBookPath)
+        targetBookPath = (p != nil && !p!.isEmpty) ? p : nil
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(t, forKey: .t)
+        try c.encode(x, forKey: .x)
+        try c.encode(y, forKey: .y)
+        try c.encode(label, forKey: .label)
+        try c.encode(targetPageKey, forKey: .targetPageKey)
+        if let p = targetBookPath, !p.isEmpty {
+            try c.encode(p, forKey: .targetBookPath)
+        }
+    }
+
+    func displayText() -> String {
+        let prefix = (targetBookPath != nil && !(targetBookPath?.isEmpty ?? true)) ? "↗ " : "↪ "
+        return prefix + label
+    }
+
+    func pillRect() -> CGRect {
+        let text = displayText()
+        let approxW = max(56.0, min(200.0, CGFloat(text.count) * 6.0 + 22.0))
+        return CGRect(x: CGFloat(x), y: CGFloat(y), width: approxW, height: 19.0)
+    }
+
+    static func hitTest(at pagePt: CGPoint, in items: [PageDeepLink]) -> Int? {
+        guard !items.isEmpty else { return nil }
+        for idx in stride(from: items.count - 1, through: 0, by: -1) {
+            if items[idx].pillRect().insetBy(dx: -4, dy: -4).contains(pagePt) {
+                return idx
+            }
+        }
+        return nil
+    }
+}
+
+// MARK: - Jump-Back Navigation Stack (Bounded)
+
+struct JumpBackEntry: Equatable, Sendable {
+    let bookRelativePath: String
+    let pageKey: String
+    let pageNumber: Int
+
+    init(bookRelativePath: String, pageKey: String, pageNumber: Int) {
+        self.bookRelativePath = bookRelativePath
+        self.pageKey = pageKey
+        self.pageNumber = max(1, pageNumber)
+    }
+}
+
+struct JumpBackStack: Equatable, Sendable {
+    private var entries: [JumpBackEntry]
+    let maxEntries: Int
+
+    init(maxEntries: Int = 20, entries: [JumpBackEntry] = []) {
+        self.maxEntries = max(1, maxEntries)
+        self.entries = Array(entries.suffix(max(1, maxEntries)))
+    }
+
+    var isEmpty: Bool { entries.isEmpty }
+    var count: Int { entries.count }
+    var peek: JumpBackEntry? { entries.last }
+
+    mutating func push(_ entry: JumpBackEntry) {
+        if entries.last == entry { return }
+        entries.append(entry)
+        if entries.count > maxEntries {
+            entries.removeFirst(entries.count - maxEntries)
+        }
+    }
+
+    mutating func pop() -> JumpBackEntry? {
+        entries.popLast()
+    }
+
+    mutating func clear() {
+        entries.removeAll(keepingCapacity: false)
+    }
 }

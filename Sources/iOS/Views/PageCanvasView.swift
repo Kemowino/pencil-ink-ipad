@@ -225,6 +225,10 @@ final class PageCanvasView: UIView {
         bakeTimer = nil
         pendingBakeDirtyRect = .null
         staticInkView.pendingLayerStrokeIDs.removeAll()
+        staticInkView.images = []
+        staticInkView.links = []
+        staticInkView.selectedImageID = nil
+        staticInkView.isCroppingImage = false
 
         recycleOwnedBaseSurface()
         renderedCGImage = nil
@@ -337,7 +341,11 @@ final class PageCanvasView: UIView {
     }
 
     private func syncStaticInkVisibility(dirtyRect: CGRect? = nil) {
-        let hasContent = !staticInkView.strokes.isEmpty || !staticInkView.textBoxes.isEmpty || !staticInkView.tapes.isEmpty
+        let hasContent = !staticInkView.strokes.isEmpty
+            || !staticInkView.textBoxes.isEmpty
+            || !staticInkView.tapes.isEmpty
+            || !staticInkView.images.isEmpty
+            || !staticInkView.links.isEmpty
         if hasContent {
             let wasHidden = staticInkView.isHidden
             if wasHidden {
@@ -546,6 +554,25 @@ final class PageCanvasView: UIView {
 
     func setTapes(_ tapes: [StudyTapeItem], dirtyRect: CGRect? = nil) {
         staticInkView.tapes = tapes
+        syncStaticInkVisibility(dirtyRect: dirtyRect)
+    }
+
+    func setImages(
+        _ images: [InkImageItem],
+        pdfURL: URL? = nil,
+        selectedID: String? = nil,
+        isCropping: Bool = false,
+        dirtyRect: CGRect? = nil
+    ) {
+        staticInkView.images = images
+        if let u = pdfURL { staticInkView.pdfURL = u }
+        staticInkView.selectedImageID = selectedID
+        staticInkView.isCroppingImage = isCropping
+        syncStaticInkVisibility(dirtyRect: dirtyRect)
+    }
+
+    func setLinks(_ links: [PageDeepLink], dirtyRect: CGRect? = nil) {
+        staticInkView.links = links
         syncStaticInkVisibility(dirtyRect: dirtyRect)
     }
 
@@ -1414,9 +1441,25 @@ private final class StaticInkView: UIView {
     var textBoxes: [InkTextBox] = []
     var hiddenTextBoxID: String? = nil
     var tapes: [StudyTapeItem] = []
+    var images: [InkImageItem] = []
+    var links: [PageDeepLink] = []
+    var pdfURL: URL? = nil
+    var selectedImageID: String? = nil
+    var isCroppingImage: Bool = false
 
     override func draw(_ rect: CGRect) {
-        guard (!strokes.isEmpty || !textBoxes.isEmpty || !tapes.isEmpty), let ctx = UIGraphicsGetCurrentContext() else { return }
+        guard (!strokes.isEmpty || !textBoxes.isEmpty || !tapes.isEmpty || !images.isEmpty || !links.isEmpty),
+              let ctx = UIGraphicsGetCurrentContext() else { return }
+        if !images.isEmpty, let url = pdfURL {
+            InkAssetStore.shared.drawImages(
+                images,
+                pdfURL: url,
+                in: ctx,
+                clipRect: rect,
+                selectedID: selectedImageID,
+                isCropping: isCroppingImage
+            )
+        }
         if !strokes.isEmpty {
             let skipIDs = pendingLayerStrokeIDs.isEmpty ? hiddenStrokeIDs : hiddenStrokeIDs.union(pendingLayerStrokeIDs)
             PageCanvasView.drawStrokes(strokes, in: ctx, clipRect: rect, hiddenIDs: skipIDs)
@@ -1426,6 +1469,9 @@ private final class StaticInkView: UIView {
         }
         if !tapes.isEmpty {
             StudyToolsEngine.drawTapes(tapes, in: ctx, clipRect: rect)
+        }
+        if !links.isEmpty {
+            StudyToolsEngine.drawDeepLinks(links, in: ctx, clipRect: rect)
         }
     }
 }

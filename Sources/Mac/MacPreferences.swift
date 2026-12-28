@@ -20,6 +20,7 @@ enum MacToolMode: Int, CaseIterable {
     case eraser = 3
     case textBox = 4
     case studyTape = 5
+    case lasso = 6
 
     var title: String {
         switch self {
@@ -29,6 +30,7 @@ enum MacToolMode: Int, CaseIterable {
         case .eraser: return "Eraser"
         case .textBox: return "Text Box"
         case .studyTape: return "Tape"
+        case .lasso: return "Lasso"
         }
     }
 }

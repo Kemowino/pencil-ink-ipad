@@ -87,6 +87,22 @@ struct WorkspaceRootView: View {
         .onChange(of: vault.pdfs) { _ in
             tabManager.restoreSessionIfNeeded(from: vault)
         }
+        .onReceive(NotificationCenter.default.publisher(for: .pencilInkOpenLinkedBook)) { note in
+            guard let rel = note.userInfo?["relativePath"] as? String,
+                  let pageNum = note.userInfo?["pageNumber"] as? Int,
+                  let item = vault.pdfs.first(where: { $0.relativePath == rel }) else { return }
+            UserDefaults.standard.set(pageNum, forKey: "pencilink.lastpage." + item.url.lastPathComponent)
+            tabManager.openDocument(
+                url: item.url,
+                relativePath: item.relativePath,
+                title: item.name,
+                isHobonichi: item.isHobonichi,
+                vault: vault
+            )
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                tabManager.activeTab?.controllerBox.vc?.jumpToPage(pageNum, animated: false)
+            }
+        }
         .onAppear {
             tabManager.restoreSessionIfNeeded(from: vault)
             syncManagerRef.onRemoteDeletedPath = { relPath, isFolder in
@@ -261,6 +277,16 @@ struct WorkspaceRootView: View {
             tabManager.activeTab?.controllerBox.vc?.togglePinForCurrentPage()
         case .manageLayers:
             tabManager.activeTab?.controllerBox.vc?.presentQuickLayersAlert()
+        case .pasteImage:
+            tabManager.activeTab?.controllerBox.vc?.pasteImageFromClipboard()
+        case .addPageLink:
+            tabManager.activeTab?.controllerBox.vc?.promptAddDeepLink()
+        case .pinExcerptCard:
+            tabManager.activeTab?.controllerBox.vc?.pinExcerptFromCurrentPage()
+        case .jumpBack:
+            _ = tabManager.activeTab?.controllerBox.vc?.jumpBackIfPossible()
+        case .openPageOverview:
+            break
         }
     }
 

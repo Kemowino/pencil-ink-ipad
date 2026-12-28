@@ -118,6 +118,10 @@ enum EraserModeOption: String, CaseIterable, Identifiable {
 
 /// Ultra-minimal HUD observer: contains ONLY 3 rarely-changing booleans so scrolling across
 /// 2,500 pages triggers ZERO SwiftUI `AG::Graph::UpdateStack::update()` evaluations!
+extension Notification.Name {
+    static let pencilInkOpenLinkedBook = Notification.Name("com.pencilink.openLinkedBook")
+}
+
 @MainActor
 final class NotebookHUDState: ObservableObject {
     @Published var isCurrentPageBookmarked: Bool = false
@@ -126,6 +130,12 @@ final class NotebookHUDState: ObservableObject {
     @Published var currentPageTitle: String = ""
     @Published var currentPageTag: String = ""
     @Published var pinnedPages: [(index: Int, key: String, title: String)] = []
+    @Published var jumpBackPageNumber: Int? = nil
+    @Published var hasSelectedImage: Bool = false
+    @Published var isCroppingSelectedImage: Bool = false
+    @Published var selectedImageHasCrop: Bool = false
+    @Published var excerptImage: UIImage? = nil
+    @Published var excerptPageIndex: Int? = nil
     /// Auto-hides top/side chrome while scrolling down in Hand / Scroll mode (flips at most once per direction change!).
     @Published var isScrollChromeHidden: Bool = false
 }
@@ -250,6 +260,8 @@ private enum UndoAction {
     case deleteBlank(blank: BlankPage, strokes: [InkStroke])
     case setRemoved(pdfN: Int, newRemoved: Bool)
     case tapes(pageKey: String, added: [StudyTapeItem], removed: [StudyTapeItem])
+    case images(pageKey: String, added: [InkImageItem], removed: [InkImageItem])
+    case links(pageKey: String, added: [PageDeepLink], removed: [PageDeepLink])
 }
 
 
@@ -708,6 +720,20 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
     private var activeTapeStartPt: CGPoint? = nil
     private var activeTapeCurrentPt: CGPoint? = nil
     private weak var activeTapePV: PageCanvasView? = nil
+    private var jumpBackStack = JumpBackStack()
+    private var selectedImageID: String? = nil
+    private var selectedImagePageKey: String? = nil
+    private var isCroppingImage: Bool = false
+    private var imageDragMode: String? = nil
+    private var imageDragStartPt: CGPoint = .zero
+    private var imageDragOriginal: InkImageItem? = nil
+    private lazy var imageDragRecognizer: UIPanGestureRecognizer = {
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(handleImageDragPan(_:)))
+        pan.maximumNumberOfTouches = 1
+        pan.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        pan.delegate = self
+        return pan
+    }()
     private var laserDisplayLink: CADisplayLink?
 
     // Undo / Redo + debounced save + live Drive poll
@@ -793,6 +819,8 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         setupScrollView()
         setupNativeFloatingHUD()
         setupTapUndoGestures()
+        scrollView.addGestureRecognizer(imageDragRecognizer)
+        scrollView.panGestureRecognizer.require(toFail: imageDragRecognizer)
         setupPencilInteraction()
         bindAppSettings()
         loadPDF()
@@ -900,6 +928,8 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
             UIKeyCommand(input: "-", modifierFlags: .command, action: #selector(kbZoomOut)),
             UIKeyCommand(input: "0", modifierFlags: .command, action: #selector(kbResetZoom)),
             UIKeyCommand(input: "d", modifierFlags: .command, action: #selector(kbToggleBookmark)),
+            UIKeyCommand(input: "v", modifierFlags: .command, action: #selector(kbPasteImage)),
+            UIKeyCommand(input: "[", modifierFlags: .command, action: #selector(kbJumpBack)),
             UIKeyCommand(input: UIKeyCommand.inputEscape, modifierFlags: [], action: #selector(kbEscape)),
             UIKeyCommand(input: "\r", modifierFlags: .command, action: #selector(kbEscape)),
             // Single-key tool switches (strictly disabled while editing text)
@@ -926,6 +956,16 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
     @objc private func kbUndo() {
         guard !isTextInputFirstResponder() else { return }
         performUndo()
+    }
+
+    @objc private func kbPasteImage() {
+        guard !isTextInputFirstResponder() else { return }
+        pasteImageFromClipboard()
+    }
+
+    @objc private func kbJumpBack() {
+        guard !isTextInputFirstResponder() else { return }
+        _ = jumpBackIfPossible()
     }
 
     @objc private func kbRedo() {
@@ -1607,8 +1647,16 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         if gestureRecognizer === handDoubleTapRecognizer {
             return toolState.tool == .hand && activeTextEditor == nil
         }
+        if gestureRecognizer === imageDragRecognizer {
+            guard toolState.tool == .hand, activeTextEditor == nil,
+                  let selID = selectedImageID, let pk = selectedImagePageKey,
+                  let pv = pageView(forKey: pk) else { return false }
+            let pt = gestureRecognizer.location(in: pv)
+            guard let item = inkDoc.images[pk]?.first(where: { $0.id == selID }) else { return false }
+            return item.rect().insetBy(dx: -16, dy: -16).contains(pt)
+        }
         if gestureRecognizer === handSingleTapRecognizer {
-            return toolState.tool == .hand && activeTextEditor == nil && AppSettings.shared.autoHideToolbarInScrollMode
+            return toolState.tool == .hand && activeTextEditor == nil
         }
         if gestureRecognizer === textTapRecognizer {
             return toolState.tool == .text || activeTextEditor != nil
@@ -1660,6 +1708,22 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         if idx < pageFrames.count, pageFrames[idx].contains(docPt), let slot = pageSlots[safe: idx] {
             let frame = pageFrames[idx]
             let localPt = CGPoint(x: docPt.x - frame.minX, y: docPt.y - frame.minY)
+            // -1. Interactive Page Deep Link pill jump (finger-only!)
+            if let links = inkDoc.links[slot.key],
+               let lIdx = StudyToolsEngine.hitTestDeepLink(at: localPt, in: links) {
+                followDeepLink(links[lIdx], fromSlot: slot, fromPageNumber: idx + 1)
+                Haptics.selection()
+                return
+            }
+            // -0.5. Finger-only image select / deselect in Hand mode
+            let visImages = StudyToolsEngine.visibleImages(forPageKey: slot.key, in: inkDoc)
+            if let imgIdx = InkImageItem.hitTest(at: localPt, in: visImages) {
+                selectImage(visImages[imgIdx].id, pageKey: slot.key)
+                Haptics.selection()
+                return
+            } else if selectedImageID != nil {
+                selectImage(nil, pageKey: nil)
+            }
             // 0. Study Tape peek/cover toggle (topmost strip first — finger-only!)
             if let tapes = inkDoc.tapes[slot.key],
                let hitIdx = StudyTapeItem.hitTest(at: localPt, in: tapes) {
@@ -2121,6 +2185,13 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         }
         if let tapes = inkDoc.tapes[slot.key], !tapes.isEmpty {
             pv.setTapes(tapes)
+        }
+        let visImages = StudyToolsEngine.visibleImages(forPageKey: slot.key, in: inkDoc)
+        if !visImages.isEmpty {
+            pv.setImages(visImages, pdfURL: pdfURL, selectedID: (selectedImagePageKey == slot.key) ? selectedImageID : nil, isCropping: isCroppingImage)
+        }
+        if let links = inkDoc.links[slot.key], !links.isEmpty {
+            pv.setLinks(links)
         }
         if !pv.isTemplateOnly {
             let syncInflateCap: CGFloat = 1800
@@ -4994,6 +5065,311 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
             if list.isEmpty { inkDoc.tapes.removeValue(forKey: pageKey) }
             else { inkDoc.tapes[pageKey] = list }
             pageView(forKey: pageKey)?.setTapes(list)
+
+        case let .images(pageKey, added, removed):
+            let toRemove = isRedo ? removed : added
+            let toAdd = isRedo ? added : removed
+            var list = inkDoc.images[pageKey] ?? []
+            let remIds = Set(toRemove.map { $0.id })
+            if !remIds.isEmpty {
+                list.removeAll { remIds.contains($0.id) }
+                for id in remIds { inkDoc.deleted[id] = nowMs }
+            }
+            for im in toAdd {
+                inkDoc.deleted.removeValue(forKey: im.id)
+                list.removeAll { $0.id == im.id }
+                list.append(im)
+            }
+            list.sort { $0.t < $1.t }
+            if list.isEmpty { inkDoc.images.removeValue(forKey: pageKey) }
+            else { inkDoc.images[pageKey] = list }
+            let vis = StudyToolsEngine.visibleImages(forPageKey: pageKey, in: inkDoc)
+            pageView(forKey: pageKey)?.setImages(vis, pdfURL: pdfURL, selectedID: (selectedImagePageKey == pageKey) ? selectedImageID : nil, isCropping: isCroppingImage)
+
+        case let .links(pageKey, added, removed):
+            let toRemove = isRedo ? removed : added
+            let toAdd = isRedo ? added : removed
+            var list = inkDoc.links[pageKey] ?? []
+            let remIds = Set(toRemove.map { $0.id })
+            if !remIds.isEmpty {
+                list.removeAll { remIds.contains($0.id) }
+                for id in remIds { inkDoc.deleted[id] = nowMs }
+            }
+            for ln in toAdd {
+                inkDoc.deleted.removeValue(forKey: ln.id)
+                list.removeAll { $0.id == ln.id }
+                list.append(ln)
+            }
+            list.sort { $0.t < $1.t }
+            if list.isEmpty { inkDoc.links.removeValue(forKey: pageKey) }
+            else { inkDoc.links[pageKey] = list }
+            pageView(forKey: pageKey)?.setLinks(list)
+        }
+    }
+
+    // MARK: - Milestone 3B: Pasted Images, Crop, Deep Links, Jump-Back & Excerpt Card
+
+    func pasteImageFromClipboard() {
+        guard let uiImg = UIPasteboard.general.image, let cg = uiImg.cgImage else {
+            toolState.showToast("No image on clipboard")
+            return
+        }
+        let idx = max(0, min(pageSlots.count - 1, toolState.currentPage - 1))
+        guard let slot = pageSlots[safe: idx] else { return }
+        guard let saved = try? InkAssetStore.shared.saveImage(cg, for: pdfURL) else {
+            toolState.showToast("Failed to save image")
+            return
+        }
+        let maxW = Double(slot.size.width) * 0.60
+        let aspect = Double(saved.pixelSize.height) / max(1.0, Double(saved.pixelSize.width))
+        let w = max(80.0, min(maxW, Double(saved.pixelSize.width) * 0.5))
+        let h = max(50.0, min(Double(slot.size.height) * 0.60, w * aspect))
+        let x = max(12.0, (Double(slot.size.width) - w) * 0.5)
+        let y = max(48.0, min(Double(slot.size.height) - h - 24.0, 120.0))
+        let item = InkImageItem(
+            id: saved.id, x: x, y: y, w: w, h: h, ext: saved.ext,
+            layerId: currentNewAnnotationLayerID()
+        )
+        var list = inkDoc.images[slot.key] ?? []
+        list.append(item)
+        inkDoc.images[slot.key] = list
+        inkDoc.updated = max(inkDoc.updated, item.t)
+        pushUndo(.images(pageKey: slot.key, added: [item], removed: []))
+        selectImage(item.id, pageKey: slot.key)
+        scheduleSave()
+        Haptics.light()
+        toolState.showToast("Image pasted")
+    }
+
+    private func selectImage(_ id: String?, pageKey: String?) {
+        let prevKey = selectedImagePageKey
+        selectedImageID = id
+        selectedImagePageKey = (id != nil) ? pageKey : nil
+        if id == nil { isCroppingImage = false }
+        if let pk = prevKey, pk != pageKey {
+            pageView(forKey: pk)?.setImages(StudyToolsEngine.visibleImages(forPageKey: pk, in: inkDoc), pdfURL: pdfURL, selectedID: nil, isCropping: false)
+        }
+        if let pk = pageKey {
+            pageView(forKey: pk)?.setImages(StudyToolsEngine.visibleImages(forPageKey: pk, in: inkDoc), pdfURL: pdfURL, selectedID: id, isCropping: isCroppingImage)
+        }
+        let hasCrop = (id != nil && pageKey != nil) ? (inkDoc.images[pageKey!]?.first(where: { $0.id == id! })?.hasCrop ?? false) : false
+        DispatchQueue.main.async {
+            self.toolState.hud.hasSelectedImage = (id != nil)
+            self.toolState.hud.isCroppingSelectedImage = self.isCroppingImage
+            self.toolState.hud.selectedImageHasCrop = hasCrop
+        }
+    }
+
+    func toggleSelectedImageCrop() {
+        guard let pk = selectedImagePageKey, let id = selectedImageID else { return }
+        isCroppingImage.toggle()
+        selectImage(id, pageKey: pk)
+    }
+
+    func resetSelectedImageCrop() {
+        guard let pk = selectedImagePageKey, let id = selectedImageID,
+              var list = inkDoc.images[pk], let idx = list.firstIndex(where: { $0.id == id }) else { return }
+        let old = list[idx]
+        var next = old
+        next.cropX = nil; next.cropY = nil; next.cropW = nil; next.cropH = nil
+        next.t = Int64(Date().timeIntervalSince1970 * 1000)
+        list[idx] = next
+        inkDoc.images[pk] = list
+        pushUndo(.images(pageKey: pk, added: [next], removed: [old]))
+        selectImage(id, pageKey: pk)
+        scheduleSave()
+    }
+
+    func deleteSelectedImage() {
+        guard let pk = selectedImagePageKey, let id = selectedImageID,
+              var list = inkDoc.images[pk], let idx = list.firstIndex(where: { $0.id == id }) else { return }
+        let old = list.remove(at: idx)
+        if list.isEmpty { inkDoc.images.removeValue(forKey: pk) } else { inkDoc.images[pk] = list }
+        inkDoc.deleted[old.id] = Int64(Date().timeIntervalSince1970 * 1000)
+        pushUndo(.images(pageKey: pk, added: [], removed: [old]))
+        selectImage(nil, pageKey: nil)
+        pageView(forKey: pk)?.setImages(StudyToolsEngine.visibleImages(forPageKey: pk, in: inkDoc), pdfURL: pdfURL, selectedID: nil, isCropping: false)
+        scheduleSave()
+    }
+
+    func clearSelectedImage() {
+        selectImage(nil, pageKey: nil)
+    }
+
+    @objc private func handleImageDragPan(_ gr: UIPanGestureRecognizer) {
+        guard let id = selectedImageID, let pk = selectedImagePageKey, let pv = pageView(forKey: pk) else { return }
+        let pt = gr.location(in: pv)
+        switch gr.state {
+        case .began:
+            guard let item = inkDoc.images[pk]?.first(where: { $0.id == id }) else { return }
+            imageDragOriginal = item
+            imageDragStartPt = pt
+            imageDragMode = item.hitTestCornerHandle(at: pt, tolerance: 18.0) ?? "move"
+        case .changed:
+            guard let orig = imageDragOriginal, let mode = imageDragMode,
+                  var list = inkDoc.images[pk], let idx = list.firstIndex(where: { $0.id == orig.id }) else { return }
+            let dx = Double(pt.x - imageDragStartPt.x)
+            let dy = Double(pt.y - imageDragStartPt.y)
+            var next = orig
+            if mode == "move" {
+                next.x = max(0, orig.x + dx)
+                next.y = max(0, orig.y + dy)
+            } else if isCroppingImage {
+                let cx0 = orig.cropX ?? 0.0, cy0 = orig.cropY ?? 0.0
+                let cw0 = orig.cropW ?? 1.0, ch0 = orig.cropH ?? 1.0
+                let nx = dx / max(24.0, orig.w) * cw0
+                let ny = dy / max(24.0, orig.h) * ch0
+                var cx = cx0, cy = cy0, cw = cw0, ch = ch0
+                if mode.contains("w") { let d = max(-cx0, min(cw0 - 0.1, nx)); cx = cx0 + d; cw = cw0 - d }
+                if mode.contains("e") { cw = max(0.1, min(1.0 - cx0, cw0 + nx)) }
+                if mode.contains("n") { let d = max(-cy0, min(ch0 - 0.1, ny)); cy = cy0 + d; ch = ch0 - d }
+                if mode.contains("s") { ch = max(0.1, min(1.0 - cy0, ch0 + ny)) }
+                next.cropX = cx; next.cropY = cy; next.cropW = cw; next.cropH = ch
+            } else {
+                let aspect = orig.h / max(1.0, orig.w)
+                let deltaW = mode.contains("w") ? -dx : dx
+                let newW = max(36.0, orig.w + deltaW)
+                let newH = max(24.0, newW * aspect)
+                next.w = newW; next.h = newH
+                if mode.contains("w") { next.x = orig.x + (orig.w - newW) }
+                if mode.contains("n") { next.y = orig.y + (orig.h - newH) }
+            }
+            next.t = Int64(Date().timeIntervalSince1970 * 1000)
+            list[idx] = next
+            inkDoc.images[pk] = list
+            pv.setImages(StudyToolsEngine.visibleImages(forPageKey: pk, in: inkDoc), pdfURL: pdfURL, selectedID: id, isCropping: isCroppingImage)
+        case .ended, .cancelled, .failed:
+            if let orig = imageDragOriginal, let cur = inkDoc.images[pk]?.first(where: { $0.id == orig.id }), cur != orig {
+                pushUndo(.images(pageKey: pk, added: [cur], removed: [orig]))
+                selectImage(id, pageKey: pk)
+                scheduleSave()
+            }
+            imageDragMode = nil
+            imageDragOriginal = nil
+        default:
+            break
+        }
+    }
+
+    func promptAddDeepLink() {
+        let idx = max(0, min(pageSlots.count - 1, toolState.currentPage - 1))
+        guard let slot = pageSlots[safe: idx] else { return }
+        let alert = UIAlertController(title: "Link to Page", message: "Adds a tappable link pill on P.\(idx + 1).", preferredStyle: .alert)
+        alert.addTextField { tf in
+            tf.placeholder = "Label (e.g. Formula Sheet)"
+        }
+        alert.addTextField { tf in
+            tf.placeholder = "Target page # (1–\(self.pageSlots.count))"
+            tf.keyboardType = .numberPad
+            tf.text = "\(min(self.pageSlots.count, idx + 2))"
+        }
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Add Link", style: .default) { [weak self] _ in
+            guard let self else { return }
+            let rawLbl = alert.textFields?[0].text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let targetNum = max(1, min(self.pageSlots.count, Int(alert.textFields?[1].text ?? "") ?? 1))
+            let targetKey = self.pageSlots[targetNum - 1].key
+            let link = PageDeepLink(
+                x: 42.0,
+                y: 52.0 + Double((self.inkDoc.links[slot.key]?.count ?? 0) % 6) * 24.0,
+                label: rawLbl.isEmpty ? "P.\(targetNum)" : rawLbl,
+                targetPageKey: targetKey
+            )
+            var list = self.inkDoc.links[slot.key] ?? []
+            list.append(link)
+            self.inkDoc.links[slot.key] = list
+            self.inkDoc.updated = max(self.inkDoc.updated, link.t)
+            self.pageView(forKey: slot.key)?.setLinks(list)
+            self.pushUndo(.links(pageKey: slot.key, added: [link], removed: []))
+            self.scheduleSave()
+            Haptics.light()
+        })
+        present(alert, animated: true)
+    }
+
+    private func followDeepLink(_ link: PageDeepLink, fromSlot: PageSlot, fromPageNumber: Int) {
+        jumpBackStack.push(JumpBackEntry(bookRelativePath: relativePath, pageKey: fromSlot.key, pageNumber: fromPageNumber))
+        DispatchQueue.main.async {
+            self.toolState.hud.jumpBackPageNumber = self.jumpBackStack.peek?.pageNumber
+        }
+        if let rel = link.targetBookPath, !rel.isEmpty, rel != relativePath {
+            let pageNum = max(1, Int(link.targetPageKey) ?? 1)
+            NotificationCenter.default.post(
+                name: .pencilInkOpenLinkedBook,
+                object: nil,
+                userInfo: ["relativePath": rel, "pageNumber": pageNum]
+            )
+            return
+        }
+        if let idx = pageSlots.firstIndex(where: { $0.key == link.targetPageKey }) {
+            jumpToPage(idx + 1, animated: true)
+        } else if let n = Int(link.targetPageKey) {
+            jumpToPage(max(1, min(pageSlots.count, n)), animated: true)
+        }
+    }
+
+    func jumpBackIfPossible() -> Bool {
+        guard let entry = jumpBackStack.pop() else { return false }
+        DispatchQueue.main.async {
+            self.toolState.hud.jumpBackPageNumber = self.jumpBackStack.peek?.pageNumber
+        }
+        if entry.bookRelativePath == relativePath {
+            if let idx = pageSlots.firstIndex(where: { $0.key == entry.pageKey }) {
+                jumpToPage(idx + 1, animated: true)
+            } else {
+                jumpToPage(entry.pageNumber, animated: true)
+            }
+            return true
+        }
+        NotificationCenter.default.post(
+            name: .pencilInkOpenLinkedBook,
+            object: nil,
+            userInfo: ["relativePath": entry.bookRelativePath, "pageNumber": entry.pageNumber]
+        )
+        return true
+    }
+
+    func pinExcerptFromCurrentPage() {
+        let idx = max(0, min(pageSlots.count - 1, toolState.currentPage - 1))
+        guard let slot = pageSlots[safe: idx], let pv = pageView(forKey: slot.key) else { return }
+        let visibleInContainer = scrollView.convert(scrollView.bounds, to: documentContainer)
+        let intersect = visibleInContainer.intersection(pv.frame)
+        let localRect: CGRect
+        if !intersect.isNull && intersect.width > 40 && intersect.height > 40 {
+            localRect = CGRect(
+                x: intersect.minX - pv.frame.minX,
+                y: intersect.minY - pv.frame.minY,
+                width: intersect.width,
+                height: intersect.height
+            )
+        } else {
+            localRect = CGRect(x: 0, y: 0, width: slot.size.width, height: min(slot.size.height, slot.size.width * 0.72))
+        }
+        let targetW: CGFloat = 520
+        let scale = targetW / max(1.0, localRect.width)
+        let targetH = max(100, min(420, localRect.height * scale))
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = 1.0
+        fmt.opaque = true
+        let img = UIGraphicsImageRenderer(size: CGSize(width: targetW, height: targetH), format: fmt).image { rCtx in
+            let ctx = rCtx.cgContext
+            ctx.setFillColor(UIColor.white.cgColor)
+            ctx.fill(CGRect(x: 0, y: 0, width: targetW, height: targetH))
+            ctx.scaleBy(x: scale, y: scale)
+            ctx.translateBy(x: -localRect.minX, y: -localRect.minY)
+            pv.layer.render(in: ctx)
+        }
+        DispatchQueue.main.async {
+            self.toolState.hud.excerptImage = img
+            self.toolState.hud.excerptPageIndex = idx
+        }
+        Haptics.light()
+    }
+
+    func dismissExcerptCard() {
+        DispatchQueue.main.async {
+            self.toolState.hud.excerptImage = nil
+            self.toolState.hud.excerptPageIndex = nil
         }
     }
 

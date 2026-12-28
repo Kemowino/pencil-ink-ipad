@@ -199,6 +199,43 @@ struct NotebookScreen: View {
                 }
                 .zIndex(19)
             }
+
+            // Opaque Jump-Back Pill (visible only after following a deep link)
+            JumpBackPillOverlay(
+                hud: toolState.hud,
+                onJumpBack: { _ = controllerBox.vc?.jumpBackIfPossible() }
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .padding(.top, totalRestingTopInset + 10)
+            .padding(.leading, 14)
+            .zIndex(25)
+
+            // Opaque Selected-Image Action Strip (Crop / Reset / Delete / Done)
+            SelectedImageActionBar(
+                hud: toolState.hud,
+                barBg: primaryBarBg,
+                hairlineColor: hairlineColor,
+                onToggleCrop: { controllerBox.vc?.toggleSelectedImageCrop() },
+                onResetCrop: { controllerBox.vc?.resetSelectedImageCrop() },
+                onDelete: { controllerBox.vc?.deleteSelectedImage() },
+                onDone: { controllerBox.vc?.clearSelectedImage() }
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+            .padding(.bottom, 18)
+            .zIndex(26)
+
+            // Opaque Floating Corner Excerpt Card (zero blur, zero shadow, zero timers)
+            ExcerptCardOverlay(
+                hud: toolState.hud,
+                cardBg: primaryBarBg,
+                hairlineColor: hairlineColor,
+                onJump: { pageIdx in controllerBox.vc?.jumpToPage(pageIdx + 1, animated: true) },
+                onClose: { controllerBox.vc?.dismissExcerptCard() }
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+            .padding(.trailing, 16)
+            .padding(.bottom, 18)
+            .zIndex(27)
         }
         .onChange(of: isFocusMode) { _ in
             syncTabBarChromeHidden()
@@ -600,6 +637,26 @@ struct NotebookScreen: View {
                         Haptics.selection()
                     } label: {
                         Label("Pin / Unpin Page", systemImage: "pin")
+                    }
+
+                    Divider()
+
+                    Button {
+                        controllerBox.vc?.pasteImageFromClipboard()
+                    } label: {
+                        Label("Paste Image", systemImage: "photo.on.rectangle.angled")
+                    }
+
+                    Button {
+                        controllerBox.vc?.promptAddDeepLink()
+                    } label: {
+                        Label("Link to Page…", systemImage: "link.badge.plus")
+                    }
+
+                    Button {
+                        controllerBox.vc?.pinExcerptFromCurrentPage()
+                    } label: {
+                        Label("Pin Page Excerpt", systemImage: "rectangle.inset.topright.filled")
                     }
 
                     Menu {
@@ -2245,6 +2302,63 @@ private struct AutoHidingSideToolRail<Content: View>: View {
 }
 
 /// Strictly opaque collapsible reference bar shown ONLY when >= 1 page is pinned inside the current book.
+private struct JumpBackPillOverlay: View {
+    @ObservedObject var hud: NotebookHUDState
+    let onJumpBack: () -> Void
+
+    var body: some View {
+        if let pageNum = hud.jumpBackPageNumber {
+            Button(action: onJumpBack) {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.uturn.backward")
+                        .font(.system(size: 11, weight: .bold))
+                    Text("Back to P.\(pageNum)")
+                        .font(.system(size: 11.5, weight: .semibold))
+                }
+                .foregroundColor(.white)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 6)
+                .background(Color.accentColor)
+                .clipShape(Capsule())
+            }
+            .buttonStyle(.plain)
+        }
+    }
+}
+
+private struct SelectedImageActionBar: View {
+    @ObservedObject var hud: NotebookHUDState
+    let barBg: Color
+    let hairlineColor: Color
+    let onToggleCrop: () -> Void
+    let onResetCrop: () -> Void
+    let onDelete: () -> Void
+    let onDone: () -> Void
+
+    var body: some View {
+        if hud.hasSelectedImage {
+            HStack(spacing: 12) {
+                Button(hud.isCroppingSelectedImage ? "Cropping…" : "Crop", action: onToggleCrop)
+                    .font(.system(size: 12, weight: .semibold))
+                if hud.selectedImageHasCrop {
+                    Button("Reset Crop", action: onResetCrop)
+                        .font(.system(size: 12, weight: .medium))
+                }
+                Button(role: .destructive, action: onDelete) {
+                    Text("Delete").font(.system(size: 12, weight: .semibold))
+                }
+                Button("Done", action: onDone)
+                    .font(.system(size: 12, weight: .semibold))
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(barBg)
+            .clipShape(Capsule())
+            .overlay(Capsule().strokeBorder(hairlineColor, lineWidth: 1))
+        }
+    }
+}
+
 private struct PinnedPagesStrip: View {
     @ObservedObject var hud: NotebookHUDState
     let secondaryBarBg: Color

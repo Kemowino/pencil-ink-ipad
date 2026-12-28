@@ -19,6 +19,8 @@ enum MacWorkspaceUndoAction {
     case strokes(entries: [(pageKey: String, added: [InkStroke], removed: [InkStroke])])
     case texts(pageKey: String, added: [InkTextBox], removed: [InkTextBox])
     case tapes(pageKey: String, added: [StudyTapeItem], removed: [StudyTapeItem])
+    case images(pageKey: String, added: [InkImageItem], removed: [InkImageItem])
+    case links(pageKey: String, added: [PageDeepLink], removed: [PageDeepLink])
 }
 
 /// Lightweight per-tab state retained in memory while a background tab's `IOSurface` buffers are hibernated (0 MB VRAM, 0% CPU).
@@ -304,6 +306,27 @@ final class MacWorkspaceWindowController: NSWindowController,
     private var activeTapeCurrentPt: CGPoint? = nil
     private weak var activeTapeOverlay: MacPageOverlayView? = nil
     private var activeTapePageIndex: Int? = nil
+    private let excerptCardView = MacExcerptCardView()
+    private var overviewSheet: MacPageOverviewSheet?
+    private var jumpBackStack = JumpBackStack()
+    private let jumpBackBtn = NSButton()
+    private let imageActionBar = NSStackView()
+    private let imageCropBtn = NSButton()
+    private let imageResetCropBtn = NSButton()
+    private var selectedImageID: String? = nil
+    private var selectedImagePageKey: String? = nil
+    private var selectedImagePageIndex: Int? = nil
+    private var isCroppingImage: Bool = false
+    private var activeImageDragMode: String? = nil
+    private var activeImageDragStartPt: CGPoint = .zero
+    private var activeImageOriginal: InkImageItem? = nil
+    private var activeLasso: LassoSelection? = nil
+    private weak var activeLassoOverlay: MacPageOverlayView? = nil
+    private var lassoClipboard: LassoClipboard? = nil
+    private var activeLassoHandleCorner: String? = nil
+    private var shapeHoldTimer: DispatchSourceTimer? = nil
+    private var shapeHoldAnchorPt: CGPoint = .zero
+    private var snappedShape: DetectedShape? = nil
     private let optionsBar = MacToolOptionsBar()
     private var optionsBarHeightConstraint: NSLayoutConstraint?
     private var isTabStripAutoHidden: Bool = false
@@ -550,6 +573,11 @@ final class MacWorkspaceWindowController: NSWindowController,
         optionsBar.onOpenLayers = { [weak self] in self?.presentLayersMenu() }
         optionsBar.onRevealAllTape = { [weak self] in self?.setAllTapeOnCurrentPage(revealed: true) }
         optionsBar.onCoverAllTape = { [weak self] in self?.setAllTapeOnCurrentPage(revealed: false) }
+        optionsBar.onLassoRecolor = { [weak self] hex in self?.recolorLassoSelection(hex: hex) }
+        optionsBar.onLassoCopy = { [weak self] in self?.copyLassoSelection() }
+        optionsBar.onLassoPaste = { [weak self] in self?.pasteLassoSelection() }
+        optionsBar.onLassoDelete = { [weak self] in self?.deleteLassoSelection() }
+        optionsBar.onLassoClear = { [weak self] in self?.clearLassoSelection() }
 
         canvasView.translatesAutoresizingMaskIntoConstraints = false
         canvasView.topChromeInset = 38
@@ -559,6 +587,59 @@ final class MacWorkspaceWindowController: NSWindowController,
         canvasHostView.addSubview(hobonichiRibbonBar)
         canvasHostView.addSubview(pinnedPagesBar)
         canvasHostView.addSubview(optionsBar)
+
+        // Opaque Jump-Back pill (shown only after following a deep link)
+        jumpBackBtn.translatesAutoresizingMaskIntoConstraints = false
+        jumpBackBtn.bezelStyle = .rounded
+        jumpBackBtn.isBordered = false
+        jumpBackBtn.wantsLayer = true
+        jumpBackBtn.layer?.backgroundColor = DesignTokens.nsAccent.cgColor
+        jumpBackBtn.layer?.cornerRadius = 13
+        jumpBackBtn.contentTintColor = .white
+        jumpBackBtn.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        jumpBackBtn.isHidden = true
+        jumpBackBtn.target = self
+        jumpBackBtn.action = #selector(jumpBackButtonClicked)
+        canvasHostView.addSubview(jumpBackBtn)
+
+        // Opaque Image Selection action strip (Crop / Reset Crop / Delete / Done)
+        imageActionBar.orientation = .horizontal
+        imageActionBar.spacing = 6
+        imageActionBar.alignment = .centerY
+        imageActionBar.edgeInsets = NSEdgeInsets(top: 5, left: 10, bottom: 5, right: 10)
+        imageActionBar.translatesAutoresizingMaskIntoConstraints = false
+        imageActionBar.wantsLayer = true
+        imageActionBar.layer?.backgroundColor = DesignTokens.nsChrome.cgColor
+        imageActionBar.layer?.cornerRadius = 8
+        imageActionBar.layer?.borderWidth = 1.0
+        imageActionBar.layer?.borderColor = DesignTokens.nsHairline.cgColor
+        imageActionBar.isHidden = true
+        imageCropBtn.title = "Crop"
+        imageCropBtn.bezelStyle = .rounded; imageCropBtn.controlSize = .small
+        imageCropBtn.target = self; imageCropBtn.action = #selector(toggleImageCropClicked)
+        imageResetCropBtn.title = "Reset Crop"
+        imageResetCropBtn.bezelStyle = .rounded; imageResetCropBtn.controlSize = .small
+        imageResetCropBtn.target = self; imageResetCropBtn.action = #selector(resetImageCropClicked)
+        let imgDelBtn = NSButton(title: "Delete", target: self, action: #selector(deleteSelectedImageClicked))
+        imgDelBtn.bezelStyle = .rounded; imgDelBtn.controlSize = .small; imgDelBtn.contentTintColor = .systemRed
+        let imgDoneBtn = NSButton(title: "Done", target: self, action: #selector(clearImageSelectionClicked))
+        imgDoneBtn.bezelStyle = .rounded; imgDoneBtn.controlSize = .small
+        imageActionBar.addArrangedSubview(imageCropBtn)
+        imageActionBar.addArrangedSubview(imageResetCropBtn)
+        imageActionBar.addArrangedSubview(imgDelBtn)
+        imageActionBar.addArrangedSubview(imgDoneBtn)
+        canvasHostView.addSubview(imageActionBar)
+
+        // Opaque Draggable Corner Excerpt Card
+        excerptCardView.onJumpToSource = { [weak self] pageIdx in
+            self?.canvasView.goToPage(at: pageIdx, triggerSettle: true)
+            self?.updatePageIndicatorAndBookmarkUI()
+        }
+        canvasHostView.addSubview(excerptCardView)
+        let exTrail = excerptCardView.trailingAnchor.constraint(equalTo: canvasHostView.trailingAnchor, constant: -18)
+        let exBot = excerptCardView.bottomAnchor.constraint(equalTo: canvasHostView.bottomAnchor, constant: -18)
+        excerptCardView.trailingConstraint = exTrail
+        excerptCardView.bottomConstraint = exBot
 
         let ribbonH = hobonichiRibbonBar.heightAnchor.constraint(equalToConstant: 0)
         hobonichiRibbonHeightConstraint = ribbonH
@@ -590,7 +671,17 @@ final class MacWorkspaceWindowController: NSWindowController,
             optionsBar.topAnchor.constraint(equalTo: pinnedPagesBar.bottomAnchor),
             optionsBar.leadingAnchor.constraint(equalTo: canvasHostView.leadingAnchor),
             optionsBar.trailingAnchor.constraint(equalTo: canvasHostView.trailingAnchor),
-            barH
+            barH,
+
+            jumpBackBtn.topAnchor.constraint(equalTo: optionsBar.bottomAnchor, constant: 10),
+            jumpBackBtn.leadingAnchor.constraint(equalTo: canvasHostView.leadingAnchor, constant: 14),
+            jumpBackBtn.heightAnchor.constraint(equalToConstant: 26),
+
+            imageActionBar.bottomAnchor.constraint(equalTo: canvasHostView.bottomAnchor, constant: -16),
+            imageActionBar.centerXAnchor.constraint(equalTo: canvasHostView.centerXAnchor),
+
+            exTrail,
+            exBot
         ])
 
         canvasHostVC.view = canvasHostView
@@ -1444,6 +1535,8 @@ final class MacWorkspaceWindowController: NSWindowController,
         if let s = doc.pages[key], !s.isEmpty { return true }
         if let t = doc.texts[key], !t.isEmpty { return true }
         if let tp = doc.tapes[key], !tp.isEmpty { return true }
+        if let im = doc.images[key], !im.isEmpty { return true }
+        if let ln = doc.links[key], !ln.isEmpty { return true }
         return activeTextEditor?.pageKey == key
     }
 
@@ -1459,6 +1552,32 @@ final class MacWorkspaceWindowController: NSWindowController,
 
     func zeroCanvas(_ view: MacZeroScrollCanvasView, tapesForPageKey key: String) -> [StudyTapeItem] {
         activeReaderSession?.inkDoc.tapes[key] ?? []
+    }
+
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, imagesForPageKey key: String) -> [InkImageItem] {
+        guard let doc = activeReaderSession?.inkDoc else { return [] }
+        return StudyToolsEngine.visibleImages(forPageKey: key, in: doc)
+    }
+
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, linksForPageKey key: String) -> [PageDeepLink] {
+        activeReaderSession?.inkDoc.links[key] ?? []
+    }
+
+    func zeroCanvasPDFURL(_ view: MacZeroScrollCanvasView) -> URL? {
+        activeReaderSession?.pdfURL
+    }
+
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, selectedImageIDForPageKey key: String) -> String? {
+        (selectedImagePageKey == key) ? selectedImageID : nil
+    }
+
+    func zeroCanvasIsCroppingImage(_ view: MacZeroScrollCanvasView) -> Bool {
+        isCroppingImage
+    }
+
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, hiddenStrokeIDsForPageKey key: String) -> Set<String> {
+        guard let l = activeLasso, l.pageKey == key, l.hasTransform else { return [] }
+        return l.hiddenStrokeIDs
     }
 
     func zeroCanvas(_ view: MacZeroScrollCanvasView, activeHiddenTextBoxIDForPageKey key: String) -> String? {
@@ -1567,6 +1686,9 @@ final class MacWorkspaceWindowController: NSWindowController,
         activePenLastRaw = raw
         let filtered = smoother.filter(raw)
         activePenPoints = [filtered]
+        snappedShape = nil
+        shapeHoldAnchorPt = pagePoint
+        armMacShapeHoldTimer()
         overlay.updateLiveStroke(
             points: activePenPoints,
             colorHex: MacPreferences.shared.activePenColorHex,
@@ -1577,8 +1699,47 @@ final class MacWorkspaceWindowController: NSWindowController,
         )
     }
 
+    private func armMacShapeHoldTimer() {
+        shapeHoldTimer?.cancel()
+        let t = DispatchSource.makeTimerSource(queue: .main)
+        t.schedule(deadline: .now() + .milliseconds(450), leeway: .milliseconds(30))
+        t.setEventHandler { [weak self] in
+            guard let self, let overlay = self.activePenOverlay, self.activePenPoints.count >= 8 else { return }
+            self.shapeHoldTimer?.cancel()
+            self.shapeHoldTimer = nil
+            let z = max(0.5, self.canvasView.scaleFactor)
+            guard let det = ShapeDetector.detect(from: self.activePenPoints, zoomScale: z) else { return }
+            self.snappedShape = det
+            overlay.updateLiveStroke(
+                points: det.points,
+                colorHex: MacPreferences.shared.activePenColorHex,
+                size: CGFloat(MacPreferences.shared.activePenSize),
+                tool: "pen",
+                style: "ball",
+                straight: det.straight
+            )
+        }
+        shapeHoldTimer = t
+        t.resume()
+    }
+
+    private func cancelMacShapeHoldTimer() {
+        shapeHoldTimer?.cancel()
+        shapeHoldTimer = nil
+    }
+
     func zeroCanvas(_ view: MacZeroScrollCanvasView, didDragPenTo pagePoint: CGPoint, pageIndex: Int, shiftHeld: Bool) {
         guard let overlay = activePenOverlay, let smoother = activePenSmoother else { return }
+        if hypot(pagePoint.x - shapeHoldAnchorPt.x, pagePoint.y - shapeHoldAnchorPt.y) > 5.0 {
+            snappedShape = nil
+            shapeHoldAnchorPt = pagePoint
+            if !shiftHeld {
+                armMacShapeHoldTimer()
+            } else {
+                cancelMacShapeHoldTimer()
+            }
+        }
+        if snappedShape != nil { return }
         let now = CACurrentMediaTime()
         if shiftHeld, let start = activePenStart {
             var ex = pagePoint.x
@@ -1632,6 +1793,9 @@ final class MacWorkspaceWindowController: NSWindowController,
     }
 
     func zeroCanvas(_ view: MacZeroScrollCanvasView, didEndPenOn pageIndex: Int) {
+        cancelMacShapeHoldTimer()
+        let finalShape = snappedShape
+        snappedShape = nil
         defer {
             activePenOverlay?.clearLiveHighlight()
             activePenOverlay = nil
@@ -1642,17 +1806,26 @@ final class MacWorkspaceWindowController: NSWindowController,
             activePenPoints.removeAll(keepingCapacity: true)
         }
         guard let session = activeReaderSession, let slot = activePenSlot, !activePenPoints.isEmpty else { return }
-        if let rawEnd = activePenLastRaw, let smoother = activePenSmoother, activePenPoints.count >= 3 {
-            let conv = smoother.convergeFinalPoint(rawEnd)
-            if let last = activePenPoints.last, hypot(conv.x - last.x, conv.y - last.y) >= 0.25 {
-                activePenPoints.append(conv)
+        let isStraight: Bool
+        let style: String
+        let polished: [InkPoint]
+        if let det = finalShape {
+            isStraight = det.straight
+            style = "ball"
+            polished = det.points
+        } else {
+            if let rawEnd = activePenLastRaw, let smoother = activePenSmoother, activePenPoints.count >= 3 {
+                let conv = smoother.convergeFinalPoint(rawEnd)
+                if let last = activePenPoints.last, hypot(conv.x - last.x, conv.y - last.y) >= 0.25 {
+                    activePenPoints.append(conv)
+                }
             }
+            isStraight = (activePenPoints.count == 2)
+            style = isStraight ? "ball" : MacPreferences.shared.penStyle
+            polished = isStraight
+                ? activePenPoints
+                : StrokeGeometry.smoothCommittedPoints(activePenPoints, isVariableWidth: style != "ball")
         }
-        let isStraight = (activePenPoints.count == 2)
-        let style = isStraight ? "ball" : MacPreferences.shared.penStyle
-        let polished = isStraight
-            ? activePenPoints
-            : StrokeGeometry.smoothCommittedPoints(activePenPoints, isVariableWidth: style != "ball")
         var flat: [Double] = []
         flat.reserveCapacity(polished.count * 3)
         for p in polished {
@@ -1669,10 +1842,10 @@ final class MacWorkspaceWindowController: NSWindowController,
             size: MacPreferences.shared.activePenSize,
             pts: flat,
             straight: isStraight,
-            _bakedSmooth: !isStraight,
+            _bakedSmooth: finalShape != nil ? true : !isStraight,
             _smoothLevel: isStraight ? 0 : 3,
             _sens: 1.0,
-            _smartShape: nil,
+            _smartShape: finalShape?.kind,
             layerId: currentNewAnnotationLayerID(in: session.inkDoc)
         )
         var list = session.inkDoc.pages[slot.key] ?? []
@@ -1906,12 +2079,7 @@ final class MacWorkspaceWindowController: NSWindowController,
         session.inkDoc.tapes[slot.key] = list
         session.inkDoc.updated = max(session.inkDoc.updated, item.t)
         pushUndo(.tapes(pageKey: slot.key, added: [item], removed: []), on: session)
-        overlay.setContent(
-            strokes: StudyToolsEngine.visibleStrokes(forPageKey: slot.key, in: session.inkDoc),
-            textBoxes: StudyToolsEngine.visibleTextBoxes(forPageKey: slot.key, in: session.inkDoc),
-            tapes: list,
-            dirtyPageRect: item.rect().insetBy(dx: -8, dy: -8)
-        )
+        refreshMacOverlay(forPageKey: slot.key, on: session, dirtyPageRect: item.rect().insetBy(dx: -8, dy: -8))
         sidebarVC.updateAnnotated(currentAnnotatedItems(for: session))
         scheduleSave(for: session)
     }
@@ -1928,12 +2096,7 @@ final class MacWorkspaceWindowController: NSWindowController,
         guard StudyToolsEngine.setAllTapeRevealed(revealed, onPageKey: slot.key, in: &session.inkDoc) > 0 else { return }
         let next = session.inkDoc.tapes[slot.key] ?? []
         pushUndo(.tapes(pageKey: slot.key, added: next, removed: prev), on: session)
-        canvasView.refreshOverlay(
-            forPageKey: slot.key,
-            strokes: StudyToolsEngine.visibleStrokes(forPageKey: slot.key, in: session.inkDoc),
-            textBoxes: StudyToolsEngine.visibleTextBoxes(forPageKey: slot.key, in: session.inkDoc),
-            tapes: next
-        )
+        refreshMacOverlay(forPageKey: slot.key, on: session)
         scheduleSave(for: session)
     }
 
@@ -2053,18 +2216,20 @@ final class MacWorkspaceWindowController: NSWindowController,
               pageIndex >= 0, pageIndex < res.slots.count else { return false }
         let slot = res.slots[pageIndex]
 
+        // -1. Interactive Page Deep Link pill jump (pushes current page onto JumpBackStack!)
+        if let links = session.inkDoc.links[slot.key],
+           let lIdx = StudyToolsEngine.hitTestDeepLink(at: pagePoint, in: links) {
+            followDeepLink(links[lIdx], fromSession: session, fromSlot: slot, fromPageNumber: pageIndex + 1)
+            return true
+        }
+
         // 0. Interactive Study Tape peek/cover toggle (topmost strip first!)
         if let tapes = session.inkDoc.tapes[slot.key],
            let hitIdx = StudyTapeItem.hitTest(at: pagePoint, in: tapes) {
             let oldItem = tapes[hitIdx]
             if let updated = StudyToolsEngine.toggleTapeReveal(id: oldItem.id, onPageKey: slot.key, in: &session.inkDoc) {
                 pushUndo(.tapes(pageKey: slot.key, added: [updated], removed: [oldItem]), on: session)
-                overlay.setContent(
-                    strokes: StudyToolsEngine.visibleStrokes(forPageKey: slot.key, in: session.inkDoc),
-                    textBoxes: StudyToolsEngine.visibleTextBoxes(forPageKey: slot.key, in: session.inkDoc),
-                    tapes: session.inkDoc.tapes[slot.key] ?? [],
-                    dirtyPageRect: oldItem.rect().insetBy(dx: -8, dy: -8)
-                )
+                refreshMacOverlay(forPageKey: slot.key, on: session, dirtyPageRect: oldItem.rect().insetBy(dx: -8, dy: -8))
                 scheduleSave(for: session)
                 return true
             }
@@ -2079,10 +2244,9 @@ final class MacWorkspaceWindowController: NSWindowController,
                     session.inkDoc.texts[slot.key] = next
                     session.inkDoc.updated = max(session.inkDoc.updated, updated.t)
                     pushUndo(.texts(pageKey: slot.key, added: [updated], removed: [box]), on: session)
-                    overlay.setContent(
-                        strokes: session.inkDoc.pages[slot.key] ?? [],
-                        textBoxes: next,
-                        hiddenTextBoxID: nil,
+                    refreshMacOverlay(
+                        forPageKey: slot.key,
+                        on: session,
                         dirtyPageRect: box.measuredRect().union(updated.measuredRect()).insetBy(dx: -8, dy: -8)
                     )
                     scheduleSave(for: session)
@@ -2416,7 +2580,7 @@ final class MacWorkspaceWindowController: NSWindowController,
             if activeTextEditor != nil {
                 updateActiveTextBoxStyle()
             }
-        case .read, .studyTape:
+        case .read, .studyTape, .lasso:
             break
         }
         optionsBar.syncFromPreferences()
@@ -2509,6 +2673,7 @@ final class MacWorkspaceWindowController: NSWindowController,
             case "eraser": setToolMode(.eraser)
             case "text": setToolMode(.textBox)
             case "tape": setToolMode(.studyTape)
+            case "lasso": setToolMode(.lasso)
             default: break
             }
             window?.makeFirstResponder(canvasView)
@@ -2526,6 +2691,16 @@ final class MacWorkspaceWindowController: NSWindowController,
             togglePinPage(pageIndex: canvasView.currentPageIndex)
         case .manageLayers:
             presentLayersMenu()
+        case .pasteImage:
+            _ = pasteFromClipboardAction()
+        case .addPageLink:
+            promptAddDeepLink(at: CGPoint(x: 42, y: 52), pageIndex: canvasView.currentPageIndex)
+        case .pinExcerptCard:
+            pinExcerptSnapshot(around: nil, pageIndex: canvasView.currentPageIndex)
+        case .jumpBack:
+            _ = jumpBackIfPossible()
+        case .openPageOverview:
+            presentPageOverviewSheet()
         }
     }
 
@@ -2861,7 +3036,7 @@ final class MacWorkspaceWindowController: NSWindowController,
         var list = session.inkDoc.texts[key] ?? []
         list.append(copy)
         session.inkDoc.texts[key] = list
-        overlay.setContent(strokes: session.inkDoc.pages[key] ?? [], textBoxes: list)
+        refreshMacOverlay(forPageKey: key, on: session)
         pushUndo(.texts(pageKey: key, added: [copy], removed: []), on: session)
         scheduleSave(for: session)
         openTextBoxEditor(for: copy, original: copy, on: overlay)
@@ -2990,13 +3165,784 @@ final class MacWorkspaceWindowController: NSWindowController,
             list.sort { $0.t < $1.t }
             if list.isEmpty { session.inkDoc.tapes.removeValue(forKey: pageKey) }
             else { session.inkDoc.tapes[pageKey] = list }
-            canvasView.refreshOverlay(
-                forPageKey: pageKey,
-                strokes: StudyToolsEngine.visibleStrokes(forPageKey: pageKey, in: session.inkDoc),
-                textBoxes: StudyToolsEngine.visibleTextBoxes(forPageKey: pageKey, in: session.inkDoc),
-                tapes: list
-            )
+            refreshMacOverlay(forPageKey: pageKey, on: session)
             sidebarVC.updateAnnotated(currentAnnotatedItems(for: session))
+
+        case let .images(pageKey, added, removed):
+            let toRemove = isRedo ? removed : added
+            let toAdd = isRedo ? added : removed
+            var list = session.inkDoc.images[pageKey] ?? []
+            let remIDs = Set(toRemove.map { $0.id })
+            if !remIDs.isEmpty {
+                list.removeAll { remIDs.contains($0.id) }
+                for id in remIDs { session.inkDoc.deleted[id] = nowMs }
+            }
+            for im in toAdd {
+                session.inkDoc.deleted.removeValue(forKey: im.id)
+                list.removeAll { $0.id == im.id }
+                list.append(im)
+            }
+            list.sort { $0.t < $1.t }
+            if list.isEmpty { session.inkDoc.images.removeValue(forKey: pageKey) }
+            else { session.inkDoc.images[pageKey] = list }
+            refreshMacOverlay(forPageKey: pageKey, on: session)
+            sidebarVC.updateAnnotated(currentAnnotatedItems(for: session))
+
+        case let .links(pageKey, added, removed):
+            let toRemove = isRedo ? removed : added
+            let toAdd = isRedo ? added : removed
+            var list = session.inkDoc.links[pageKey] ?? []
+            let remIDs = Set(toRemove.map { $0.id })
+            if !remIDs.isEmpty {
+                list.removeAll { remIDs.contains($0.id) }
+                for id in remIDs { session.inkDoc.deleted[id] = nowMs }
+            }
+            for ln in toAdd {
+                session.inkDoc.deleted.removeValue(forKey: ln.id)
+                list.removeAll { $0.id == ln.id }
+                list.append(ln)
+            }
+            list.sort { $0.t < $1.t }
+            if list.isEmpty { session.inkDoc.links.removeValue(forKey: pageKey) }
+            else { session.inkDoc.links[pageKey] = list }
+            refreshMacOverlay(forPageKey: pageKey, on: session)
+            sidebarVC.updateAnnotated(currentAnnotatedItems(for: session))
+        }
+    }
+
+    private func refreshMacOverlay(forPageKey pageKey: String, on session: MacTabSession, dirtyPageRect: CGRect? = nil) {
+        canvasView.refreshOverlay(
+            forPageKey: pageKey,
+            strokes: StudyToolsEngine.visibleStrokes(forPageKey: pageKey, in: session.inkDoc),
+            textBoxes: StudyToolsEngine.visibleTextBoxes(forPageKey: pageKey, in: session.inkDoc),
+            tapes: session.inkDoc.tapes[pageKey] ?? [],
+            images: StudyToolsEngine.visibleImages(forPageKey: pageKey, in: session.inkDoc),
+            links: session.inkDoc.links[pageKey] ?? [],
+            selectedImageID: (selectedImagePageKey == pageKey) ? selectedImageID : nil,
+            isCroppingImage: isCroppingImage,
+            hiddenStrokeIDs: (activeLasso?.pageKey == pageKey && activeLasso?.hasTransform == true) ? activeLasso!.hiddenStrokeIDs : [],
+            dirtyPageRect: dirtyPageRect
+        )
+    }
+
+    // MARK: - Milestone 3B: Images, Crop, Deep Links, Jump-Back, Excerpt Card, Lasso & Page Overview
+
+    @discardableResult
+    func pasteFromClipboardAction() -> Bool {
+        guard let session = activeReaderSession else { return false }
+        let pb = NSPasteboard.general
+        if let cg = pbImageAsCGImage(pb) {
+            insertCGImage(cg, at: CGPoint(x: 60, y: 80), pageIndex: canvasView.currentPageIndex, on: session)
+            return true
+        }
+        if canvasView.toolMode == .lasso && lassoClipboard != nil {
+            pasteLassoSelection()
+            return true
+        }
+        return false
+    }
+
+    private func pbImageAsCGImage(_ pb: NSPasteboard) -> CGImage? {
+        guard let img = NSImage(pasteboard: pb) else { return nil }
+        var rect = NSRect(origin: .zero, size: img.size)
+        return img.cgImage(forProposedRect: &rect, context: nil, hints: nil)
+    }
+
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, didRequestPasteImageAt pagePoint: CGPoint, pageIndex: Int, overlay: MacPageOverlayView) {
+        guard let session = activeReaderSession else { return }
+        guard let cg = pbImageAsCGImage(NSPasteboard.general) else {
+            NSSound.beep()
+            return
+        }
+        insertCGImage(cg, at: pagePoint, pageIndex: pageIndex, on: session)
+    }
+
+    private func insertCGImage(_ cg: CGImage, at pagePoint: CGPoint, pageIndex: Int, on session: MacTabSession) {
+        guard let url = session.pdfURL, let res = session.virtualResult,
+              pageIndex >= 0, pageIndex < res.slots.count else { return }
+        let slot = res.slots[pageIndex]
+        guard let saved = try? InkAssetStore.shared.saveImage(cg, for: url) else { return }
+        let maxW = Double(slot.size.width) * 0.55
+        let aspect = Double(saved.pixelSize.height) / max(1.0, Double(saved.pixelSize.width))
+        let w = max(80.0, min(maxW, Double(saved.pixelSize.width) * 0.5))
+        let h = max(50.0, min(Double(slot.size.height) * 0.65, w * aspect))
+        let x = max(8.0, min(Double(slot.size.width) - w - 8.0, Double(pagePoint.x) - w * 0.5))
+        let y = max(8.0, min(Double(slot.size.height) - h - 8.0, Double(pagePoint.y) - h * 0.5))
+        let item = InkImageItem(
+            id: saved.id,
+            x: x,
+            y: y,
+            w: w,
+            h: h,
+            ext: saved.ext,
+            layerId: currentNewAnnotationLayerID(in: session.inkDoc)
+        )
+        var list = session.inkDoc.images[slot.key] ?? []
+        list.append(item)
+        session.inkDoc.images[slot.key] = list
+        session.inkDoc.updated = max(session.inkDoc.updated, item.t)
+        pushUndo(.images(pageKey: slot.key, added: [item], removed: []), on: session)
+        selectImage(item.id, pageKey: slot.key, pageIndex: pageIndex)
+        refreshMacOverlay(forPageKey: slot.key, on: session)
+        sidebarVC.updateAnnotated(currentAnnotatedItems(for: session))
+        scheduleSave(for: session)
+    }
+
+    private func selectImage(_ id: String?, pageKey: String?, pageIndex: Int?) {
+        let prevKey = selectedImagePageKey
+        selectedImageID = id
+        selectedImagePageKey = (id != nil) ? pageKey : nil
+        selectedImagePageIndex = (id != nil) ? pageIndex : nil
+        if id == nil { isCroppingImage = false }
+        updateImageActionBar()
+        if let session = activeReaderSession {
+            if let pk = prevKey, pk != pageKey { refreshMacOverlay(forPageKey: pk, on: session) }
+            if let pk = pageKey { refreshMacOverlay(forPageKey: pk, on: session) }
+        }
+    }
+
+    private func updateImageActionBar() {
+        guard let session = activeReaderSession, let id = selectedImageID, let pk = selectedImagePageKey,
+              let item = session.inkDoc.images[pk]?.first(where: { $0.id == id }) else {
+            imageActionBar.isHidden = true
+            return
+        }
+        imageActionBar.isHidden = false
+        imageCropBtn.title = isCroppingImage ? "Cropping…" : "Crop"
+        imageResetCropBtn.isHidden = !item.hasCrop
+    }
+
+    @objc private func toggleImageCropClicked() {
+        isCroppingImage.toggle()
+        updateImageActionBar()
+        if let session = activeReaderSession, let pk = selectedImagePageKey {
+            refreshMacOverlay(forPageKey: pk, on: session)
+        }
+    }
+
+    @objc private func resetImageCropClicked() {
+        guard let session = activeReaderSession, let id = selectedImageID, let pk = selectedImagePageKey,
+              var list = session.inkDoc.images[pk], let idx = list.firstIndex(where: { $0.id == id }) else { return }
+        let old = list[idx]
+        var next = old
+        next.cropX = nil; next.cropY = nil; next.cropW = nil; next.cropH = nil
+        next.t = Int64(Date().timeIntervalSince1970 * 1000)
+        list[idx] = next
+        session.inkDoc.images[pk] = list
+        pushUndo(.images(pageKey: pk, added: [next], removed: [old]), on: session)
+        updateImageActionBar()
+        refreshMacOverlay(forPageKey: pk, on: session)
+        scheduleSave(for: session)
+    }
+
+    @objc private func deleteSelectedImageClicked() {
+        guard let session = activeReaderSession, let id = selectedImageID, let pk = selectedImagePageKey,
+              var list = session.inkDoc.images[pk], let idx = list.firstIndex(where: { $0.id == id }) else { return }
+        let old = list.remove(at: idx)
+        if list.isEmpty { session.inkDoc.images.removeValue(forKey: pk) } else { session.inkDoc.images[pk] = list }
+        session.inkDoc.deleted[old.id] = Int64(Date().timeIntervalSince1970 * 1000)
+        pushUndo(.images(pageKey: pk, added: [], removed: [old]), on: session)
+        selectImage(nil, pageKey: nil, pageIndex: nil)
+        refreshMacOverlay(forPageKey: pk, on: session)
+        sidebarVC.updateAnnotated(currentAnnotatedItems(for: session))
+        scheduleSave(for: session)
+    }
+
+    @objc private func clearImageSelectionClicked() {
+        selectImage(nil, pageKey: nil, pageIndex: nil)
+    }
+
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, didBeginImageInteractionAt pagePoint: CGPoint, pageIndex: Int, overlay: MacPageOverlayView) -> Bool {
+        guard let session = activeReaderSession, let res = session.virtualResult,
+              pageIndex >= 0, pageIndex < res.slots.count else { return false }
+        let slot = res.slots[pageIndex]
+        let images = StudyToolsEngine.visibleImages(forPageKey: slot.key, in: session.inkDoc)
+        guard !images.isEmpty else {
+            if selectedImageID != nil { selectImage(nil, pageKey: nil, pageIndex: nil) }
+            return false
+        }
+        if let selID = selectedImageID, selectedImagePageKey == slot.key,
+           let cur = images.first(where: { $0.id == selID }) {
+            if let corner = cur.hitTestCornerHandle(at: pagePoint, tolerance: 14.0) {
+                activeImageDragMode = corner
+                activeImageDragStartPt = pagePoint
+                activeImageOriginal = cur
+                return true
+            }
+        }
+        if let hitIdx = InkImageItem.hitTest(at: pagePoint, in: images) {
+            let item = images[hitIdx]
+            selectImage(item.id, pageKey: slot.key, pageIndex: pageIndex)
+            activeImageDragMode = "move"
+            activeImageDragStartPt = pagePoint
+            activeImageOriginal = item
+            return true
+        }
+        if selectedImageID != nil {
+            selectImage(nil, pageKey: nil, pageIndex: nil)
+        }
+        return false
+    }
+
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, didDragImageTo pagePoint: CGPoint, pageIndex: Int) {
+        guard let session = activeReaderSession, let orig = activeImageOriginal,
+              let pk = selectedImagePageKey, let mode = activeImageDragMode,
+              var list = session.inkDoc.images[pk], let idx = list.firstIndex(where: { $0.id == orig.id }) else { return }
+        let dx = Double(pagePoint.x - activeImageDragStartPt.x)
+        let dy = Double(pagePoint.y - activeImageDragStartPt.y)
+        var next = orig
+        if mode == "move" {
+            next.x = max(0, orig.x + dx)
+            next.y = max(0, orig.y + dy)
+        } else if isCroppingImage {
+            let cx0 = orig.cropX ?? 0.0
+            let cy0 = orig.cropY ?? 0.0
+            let cw0 = orig.cropW ?? 1.0
+            let ch0 = orig.cropH ?? 1.0
+            let nx = dx / max(24.0, orig.w) * cw0
+            let ny = dy / max(24.0, orig.h) * ch0
+            var cx = cx0, cy = cy0, cw = cw0, ch = ch0
+            if mode.contains("w") {
+                let d = max(-cx0, min(cw0 - 0.1, nx))
+                cx = cx0 + d; cw = cw0 - d
+            }
+            if mode.contains("e") {
+                cw = max(0.1, min(1.0 - cx0, cw0 + nx))
+            }
+            if mode.contains("n") {
+                let d = max(-cy0, min(ch0 - 0.1, ny))
+                cy = cy0 + d; ch = ch0 - d
+            }
+            if mode.contains("s") {
+                ch = max(0.1, min(1.0 - cy0, ch0 + ny))
+            }
+            next.cropX = cx; next.cropY = cy; next.cropW = cw; next.cropH = ch
+        } else {
+            // Proportional corner resize
+            let aspect = orig.h / max(1.0, orig.w)
+            let deltaW = mode.contains("w") ? -dx : dx
+            let newW = max(36.0, orig.w + deltaW)
+            let newH = max(24.0, newW * aspect)
+            next.w = newW
+            next.h = newH
+            if mode.contains("w") { next.x = orig.x + (orig.w - newW) }
+            if mode.contains("n") { next.y = orig.y + (orig.h - newH) }
+        }
+        next.t = Int64(Date().timeIntervalSince1970 * 1000)
+        list[idx] = next
+        session.inkDoc.images[pk] = list
+        refreshMacOverlay(forPageKey: pk, on: session)
+    }
+
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, didEndImageDragOn pageIndex: Int) {
+        defer {
+            activeImageDragMode = nil
+            activeImageOriginal = nil
+        }
+        guard let session = activeReaderSession, let orig = activeImageOriginal, let pk = selectedImagePageKey,
+              let cur = session.inkDoc.images[pk]?.first(where: { $0.id == orig.id }), cur != orig else { return }
+        pushUndo(.images(pageKey: pk, added: [cur], removed: [orig]), on: session)
+        updateImageActionBar()
+        scheduleSave(for: session)
+    }
+
+    // MARK: Deep Links & Jump-Back Stack
+
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, didRequestAddLinkAt pagePoint: CGPoint, pageIndex: Int, overlay: MacPageOverlayView) {
+        promptAddDeepLink(at: pagePoint, pageIndex: pageIndex)
+    }
+
+    private func promptAddDeepLink(at pagePoint: CGPoint, pageIndex: Int) {
+        guard let session = activeReaderSession, let res = session.virtualResult,
+              pageIndex >= 0, pageIndex < res.slots.count else { return }
+        let slot = res.slots[pageIndex]
+        let alert = NSAlert()
+        alert.messageText = "Add Page Link"
+        alert.informativeText = "Jump directly to another page in this book or another vault PDF."
+        let box = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 88))
+        let lblField = NSTextField(frame: NSRect(x: 0, y: 58, width: 320, height: 24))
+        lblField.placeholderString = "Pill label (e.g. See Theorem 4)"
+        let pageField = NSTextField(frame: NSRect(x: 0, y: 28, width: 120, height: 24))
+        pageField.placeholderString = "Target page #"
+        pageField.stringValue = "\(min(res.slots.count, pageIndex + 2))"
+        let bookPopup = NSPopUpButton(frame: NSRect(x: 130, y: 28, width: 190, height: 24))
+        bookPopup.addItem(withTitle: "This Book")
+        for pdf in vault.pdfs where pdf.relativePath != session.relativePath {
+            bookPopup.addItem(withTitle: pdf.name)
+            bookPopup.lastItem?.representedObject = pdf.relativePath
+        }
+        let hint = NSTextField(labelWithString: "Tip: Click any link pill in Read mode; press Cmd+[ to Jump Back.")
+        hint.frame = NSRect(x: 0, y: 2, width: 320, height: 18)
+        hint.font = NSFont.systemFont(ofSize: 10)
+        hint.textColor = .secondaryLabelColor
+        box.addSubview(lblField); box.addSubview(pageField); box.addSubview(bookPopup); box.addSubview(hint)
+        alert.accessoryView = box
+        alert.addButton(withTitle: "Add Link")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        let targetRel = bookPopup.selectedItem?.representedObject as? String
+        let targetPageNum = max(1, Int(pageField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 1)
+        let targetKey: String
+        if targetRel == nil {
+            let clamped = max(1, min(res.slots.count, targetPageNum))
+            targetKey = res.slots[clamped - 1].key
+        } else {
+            targetKey = String(targetPageNum)
+        }
+        let label = lblField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let link = PageDeepLink(
+            x: Double(pagePoint.x),
+            y: Double(pagePoint.y),
+            label: label.isEmpty ? (targetRel == nil ? "P.\(targetPageNum)" : "\((targetRel! as NSString).lastPathComponent) P.\(targetPageNum)") : label,
+            targetPageKey: targetKey,
+            targetBookPath: targetRel
+        )
+        var list = session.inkDoc.links[slot.key] ?? []
+        list.append(link)
+        session.inkDoc.links[slot.key] = list
+        session.inkDoc.updated = max(session.inkDoc.updated, link.t)
+        pushUndo(.links(pageKey: slot.key, added: [link], removed: []), on: session)
+        refreshMacOverlay(forPageKey: slot.key, on: session)
+        sidebarVC.updateAnnotated(currentAnnotatedItems(for: session))
+        scheduleSave(for: session)
+    }
+
+    private func followDeepLink(_ link: PageDeepLink, fromSession: MacTabSession, fromSlot: PageSlot, fromPageNumber: Int) {
+        jumpBackStack.push(JumpBackEntry(bookRelativePath: fromSession.relativePath, pageKey: fromSlot.key, pageNumber: fromPageNumber))
+        updateJumpBackUI()
+        if let rel = link.targetBookPath, !rel.isEmpty, rel != fromSession.relativePath,
+           let target = vault.pdfs.first(where: { $0.relativePath == rel }) {
+            let pNum = max(1, Int(link.targetPageKey) ?? 1)
+            UserDefaults.standard.set(pNum, forKey: "pencilink.lastpage." + target.url.lastPathComponent)
+            openPDFTab(at: target.url, relativePath: target.relativePath)
+            return
+        }
+        guard let res = fromSession.virtualResult else { return }
+        if let idx = res.slots.firstIndex(where: { $0.key == link.targetPageKey }) {
+            canvasView.goToPage(at: idx, triggerSettle: true)
+            updatePageIndicatorAndBookmarkUI()
+        } else if let n = Int(link.targetPageKey), n >= 1, n <= res.slots.count {
+            canvasView.goToPage(at: n - 1, triggerSettle: true)
+            updatePageIndicatorAndBookmarkUI()
+        }
+    }
+
+    private func updateJumpBackUI() {
+        guard let top = jumpBackStack.peek else {
+            jumpBackBtn.isHidden = true
+            return
+        }
+        jumpBackBtn.title = "  ← Back to P.\(top.pageNumber)  "
+        jumpBackBtn.isHidden = false
+    }
+
+    @objc private func jumpBackButtonClicked() {
+        _ = jumpBackIfPossible()
+    }
+
+    func jumpBackIfPossible() -> Bool {
+        guard let entry = jumpBackStack.pop() else { return false }
+        updateJumpBackUI()
+        if let cur = activeReaderSession, cur.relativePath == entry.bookRelativePath,
+           let res = cur.virtualResult {
+            if let idx = res.slots.firstIndex(where: { $0.key == entry.pageKey }) {
+                canvasView.goToPage(at: idx, triggerSettle: true)
+            } else {
+                canvasView.goToPage(at: max(0, min(res.slots.count - 1, entry.pageNumber - 1)), triggerSettle: true)
+            }
+            updatePageIndicatorAndBookmarkUI()
+            return true
+        }
+        if let target = vault.pdfs.first(where: { $0.relativePath == entry.bookRelativePath }) {
+            UserDefaults.standard.set(entry.pageNumber, forKey: "pencilink.lastpage." + target.url.lastPathComponent)
+            openPDFTab(at: target.url, relativePath: target.relativePath)
+            return true
+        }
+        return false
+    }
+
+    // MARK: Peek & Pin Margin Excerpt Card
+
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, didRequestPinExcerptAt pagePoint: CGPoint, pageIndex: Int) {
+        pinExcerptSnapshot(around: pagePoint, pageIndex: pageIndex)
+    }
+
+    private func pinExcerptSnapshot(around pagePoint: CGPoint?, pageIndex: Int) {
+        guard let session = activeReaderSession, let res = session.virtualResult,
+              let url = session.pdfURL, pageIndex >= 0, pageIndex < res.slots.count else { return }
+        let slot = res.slots[pageIndex]
+        let outW = 580
+        let cropRect: CGRect
+        if let pt = pagePoint {
+            let cw = min(slot.size.width, 360)
+            let ch = min(slot.size.height, 260)
+            let x = max(0, min(slot.size.width - cw, pt.x - cw * 0.5))
+            let y = max(0, min(slot.size.height - ch, pt.y - ch * 0.5))
+            cropRect = CGRect(x: x, y: y, width: cw, height: ch)
+        } else {
+            cropRect = CGRect(x: 0, y: 0, width: slot.size.width, height: min(slot.size.height, slot.size.width * 0.72))
+        }
+        let scale = CGFloat(outW) / max(1.0, cropRect.width)
+        let outH = max(120, min(520, Int((cropRect.height * scale).rounded())))
+        let cs = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil, width: outW, height: outH, bitsPerComponent: 8, bytesPerRow: 0,
+            space: cs, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ) else { return }
+        ctx.setFillColor(NSColor.white.cgColor)
+        ctx.fill(CGRect(x: 0, y: 0, width: outW, height: outH))
+
+        if let pdfN = slot.pdfN, let cgDoc = CGPDFDocument(url as CFURL), let pg = cgDoc.page(at: pdfN) {
+            let box = pg.getBoxRect(.cropBox)
+            let origW = slot.hasExtendedMargin ? slot.originalWidth : slot.size.width
+            ctx.saveGState()
+            ctx.scaleBy(x: scale, y: scale)
+            ctx.translateBy(x: -cropRect.minX, y: -(slot.size.height - cropRect.maxY))
+            ctx.scaleBy(x: origW / max(1.0, box.width), y: slot.size.height / max(1.0, box.height))
+            ctx.translateBy(x: -box.minX, y: -box.minY)
+            ctx.drawPDFPage(pg)
+            ctx.restoreGState()
+        } else {
+            ctx.saveGState()
+            ctx.translateBy(x: 0, y: CGFloat(outH))
+            ctx.scaleBy(x: scale, y: -scale)
+            ctx.translateBy(x: -cropRect.minX, y: -cropRect.minY)
+            slot.template.draw(in: ctx, size: CGSize(width: slot.originalWidth, height: slot.size.height))
+            ctx.restoreGState()
+        }
+        // Composite strokes & text onto the static excerpt card
+        ctx.saveGState()
+        ctx.translateBy(x: 0, y: CGFloat(outH))
+        ctx.scaleBy(x: scale, y: -scale)
+        ctx.translateBy(x: -cropRect.minX, y: -cropRect.minY)
+        let visStrokes = StudyToolsEngine.visibleStrokes(forPageKey: slot.key, in: session.inkDoc)
+        let visTexts = StudyToolsEngine.visibleTextBoxes(forPageKey: slot.key, in: session.inkDoc)
+        if !visStrokes.isEmpty { MacPageOverlayView.drawStrokes(visStrokes, in: ctx, clipRect: cropRect) }
+        if !visTexts.isEmpty { MacPageOverlayView.drawTextBoxes(visTexts, in: ctx, clipRect: cropRect, hiddenID: nil) }
+        ctx.restoreGState()
+
+        if let cg = ctx.makeImage() {
+            excerptCardView.show(image: cg, pageIndex: pageIndex, pageKey: slot.key)
+        }
+    }
+
+    // MARK: Native macOS Lasso Tool (reuses Shared LassoEngine!)
+
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, didBeginLassoAt pagePoint: CGPoint, pageIndex: Int, overlay: MacPageOverlayView) {
+        guard let session = activeReaderSession, let res = session.virtualResult,
+              pageIndex >= 0, pageIndex < res.slots.count else { return }
+        let slot = res.slots[pageIndex]
+        if var sel = activeLasso, sel.pageKey == slot.key, !sel.strokes.isEmpty {
+            let g = sel.handles(zoomScale: max(0.5, canvasView.scaleFactor))
+            let tol = 14.0 / max(0.5, canvasView.scaleFactor)
+            if hypot(pagePoint.x - g.cx, pagePoint.y - g.rotY) <= tol {
+                sel.mode = .rotating
+                sel.pivot = CGPoint(x: g.cx, y: g.cy)
+                sel.startAngle = atan2(pagePoint.y - g.cy, pagePoint.x - g.cx) - sel.rotation
+                activeLasso = sel
+                activeLassoOverlay = overlay
+                return
+            }
+            for c in g.corners {
+                if hypot(pagePoint.x - c.x, pagePoint.y - c.y) <= tol {
+                    sel.mode = .scaling
+                    sel.pivot = CGPoint(x: c.ax, y: c.ay)
+                    sel.startDistX = max(8.0, hypot(pagePoint.x - c.ax, pagePoint.y - c.ay))
+                    activeLassoHandleCorner = c.id
+                    activeLasso = sel
+                    activeLassoOverlay = overlay
+                    return
+                }
+            }
+            let curBox = CGRect(x: g.bx0, y: g.by0, width: g.bx1 - g.bx0, height: g.by1 - g.by0)
+            if curBox.contains(pagePoint) {
+                sel.mode = .dragging
+                sel.startPoint = CGPoint(x: pagePoint.x - sel.tx, y: pagePoint.y - sel.ty)
+                sel.pivot = CGPoint(x: sel.origBox.midX, y: sel.origBox.midY)
+                activeLasso = sel
+                activeLassoOverlay = overlay
+                refreshMacOverlay(forPageKey: slot.key, on: session)
+                return
+            }
+            commitActiveLassoIfNeeded()
+        }
+        activeLasso = LassoSelection(mode: .drawing, pageKey: slot.key, poly: [pagePoint])
+        activeLassoOverlay = overlay
+        overlay.updateLiveLasso(selection: activeLasso, zoomScale: max(0.5, canvasView.scaleFactor))
+    }
+
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, didDragLassoTo pagePoint: CGPoint, pageIndex: Int) {
+        guard var sel = activeLasso, let overlay = activeLassoOverlay else { return }
+        switch sel.mode {
+        case .drawing:
+            if let last = sel.poly.last, hypot(pagePoint.x - last.x, pagePoint.y - last.y) < 3.0 { return }
+            sel.poly.append(pagePoint)
+        case .dragging:
+            sel.tx = pagePoint.x - sel.startPoint.x
+            sel.ty = pagePoint.y - sel.startPoint.y
+            sel.box = sel.origBox.offsetBy(dx: sel.tx, dy: sel.ty)
+        case .scaling:
+            let dist = max(8.0, hypot(pagePoint.x - sel.pivot.x, pagePoint.y - sel.pivot.y))
+            sel.scale = max(0.2, min(5.0, dist / max(8.0, sel.startDistX)))
+            sel.box = CGRect(
+                x: sel.pivot.x + (sel.origBox.minX - sel.pivot.x) * sel.scale + sel.tx,
+                y: sel.pivot.y + (sel.origBox.minY - sel.pivot.y) * sel.scale + sel.ty,
+                width: sel.origBox.width * sel.scale,
+                height: sel.origBox.height * sel.scale
+            )
+        case .rotating:
+            sel.rotation = atan2(pagePoint.y - sel.pivot.y, pagePoint.x - sel.pivot.x) - sel.startAngle
+        case .none:
+            return
+        }
+        activeLasso = sel
+        overlay.updateLiveLasso(selection: sel, zoomScale: max(0.5, canvasView.scaleFactor))
+    }
+
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, didEndLassoOn pageIndex: Int) {
+        guard let session = activeReaderSession, var sel = activeLasso, let overlay = activeLassoOverlay else { return }
+        if sel.mode == .drawing {
+            let candidates = StudyToolsEngine.visibleStrokes(forPageKey: sel.pageKey, in: session.inkDoc)
+            let found = LassoMath.selectStrokes(in: candidates, polygon: sel.poly)
+            if found.selected.isEmpty {
+                clearLassoSelection()
+                return
+            }
+            sel.mode = .none
+            sel.poly = []
+            sel.strokes = found.selected
+            sel.origBox = found.box
+            sel.box = found.box
+            sel.pivot = CGPoint(x: found.box.midX, y: found.box.midY)
+            activeLasso = sel
+            overlay.updateLiveLasso(selection: sel, zoomScale: max(0.5, canvasView.scaleFactor))
+        } else {
+            sel.mode = .none
+            activeLasso = sel
+            commitActiveLassoIfNeeded()
+        }
+    }
+
+    private func commitActiveLassoIfNeeded() {
+        guard let session = activeReaderSession, let sel = activeLasso, sel.hasTransform else { return }
+        let remIDs = sel.hiddenStrokeIDs
+        let transformed = sel.strokes.map {
+            LassoMath.transformedStroke($0, pivot: sel.pivot, tx: sel.tx, ty: sel.ty, scale: sel.scale, rotation: sel.rotation)
+        }
+        var list = session.inkDoc.pages[sel.pageKey] ?? []
+        list.removeAll { remIDs.contains($0.id) }
+        list.append(contentsOf: transformed)
+        session.inkDoc.pages[sel.pageKey] = list
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        for id in remIDs { session.inkDoc.deleted[id] = nowMs }
+        pushUndo(.strokes(entries: [(pageKey: sel.pageKey, added: transformed, removed: sel.strokes)]), on: session)
+        let newBox = LassoMath.combinedBox(of: transformed)
+        activeLasso = LassoSelection(
+            mode: .none, pageKey: sel.pageKey, poly: [], strokes: transformed,
+            origBox: newBox, box: newBox, tx: 0, ty: 0, scale: 1.0, rotation: 0.0,
+            pivot: CGPoint(x: newBox.midX, y: newBox.midY)
+        )
+        refreshMacOverlay(forPageKey: sel.pageKey, on: session)
+        activeLassoOverlay?.updateLiveLasso(selection: activeLasso, zoomScale: max(0.5, canvasView.scaleFactor))
+        scheduleSave(for: session)
+    }
+
+    private func recolorLassoSelection(hex: String) {
+        guard let session = activeReaderSession, let sel = activeLasso, !sel.strokes.isEmpty else { return }
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let remIDs = sel.hiddenStrokeIDs
+        let recolored = sel.strokes.map { s -> InkStroke in
+            var copy = s
+            copy.id = InkStroke.newID()
+            copy.t = nowMs
+            copy.color = hex
+            return copy
+        }
+        var list = session.inkDoc.pages[sel.pageKey] ?? []
+        list.removeAll { remIDs.contains($0.id) }
+        list.append(contentsOf: recolored)
+        session.inkDoc.pages[sel.pageKey] = list
+        for id in remIDs { session.inkDoc.deleted[id] = nowMs }
+        pushUndo(.strokes(entries: [(pageKey: sel.pageKey, added: recolored, removed: sel.strokes)]), on: session)
+        activeLasso?.strokes = recolored
+        refreshMacOverlay(forPageKey: sel.pageKey, on: session)
+        scheduleSave(for: session)
+    }
+
+    private func copyLassoSelection() {
+        guard let sel = activeLasso, !sel.strokes.isEmpty else { return }
+        let box = sel.box
+        lassoClipboard = LassoClipboard(center: CGPoint(x: box.midX, y: box.midY), width: box.width, height: box.height, strokes: sel.strokes)
+    }
+
+    private func pasteLassoSelection() {
+        guard let session = activeReaderSession, let clip = lassoClipboard, let res = session.virtualResult else { return }
+        let idx = max(0, min(res.slots.count - 1, canvasView.currentPageIndex))
+        let slot = res.slots[idx]
+        let copies = clip.strokes.map { LassoMath.translatedCopy($0, dx: 18, dy: 18) }
+        var list = session.inkDoc.pages[slot.key] ?? []
+        list.append(contentsOf: copies)
+        session.inkDoc.pages[slot.key] = list
+        pushUndo(.strokes(entries: [(pageKey: slot.key, added: copies, removed: [])]), on: session)
+        refreshMacOverlay(forPageKey: slot.key, on: session)
+        scheduleSave(for: session)
+    }
+
+    private func deleteLassoSelection() {
+        guard let session = activeReaderSession, let sel = activeLasso, !sel.strokes.isEmpty else { return }
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let remIDs = sel.hiddenStrokeIDs
+        var list = session.inkDoc.pages[sel.pageKey] ?? []
+        list.removeAll { remIDs.contains($0.id) }
+        if list.isEmpty { session.inkDoc.pages.removeValue(forKey: sel.pageKey) }
+        else { session.inkDoc.pages[sel.pageKey] = list }
+        for id in remIDs { session.inkDoc.deleted[id] = nowMs }
+        pushUndo(.strokes(entries: [(pageKey: sel.pageKey, added: [], removed: sel.strokes)]), on: session)
+        clearLassoSelection()
+        refreshMacOverlay(forPageKey: sel.pageKey, on: session)
+        scheduleSave(for: session)
+    }
+
+    private func clearLassoSelection() {
+        let oldKey = activeLasso?.pageKey
+        activeLassoOverlay?.clearLiveLasso()
+        activeLasso = nil
+        activeLassoOverlay = nil
+        if let session = activeReaderSession, let pk = oldKey {
+            refreshMacOverlay(forPageKey: pk, on: session)
+        }
+    }
+
+    // MARK: Mac Page Overview & Management Sheet (`Cmd+Shift+G`)
+
+    func presentPageOverviewSheet() {
+        guard let session = activeReaderSession, let res = session.virtualResult, let url = session.pdfURL else { return }
+        if let existing = overviewSheet {
+            existing.updateData(slots: res.slots, inkDoc: session.inkDoc)
+            existing.showWindow(nil)
+            existing.window?.makeKeyAndOrderFront(nil)
+            return
+        }
+        let sheet = MacPageOverviewSheet(slots: res.slots, inkDoc: session.inkDoc, pdfURL: url, currentPageIndex: canvasView.currentPageIndex)
+        sheet.onAction = { [weak self] action in
+            self?.handlePageOverviewAction(action)
+        }
+        sheet.onClose = { [weak self] in
+            self?.overviewSheet = nil
+        }
+        overviewSheet = sheet
+        sheet.showWindow(nil)
+        sheet.window?.makeKeyAndOrderFront(nil)
+    }
+
+    private func handlePageOverviewAction(_ action: MacPageOverviewAction) {
+        guard let session = activeReaderSession, let res = session.virtualResult, let url = session.pdfURL else { return }
+        switch action {
+        case .jump(let pageIndex):
+            canvasView.goToPage(at: pageIndex, triggerSettle: true)
+            updatePageIndicatorAndBookmarkUI()
+        case let .insertAfter(pageIndex, template):
+            guard pageIndex >= 0, pageIndex < res.slots.count else { return }
+            let slot = res.slots[pageIndex]
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+            let anchor = slot.pdfN ?? slot.blank?.anchor ?? 0
+            let b = BlankPage(
+                id: InkStroke.newID(),
+                anchor: anchor,
+                parent: slot.key,
+                ord: 0,
+                w: Double(slot.originalWidth),
+                h: Double(slot.size.height),
+                t: nowMs,
+                src: nil,
+                pattern: template.rawValue
+            )
+            session.inkDoc.blanks[b.id] = b
+            session.inkDoc.layoutBlanks()
+            var docCopy = session.inkDoc
+            if let rebuilt = MacVirtualPDFBuilder.build(from: url, inkDoc: &docCopy) {
+                session.inkDoc = docCopy
+                applyVirtualResult(rebuilt, to: session, preservePageIndex: pageIndex + 1)
+                overviewSheet?.updateData(slots: rebuilt.slots, inkDoc: session.inkDoc)
+                scheduleSave(for: session)
+            }
+        case .duplicate(let pageIndex):
+            guard pageIndex >= 0, pageIndex < res.slots.count else { return }
+            let slot = res.slots[pageIndex]
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+            let anchor = slot.pdfN ?? slot.blank?.anchor ?? 0
+            let b = BlankPage(
+                id: InkStroke.newID(),
+                anchor: anchor,
+                parent: slot.key,
+                ord: 0,
+                w: Double(slot.originalWidth),
+                h: Double(slot.size.height),
+                t: nowMs,
+                src: slot.pdfN ?? slot.srcN,
+                pattern: slot.blank?.pattern
+            )
+            session.inkDoc.blanks[b.id] = b
+            session.inkDoc.layoutBlanks()
+            let newKey = InkDocument.blankKey(b.id)
+            if let ss = session.inkDoc.pages[slot.key], !ss.isEmpty {
+                session.inkDoc.pages[newKey] = ss.map { LassoMath.translatedCopy($0, dx: 0, dy: 0) }
+            }
+            var docCopy = session.inkDoc
+            if let rebuilt = MacVirtualPDFBuilder.build(from: url, inkDoc: &docCopy) {
+                session.inkDoc = docCopy
+                applyVirtualResult(rebuilt, to: session, preservePageIndex: pageIndex + 1)
+                overviewSheet?.updateData(slots: rebuilt.slots, inkDoc: session.inkDoc)
+                scheduleSave(for: session)
+            }
+        case .hideOrDelete(let pageIndex):
+            guard pageIndex >= 0, pageIndex < res.slots.count, res.slots.count > 1 else { return }
+            let slot = res.slots[pageIndex]
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+            if let b = slot.blank {
+                session.inkDoc.blanks.removeValue(forKey: b.id)
+                session.inkDoc.deleted[b.id] = nowMs
+                session.inkDoc.layoutBlanks()
+            } else if let pdfN = slot.pdfN {
+                session.inkDoc.removed[String(pdfN)] = PageMark(on: true, t: nowMs)
+            }
+            var docCopy = session.inkDoc
+            if let rebuilt = MacVirtualPDFBuilder.build(from: url, inkDoc: &docCopy) {
+                session.inkDoc = docCopy
+                applyVirtualResult(rebuilt, to: session, preservePageIndex: max(0, min(rebuilt.slots.count - 1, pageIndex)))
+                overviewSheet?.updateData(slots: rebuilt.slots, inkDoc: session.inkDoc)
+                scheduleSave(for: session)
+            }
+        case .restoreAllHidden:
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+            for k in Array(session.inkDoc.removed.keys) {
+                session.inkDoc.removed[k] = PageMark(on: false, t: nowMs)
+            }
+            var docCopy = session.inkDoc
+            if let rebuilt = MacVirtualPDFBuilder.build(from: url, inkDoc: &docCopy) {
+                session.inkDoc = docCopy
+                applyVirtualResult(rebuilt, to: session, preservePageIndex: canvasView.currentPageIndex)
+                overviewSheet?.updateData(slots: rebuilt.slots, inkDoc: session.inkDoc)
+                scheduleSave(for: session)
+            }
+        case .toggleBookmark(let pageIndex):
+            guard pageIndex >= 0, pageIndex < res.slots.count else { return }
+            let slot = res.slots[pageIndex]
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+            let on = !session.inkDoc.isBookmarked(slot.key)
+            session.inkDoc.bookmarks[slot.key] = PageMark(on: on, t: nowMs, title: session.inkDoc.bookmarks[slot.key]?.title, tag: session.inkDoc.bookmarks[slot.key]?.tag)
+            updatePageIndicatorAndBookmarkUI()
+            overviewSheet?.updateData(slots: res.slots, inkDoc: session.inkDoc)
+            scheduleSave(for: session)
+        case .togglePin(let pageIndex):
+            togglePinPage(pageIndex: pageIndex)
+            overviewSheet?.updateData(slots: res.slots, inkDoc: session.inkDoc)
+        case .toggleExtendedMargin(let pageIndex):
+            toggleExtendedMargin(pageIndex: pageIndex)
+            if let updatedRes = session.virtualResult {
+                overviewSheet?.updateData(slots: updatedRes.slots, inkDoc: session.inkDoc)
+            }
         }
     }
 
@@ -3146,6 +4092,12 @@ final class MacWorkspaceWindowController: NSWindowController,
     func setToolMode(_ mode: MacToolMode) {
         if mode != .textBox {
             commitActiveTextBox()
+        }
+        if mode != .lasso {
+            clearLassoSelection()
+        }
+        if mode != .read {
+            selectImage(nil, pageKey: nil, pageIndex: nil)
         }
         canvasView.toolMode = mode
         modeSegment.selectedSegment = mode.rawValue
@@ -3330,6 +4282,7 @@ final class MacWorkspaceWindowController: NSWindowController,
 
     func saveAllDirtySessionsBeforeTerminate() {
         commitActiveTextBox()
+        cancelMacShapeHoldTimer()
         saveWorkItem?.cancel()
         saveWorkItem = nil
         cancelIdleCheckTimer()
@@ -3651,7 +4604,7 @@ final class MacWorkspaceWindowController: NSWindowController,
             item.label = "Undo / Redo"
 
         case .toolMode:
-            modeSegment.segmentCount = 6
+            modeSegment.segmentCount = 7
             modeSegment.trackingMode = .selectOne
             modeSegment.setLabel("Read", forSegment: 0)
             modeSegment.setLabel("Pen", forSegment: 1)
@@ -3659,24 +4612,28 @@ final class MacWorkspaceWindowController: NSWindowController,
             modeSegment.setLabel("Eraser", forSegment: 3)
             modeSegment.setLabel("Text", forSegment: 4)
             modeSegment.setLabel("Tape", forSegment: 5)
+            modeSegment.setLabel("Lasso", forSegment: 6)
             modeSegment.setImage(NSImage(systemSymbolName: "book", accessibilityDescription: "Read"), forSegment: 0)
             modeSegment.setImage(NSImage(systemSymbolName: "pencil.tip", accessibilityDescription: "Pen"), forSegment: 1)
             modeSegment.setImage(NSImage(systemSymbolName: "highlighter", accessibilityDescription: "Highlight"), forSegment: 2)
             modeSegment.setImage(NSImage(systemSymbolName: "eraser", accessibilityDescription: "Eraser"), forSegment: 3)
             modeSegment.setImage(NSImage(systemSymbolName: "textbox", accessibilityDescription: "Text"), forSegment: 4)
             modeSegment.setImage(NSImage(systemSymbolName: "rectangle.fill.on.rectangle.fill", accessibilityDescription: "Study Tape"), forSegment: 5)
+            modeSegment.setImage(NSImage(systemSymbolName: "lasso", accessibilityDescription: "Lasso"), forSegment: 6)
             modeSegment.setToolTip("Read Mode (⌥⌘R)", forSegment: 0)
             modeSegment.setToolTip("Pen Tool (⌥⌘P)", forSegment: 1)
             modeSegment.setToolTip("Highlighter (⌥⌘H)", forSegment: 2)
             modeSegment.setToolTip("Eraser (⌥⌘E)", forSegment: 3)
             modeSegment.setToolTip("Text Box (⌥⌘T)", forSegment: 4)
             modeSegment.setToolTip("Study Tape (6 / ⇧S)", forSegment: 5)
-            modeSegment.setWidth(56, forSegment: 0)
-            modeSegment.setWidth(54, forSegment: 1)
-            modeSegment.setWidth(72, forSegment: 2)
-            modeSegment.setWidth(62, forSegment: 3)
-            modeSegment.setWidth(54, forSegment: 4)
-            modeSegment.setWidth(56, forSegment: 5)
+            modeSegment.setToolTip("Lasso Tool (7 / L)", forSegment: 6)
+            modeSegment.setWidth(52, forSegment: 0)
+            modeSegment.setWidth(50, forSegment: 1)
+            modeSegment.setWidth(68, forSegment: 2)
+            modeSegment.setWidth(58, forSegment: 3)
+            modeSegment.setWidth(50, forSegment: 4)
+            modeSegment.setWidth(52, forSegment: 5)
+            modeSegment.setWidth(56, forSegment: 6)
             modeSegment.selectedSegment = canvasView.toolMode.rawValue
             modeSegment.target = self
             modeSegment.action = #selector(modeSegmentChanged)

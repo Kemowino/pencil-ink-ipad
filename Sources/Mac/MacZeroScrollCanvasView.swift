@@ -9,6 +9,12 @@ protocol MacZeroScrollCanvasDelegate: AnyObject {
     func zeroCanvas(_ view: MacZeroScrollCanvasView, strokesForPageKey key: String) -> [InkStroke]
     func zeroCanvas(_ view: MacZeroScrollCanvasView, textBoxesForPageKey key: String) -> [InkTextBox]
     func zeroCanvas(_ view: MacZeroScrollCanvasView, tapesForPageKey key: String) -> [StudyTapeItem]
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, imagesForPageKey key: String) -> [InkImageItem]
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, linksForPageKey key: String) -> [PageDeepLink]
+    func zeroCanvasPDFURL(_ view: MacZeroScrollCanvasView) -> URL?
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, selectedImageIDForPageKey key: String) -> String?
+    func zeroCanvasIsCroppingImage(_ view: MacZeroScrollCanvasView) -> Bool
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, hiddenStrokeIDsForPageKey key: String) -> Set<String>
     func zeroCanvas(_ view: MacZeroScrollCanvasView, activeHiddenTextBoxIDForPageKey key: String) -> String?
     func zeroCanvas(_ view: MacZeroScrollCanvasView, didHighlightSelection selection: PDFSelection, pageIndex: Int, colorHexOverride: String?)
     func zeroCanvas(_ view: MacZeroScrollCanvasView, didRequestToolMode mode: MacToolMode)
@@ -20,9 +26,18 @@ protocol MacZeroScrollCanvasDelegate: AnyObject {
     func zeroCanvas(_ view: MacZeroScrollCanvasView, didRequestCoverAllTapeAt pageIndex: Int)
     func zeroCanvas(_ view: MacZeroScrollCanvasView, didRequestToggleExtendedMarginAt pageIndex: Int)
     func zeroCanvas(_ view: MacZeroScrollCanvasView, didRequestTogglePinAt pageIndex: Int)
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, didRequestPasteImageAt pagePoint: CGPoint, pageIndex: Int, overlay: MacPageOverlayView)
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, didRequestAddLinkAt pagePoint: CGPoint, pageIndex: Int, overlay: MacPageOverlayView)
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, didRequestPinExcerptAt pagePoint: CGPoint, pageIndex: Int)
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, didBeginImageInteractionAt pagePoint: CGPoint, pageIndex: Int, overlay: MacPageOverlayView) -> Bool
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, didDragImageTo pagePoint: CGPoint, pageIndex: Int)
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, didEndImageDragOn pageIndex: Int)
     func zeroCanvas(_ view: MacZeroScrollCanvasView, didBeginTapeAt pagePoint: CGPoint, pageIndex: Int, overlay: MacPageOverlayView)
     func zeroCanvas(_ view: MacZeroScrollCanvasView, didDragTapeTo pagePoint: CGPoint, pageIndex: Int)
     func zeroCanvas(_ view: MacZeroScrollCanvasView, didEndTapeOn pageIndex: Int)
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, didBeginLassoAt pagePoint: CGPoint, pageIndex: Int, overlay: MacPageOverlayView)
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, didDragLassoTo pagePoint: CGPoint, pageIndex: Int)
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, didEndLassoOn pageIndex: Int)
     func zeroCanvas(_ view: MacZeroScrollCanvasView, didSingleClickInReadModeAt pagePoint: CGPoint, pageIndex: Int, overlay: MacPageOverlayView) -> Bool
     func zeroCanvasDidRequestToggleBookmark(_ view: MacZeroScrollCanvasView)
     func zeroCanvasDidRequestFitToWidth(_ view: MacZeroScrollCanvasView)
@@ -377,6 +392,8 @@ final class MacZeroScrollCanvasView: NSView {
     private var selectionStartPDFPoint: CGPoint = .zero
     private var activeHighlightPageIndex: Int? = nil
     private var activeTapePageIndex: Int? = nil
+    private var activeLassoPageIndex: Int? = nil
+    private var activeImageDragPageIndex: Int? = nil
     private var activePenPageIndex: Int? = nil
     private var activeErasePageIndex: Int? = nil
     private var isTrackingHorizontalTabSwipe: Bool = false
@@ -1055,11 +1072,37 @@ final class MacZeroScrollCanvasView: NSView {
         reconcileVisiblePages(tier: .draft, allowVelocitySkip: true, forceOverlayCheck: true)
     }
 
-    func refreshOverlay(forPageKey key: String, strokes: [InkStroke], textBoxes: [InkTextBox], tapes: [StudyTapeItem] = [], hiddenTextBoxID: String? = nil, dirtyPageRect: CGRect? = nil) {
+    func refreshOverlay(
+        forPageKey key: String,
+        strokes: [InkStroke],
+        textBoxes: [InkTextBox],
+        tapes: [StudyTapeItem] = [],
+        images: [InkImageItem] = [],
+        links: [PageDeepLink] = [],
+        selectedImageID: String? = nil,
+        isCroppingImage: Bool = false,
+        hiddenStrokeIDs: Set<String> = [],
+        hiddenTextBoxID: String? = nil,
+        dirtyPageRect: CGRect? = nil
+    ) {
         guard let idx = slots.firstIndex(where: { $0.key == key }) else { return }
+        let pdfURL = canvasDelegate?.zeroCanvasPDFURL(self)
         if let ov = activeOverlays[idx] {
-            ov.setContent(strokes: strokes, textBoxes: textBoxes, tapes: tapes, hiddenTextBoxID: hiddenTextBoxID, dirtyPageRect: dirtyPageRect)
-        } else if (!strokes.isEmpty || !textBoxes.isEmpty || !tapes.isEmpty), idx >= lastVisibleLo && idx <= lastVisibleHi {
+            ov.setContent(
+                strokes: strokes,
+                textBoxes: textBoxes,
+                tapes: tapes,
+                images: images,
+                links: links,
+                pdfURL: pdfURL,
+                selectedImageID: selectedImageID,
+                isCroppingImage: isCroppingImage,
+                hiddenStrokeIDs: hiddenStrokeIDs,
+                hiddenTextBoxID: hiddenTextBoxID,
+                dirtyPageRect: dirtyPageRect
+            )
+        } else if (!strokes.isEmpty || !textBoxes.isEmpty || !tapes.isEmpty || !images.isEmpty || !links.isEmpty),
+                  idx >= lastVisibleLo && idx <= lastVisibleHi {
             mountOverlayIfNeeded(for: idx)
         }
     }
@@ -1757,6 +1800,9 @@ final class MacZeroScrollCanvasView: NSView {
                 case "6":
                     canvasDelegate?.zeroCanvas(self, didRequestToolMode: .studyTape)
                     return
+                case "7", "l":
+                    canvasDelegate?.zeroCanvas(self, didRequestToolMode: .lasso)
+                    return
                 case "[":
                     canvasDelegate?.zeroCanvas(self, didRequestStepToolSize: -1)
                     return
@@ -2105,8 +2151,14 @@ final class MacZeroScrollCanvasView: NSView {
         let strokes = hasAnn ? (canvasDelegate?.zeroCanvas(self, strokesForPageKey: slot.key) ?? []) : []
         let texts = hasAnn ? (canvasDelegate?.zeroCanvas(self, textBoxesForPageKey: slot.key) ?? []) : []
         let tapes = hasAnn ? (canvasDelegate?.zeroCanvas(self, tapesForPageKey: slot.key) ?? []) : []
+        let images = hasAnn ? (canvasDelegate?.zeroCanvas(self, imagesForPageKey: slot.key) ?? []) : []
+        let links = hasAnn ? (canvasDelegate?.zeroCanvas(self, linksForPageKey: slot.key) ?? []) : []
+        let pdfURL = canvasDelegate?.zeroCanvasPDFURL(self)
+        let selImgID = canvasDelegate?.zeroCanvas(self, selectedImageIDForPageKey: slot.key)
+        let isCropping = canvasDelegate?.zeroCanvasIsCroppingImage(self) ?? false
+        let hiddenStrokes = canvasDelegate?.zeroCanvas(self, hiddenStrokeIDsForPageKey: slot.key) ?? []
         let hiddenID = canvasDelegate?.zeroCanvas(self, activeHiddenTextBoxIDForPageKey: slot.key)
-        let needsOverlay = (toolMode != .read) || !strokes.isEmpty || !texts.isEmpty || !tapes.isEmpty || (hiddenID != nil)
+        let needsOverlay = (toolMode != .read) || !strokes.isEmpty || !texts.isEmpty || !tapes.isEmpty || !images.isEmpty || !links.isEmpty || (hiddenID != nil)
 
         if !needsOverlay {
             if let existing = activeOverlays.removeValue(forKey: idx) {
@@ -2136,11 +2188,33 @@ final class MacZeroScrollCanvasView: NSView {
         let viewFrame = CGRect(x: f.minX - overlayFramesOriginX, y: f.minY - overlayFramesOriginY, width: f.width, height: f.height)
         if let existing = activeOverlays[idx] {
             if existing.frame != viewFrame { existing.frame = viewFrame }
-            existing.setContent(strokes: strokes, textBoxes: texts, tapes: tapes, hiddenTextBoxID: hiddenID)
+            existing.setContent(
+                strokes: strokes,
+                textBoxes: texts,
+                tapes: tapes,
+                images: images,
+                links: links,
+                pdfURL: pdfURL,
+                selectedImageID: selImgID,
+                isCroppingImage: isCropping,
+                hiddenStrokeIDs: hiddenStrokes,
+                hiddenTextBoxID: hiddenID
+            )
         } else {
             let ov = MacPageOverlayView(slot: slot)
             ov.frame = viewFrame
-            ov.setContent(strokes: strokes, textBoxes: texts, tapes: tapes, hiddenTextBoxID: hiddenID)
+            ov.setContent(
+                strokes: strokes,
+                textBoxes: texts,
+                tapes: tapes,
+                images: images,
+                links: links,
+                pdfURL: pdfURL,
+                selectedImageID: selImgID,
+                isCroppingImage: isCropping,
+                hiddenStrokeIDs: hiddenStrokes,
+                hiddenTextBoxID: hiddenID
+            )
             overlayHostView.addSubview(ov)
             activeOverlays[idx] = ov
         }
@@ -2356,6 +2430,15 @@ final class MacZeroScrollCanvasView: NSView {
             let note = NSMenuItem(title: "Add Note Here", action: #selector(contextAddNoteHere), keyEquivalent: "")
             note.target = self
             m.addItem(note)
+            let pasteImg = NSMenuItem(title: "Paste Image Here", action: #selector(contextPasteImageHere), keyEquivalent: "")
+            pasteImg.target = self
+            m.addItem(pasteImg)
+            let addLink = NSMenuItem(title: "Add Link to Page…", action: #selector(contextAddLinkHere), keyEquivalent: "")
+            addLink.target = self
+            m.addItem(addLink)
+            let pinEx = NSMenuItem(title: "Pin Page Excerpt", action: #selector(contextPinExcerptHere), keyEquivalent: "")
+            pinEx.target = self
+            m.addItem(pinEx)
             let namePage = NSMenuItem(title: "Name / Tag Page…", action: #selector(contextNamePage), keyEquivalent: "")
             namePage.target = self
             m.addItem(namePage)
@@ -2441,6 +2524,25 @@ final class MacZeroScrollCanvasView: NSView {
     @objc private func contextTogglePin() {
         guard let idx = lastContextHitPageIndex, idx >= 0, idx < slots.count else { return }
         canvasDelegate?.zeroCanvas(self, didRequestTogglePinAt: idx)
+    }
+
+    @objc private func contextPasteImageHere() {
+        guard let idx = lastContextHitPageIndex, idx >= 0, idx < slots.count else { return }
+        mountOverlayIfNeeded(for: idx)
+        guard let ov = activeOverlays[idx] else { return }
+        canvasDelegate?.zeroCanvas(self, didRequestPasteImageAt: lastContextHitPoint, pageIndex: idx, overlay: ov)
+    }
+
+    @objc private func contextAddLinkHere() {
+        guard let idx = lastContextHitPageIndex, idx >= 0, idx < slots.count else { return }
+        mountOverlayIfNeeded(for: idx)
+        guard let ov = activeOverlays[idx] else { return }
+        canvasDelegate?.zeroCanvas(self, didRequestAddLinkAt: lastContextHitPoint, pageIndex: idx, overlay: ov)
+    }
+
+    @objc private func contextPinExcerptHere() {
+        guard let idx = lastContextHitPageIndex, idx >= 0, idx < slots.count else { return }
+        canvasDelegate?.zeroCanvas(self, didRequestPinExcerptAt: lastContextHitPoint, pageIndex: idx)
     }
 
     @objc private func contextToggleBookmark() {
@@ -2530,10 +2632,16 @@ final class MacZeroScrollCanvasView: NSView {
             }
             if event.clickCount == 1 {
                 mountOverlayIfNeeded(for: hit.index)
-                if let ov = activeOverlays[hit.index],
-                   canvasDelegate?.zeroCanvas(self, didSingleClickInReadModeAt: hit.topLeftPt, pageIndex: hit.index, overlay: ov) == true {
-                    clearSelection()
-                    return
+                if let ov = activeOverlays[hit.index] {
+                    if canvasDelegate?.zeroCanvas(self, didBeginImageInteractionAt: hit.topLeftPt, pageIndex: hit.index, overlay: ov) == true {
+                        activeImageDragPageIndex = hit.index
+                        clearSelection()
+                        return
+                    }
+                    if canvasDelegate?.zeroCanvas(self, didSingleClickInReadModeAt: hit.topLeftPt, pageIndex: hit.index, overlay: ov) == true {
+                        clearSelection()
+                        return
+                    }
                 }
             }
             clearSelection()
@@ -2570,6 +2678,12 @@ final class MacZeroScrollCanvasView: NSView {
             guard let ov = activeOverlays[hit.index] else { return }
             activeTapePageIndex = hit.index
             canvasDelegate?.zeroCanvas(self, didBeginTapeAt: hit.topLeftPt, pageIndex: hit.index, overlay: ov)
+
+        case .lasso:
+            mountOverlayIfNeeded(for: hit.index)
+            guard let ov = activeOverlays[hit.index] else { return }
+            activeLassoPageIndex = hit.index
+            canvasDelegate?.zeroCanvas(self, didBeginLassoAt: hit.topLeftPt, pageIndex: hit.index, overlay: ov)
         }
     }
 
@@ -2642,6 +2756,28 @@ final class MacZeroScrollCanvasView: NSView {
             return
         }
 
+        if toolMode == .lasso, let idx = activeLassoPageIndex, idx < pageFrames.count {
+            let viewPt = convert(event.locationInWindow, from: nil)
+            let worldPt = CGPoint(x: viewPt.x + scrollX, y: viewPt.y + scrollY)
+            let f = pageFrames[idx]
+            let slot = slots[idx]
+            let lx = max(0, min(slot.size.width, (worldPt.x - f.minX) * (slot.size.width / max(1.0, f.width))))
+            let ly = max(0, min(slot.size.height, (worldPt.y - f.minY) * (slot.size.height / max(1.0, f.height))))
+            canvasDelegate?.zeroCanvas(self, didDragLassoTo: CGPoint(x: lx, y: ly), pageIndex: idx)
+            return
+        }
+
+        if toolMode == .read, let idx = activeImageDragPageIndex, idx < pageFrames.count {
+            let viewPt = convert(event.locationInWindow, from: nil)
+            let worldPt = CGPoint(x: viewPt.x + scrollX, y: viewPt.y + scrollY)
+            let f = pageFrames[idx]
+            let slot = slots[idx]
+            let lx = max(0, min(slot.size.width, (worldPt.x - f.minX) * (slot.size.width / max(1.0, f.width))))
+            let ly = max(0, min(slot.size.height, (worldPt.y - f.minY) * (slot.size.height / max(1.0, f.height))))
+            canvasDelegate?.zeroCanvas(self, didDragImageTo: CGPoint(x: lx, y: ly), pageIndex: idx)
+            return
+        }
+
         if toolMode == .read, let idx = draggingSelectionPageIndex, idx < pageFrames.count,
            let page = pdfDocument?.page(at: idx) {
             let viewPt = convert(event.locationInWindow, from: nil)
@@ -2697,6 +2833,16 @@ final class MacZeroScrollCanvasView: NSView {
         if toolMode == .studyTape, let idx = activeTapePageIndex {
             activeTapePageIndex = nil
             canvasDelegate?.zeroCanvas(self, didEndTapeOn: idx)
+            return
+        }
+        if toolMode == .lasso, let idx = activeLassoPageIndex {
+            activeLassoPageIndex = nil
+            canvasDelegate?.zeroCanvas(self, didEndLassoOn: idx)
+            return
+        }
+        if toolMode == .read, let idx = activeImageDragPageIndex {
+            activeImageDragPageIndex = nil
+            canvasDelegate?.zeroCanvas(self, didEndImageDragOn: idx)
             return
         }
         if toolMode == .read, let idx = draggingSelectionPageIndex {
@@ -2783,7 +2929,7 @@ final class MacZeroScrollCanvasView: NSView {
         switch toolMode {
         case .read:
             break
-        case .pen, .highlighter, .eraser, .studyTape:
+        case .pen, .highlighter, .eraser, .studyTape, .lasso:
             addCursorRect(bounds, cursor: .crosshair)
         case .textBox:
             addCursorRect(bounds, cursor: .iBeam)
