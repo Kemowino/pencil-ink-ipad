@@ -44,7 +44,7 @@ Native PDF reader, annotator, Hobonichi planner, and Obsidian-compatible `.ink.j
 
 ## Build & Test on GitHub
 
-`.github/workflows/build-ipa.yml` runs on `macos-latest` (`timeout-minutes: 35`) on `push` to `main`/`master`, `pull_request` to `main`/`master`/`release/v6.0.0`, or manual `workflow_dispatch`:
+`.github/workflows/build-ipa.yml` runs on `macos-26-intel` (`timeout-minutes: 35`, with PR-safe concurrency cancelling stale non-`main` runs) on `push` to `main`/`master`, `pull_request` to `main`/`master`/`release/v6.0.0`, or manual `workflow_dispatch`:
 
 1. Installs `xcodegen`, removes 4 obsolete Mac source files if present, and runs `xcodegen generate`.
 2. Builds unsigned Release **iOS/iPadOS** `.app` (`xcodebuild -scheme PencilInkNative -configuration Release -sdk iphoneos -destination 'generic/platform=iOS'`) and packages `PencilInkNative.ipa`.

@@ -10,9 +10,13 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/master' }}
+
 jobs:
   build-release:
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     timeout-minutes: 35
     steps:
       - name: Checkout repository
