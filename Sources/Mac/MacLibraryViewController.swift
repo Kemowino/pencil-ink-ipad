@@ -1063,6 +1063,7 @@ final class MacLibraryViewController: NSViewController,
     let vault: VaultManager
     let syncManager: DriveSyncManager
     var onOpenPDF: ((PDFItem) -> Void)?
+    var onOpenInSplitView: ((PDFItem) -> Void)?
     var onOpenSyncSettings: (() -> Void)?
     var onWillDeletePaths: (([String]) -> Void)?
     var onWillRelocatePath: ((String) -> Void)?
@@ -2198,6 +2199,7 @@ final class MacLibraryViewController: NSViewController,
         activeContextItem = item
         let m = NSMenu()
         m.addItem(withTitle: "Open in Tab", action: #selector(ctxOpenPDF), keyEquivalent: "")
+        m.addItem(withTitle: "Open in Split View", action: #selector(ctxOpenInSplitView), keyEquivalent: "")
         m.addItem(withTitle: vault.isFavorite(item.relativePath) ? "Remove Favorite" : "Add to Favorites", action: #selector(ctxToggleFavorite), keyEquivalent: "")
         m.addItem(withTitle: "Cycle Cover Color", action: #selector(ctxCycleColor), keyEquivalent: "")
         m.addItem(withTitle: "Show in Finder", action: #selector(ctxRevealInFinder), keyEquivalent: "")
@@ -2224,6 +2226,7 @@ final class MacLibraryViewController: NSViewController,
     private func makeTableContextMenu() -> NSMenu {
         let m = NSMenu()
         m.addItem(withTitle: "Open in Tab", action: #selector(ctxOpenPDF), keyEquivalent: "")
+        m.addItem(withTitle: "Open in Split View", action: #selector(ctxOpenInSplitView), keyEquivalent: "")
         m.addItem(withTitle: "Toggle Favorite", action: #selector(ctxToggleFavorite), keyEquivalent: "")
         m.addItem(withTitle: "Cycle Cover Color", action: #selector(ctxCycleColor), keyEquivalent: "")
         m.addItem(withTitle: "Show in Finder", action: #selector(ctxRevealInFinder), keyEquivalent: "")
@@ -2278,6 +2281,12 @@ final class MacLibraryViewController: NSViewController,
     @objc private func ctxOpenPDF() {
         guard let item = resolveContextItem() else { return }
         openPDFItem(item)
+    }
+
+    @objc private func ctxOpenInSplitView() {
+        guard let item = resolveContextItem() else { return }
+        vault.recordRecentlyOpened(item.relativePath)
+        onOpenInSplitView?(item)
     }
 
     @objc private func ctxToggleFavorite() {

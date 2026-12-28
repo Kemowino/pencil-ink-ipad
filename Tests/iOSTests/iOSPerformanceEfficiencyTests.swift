@@ -166,4 +166,68 @@ final class iOSPerformanceEfficiencyTests: XCTestCase {
         XCTAssertGreaterThan(m.fps, 60.0)
         XCTAssertEqual(m.hitches, 0)
     }
+
+    @MainActor
+    func testTabManagerSplitViewLifecycle() {
+        let mgr = TabManager()
+        let tmp = FileManager.default.temporaryDirectory
+        let urlA = tmp.appendingPathComponent("split-test-a-\(UUID().uuidString).pdf")
+        let urlB = tmp.appendingPathComponent("split-test-b-\(UUID().uuidString).pdf")
+        let urlC = tmp.appendingPathComponent("split-test-c-\(UUID().uuidString).pdf")
+
+        mgr.openDocument(url: urlA, relativePath: "A.pdf", title: "A")
+        let idA = mgr.activeTabID!
+        XCTAssertFalse(mgr.isSplitViewOpen)
+
+        // Never allow splitSecondaryTabID == activeTabID
+        mgr.openInSplitView(tabID: idA)
+        XCTAssertNil(mgr.splitSecondaryTabID)
+
+        // Open B in Split View alongside A
+        mgr.openDocumentInSplitView(url: urlB, relativePath: "B.pdf", title: "B")
+        let idB = mgr.splitSecondaryTabID!
+        XCTAssertNotEqual(idA, idB)
+        XCTAssertTrue(mgr.isSplitViewOpen)
+
+        // Ratio clamp + reset
+        mgr.setSplitRatio(0.90)
+        XCTAssertEqual(mgr.splitRatio, 0.72, accuracy: 0.001)
+        mgr.resetSplitRatio()
+        XCTAssertEqual(mgr.splitRatio, 0.50, accuracy: 0.001)
+
+        // Swap panes
+        mgr.swapSplitPanes()
+        XCTAssertEqual(mgr.activeTabID, idB)
+        XCTAssertEqual(mgr.splitSecondaryTabID, idA)
+
+        // Going to Library keeps both tabs intact while hiding activeTabID
+        mgr.showLibrary()
+        XCTAssertNil(mgr.activeTabID)
+        XCTAssertEqual(mgr.tabs.count, 2)
+
+        // Returning to primary restores split cleanly
+        mgr.selectTab(idB)
+        XCTAssertTrue(mgr.isSplitViewOpen)
+
+        // Selecting the secondary tab swaps cleanly
+        mgr.selectTab(idA)
+        XCTAssertEqual(mgr.activeTabID, idA)
+        XCTAssertEqual(mgr.splitSecondaryTabID, idB)
+
+        // Closing secondary keeps primary active and exits split cleanly
+        mgr.closeTab(idB)
+        XCTAssertFalse(mgr.isSplitViewOpen)
+        XCTAssertEqual(mgr.activeTabID, idA)
+
+        // Re-open C in split, then closing primary promotes C cleanly
+        mgr.openDocumentInSplitView(url: urlC, relativePath: "C.pdf", title: "C")
+        let idC = mgr.splitSecondaryTabID!
+        mgr.closeTab(idA)
+        XCTAssertFalse(mgr.isSplitViewOpen)
+        XCTAssertEqual(mgr.activeTabID, idC)
+
+        mgr.closeAllTabs()
+        XCTAssertNil(mgr.activeTabID)
+        XCTAssertNil(mgr.splitSecondaryTabID)
+    }
 }

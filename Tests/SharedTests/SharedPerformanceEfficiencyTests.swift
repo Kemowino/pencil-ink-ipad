@@ -936,4 +936,33 @@ final class SharedPerformanceEfficiencyTests: XCTestCase {
         XCTAssertTrue(macActs.contains(where: { $0.target == .jumpBack }))
         XCTAssertTrue(macActs.contains(where: { $0.target == .openPageOverview }))
     }
+
+    func testSplitViewMathAndCommandPalette() {
+        XCTAssertEqual(SplitViewMath.clampRatio(0.05), 0.28, accuracy: 0.0001)
+        XCTAssertEqual(SplitViewMath.clampRatio(0.95), 0.72, accuracy: 0.0001)
+        XCTAssertEqual(SplitViewMath.clampRatio(0.50), 0.50, accuracy: 0.0001)
+        XCTAssertEqual(SplitViewMath.clampRatio(.nan), 0.50, accuracy: 0.0001)
+        XCTAssertEqual(SplitViewMath.ratioForDividerX(300, totalWidth: 1000), 0.30, accuracy: 0.0001)
+        XCTAssertEqual(SplitViewMath.ratioForDividerX(100, totalWidth: 1000), 0.28, accuracy: 0.0001)
+        XCTAssertEqual(SplitViewMath.resetRatio(), 0.50, accuracy: 0.0001)
+
+        var state = SplitViewState()
+        XCTAssertFalse(state.isOpen)
+        XCTAssertEqual(state.ratio, 0.50, accuracy: 0.0001)
+        state.open(secondaryID: "tab-b", isSameBook: false)
+        XCTAssertTrue(state.isOpen)
+        XCTAssertFalse(state.isSameBook)
+        state.setRatio(0.10)
+        XCTAssertEqual(state.ratio, 0.28, accuracy: 0.0001)
+        state.resetRatio()
+        XCTAssertEqual(state.ratio, 0.50, accuracy: 0.0001)
+        state.close()
+        XCTAssertFalse(state.isOpen)
+        XCTAssertNil(state.secondaryID)
+
+        let acts = CommandPaletteEngine.defaultActions(hasOpenDocument: true, isPadPlatform: false)
+        XCTAssertTrue(acts.contains(where: { $0.target == .toggleSplitView }))
+        XCTAssertTrue(acts.contains(where: { $0.target == .swapSplitPanes }))
+        XCTAssertTrue(acts.contains(where: { $0.target == .closeSplitView }))
+    }
 }

@@ -11,6 +11,7 @@ private extension NSToolbarItem.Identifier {
     static let pageIndicator = NSToolbarItem.Identifier("pencilink.v4.pageIndicator")
     static let zoomControls = NSToolbarItem.Identifier("pencilink.v4.zoomControls")
     static let paperMode = NSToolbarItem.Identifier("pencilink.v5.paperMode")
+    static let splitView = NSToolbarItem.Identifier("pencilink.v6.splitView")
     static let syncStatus = NSToolbarItem.Identifier("pencilink.v4.syncStatus")
     static let diagnostics = NSToolbarItem.Identifier("pencilink.v4.diagnostics")
 }
@@ -327,6 +328,20 @@ final class MacWorkspaceWindowController: NSWindowController,
     private var shapeHoldTimer: DispatchSourceTimer? = nil
     private var shapeHoldAnchorPt: CGPoint = .zero
     private var snappedShape: DetectedShape? = nil
+    // Lazy In-App Split View (strictly nil / 0 MB VRAM / 0% CPU when closed!)
+    private var splitState = SplitViewState()
+    private var primaryTrailingConstraint: NSLayoutConstraint?
+    private var secondaryLeadingConstraint: NSLayoutConstraint?
+    private let splitDividerView = MacSplitDividerView()
+    private let secondaryPaneContainer = NSView()
+    private let secondaryHeaderView = MacSplitPaneHeaderView()
+    private var secondaryCanvasView: MacZeroScrollCanvasView? = nil
+    private var secondarySession: MacTabSession? = nil
+    private var secondaryOwnsSession: Bool = false
+    private var secondaryDelegateProxy: MacSecondarySplitCanvasDelegateProxy? = nil
+    private let splitToggleButton = NSButton()
+    var isSplitViewOpenForTesting: Bool { secondaryCanvasView != nil }
+    var splitRatioForTesting: Double { splitState.ratio }
     private let optionsBar = MacToolOptionsBar()
     private var optionsBarHeightConstraint: NSLayoutConstraint?
     private var isTabStripAutoHidden: Bool = false
@@ -583,6 +598,33 @@ final class MacWorkspaceWindowController: NSWindowController,
         canvasView.topChromeInset = 38
         canvasView.canvasDelegate = self
         canvasHostView.addSubview(canvasView)
+
+        // Lazy secondary Split View container + opaque draggable 1px divider (hidden when closed)
+        splitDividerView.translatesAutoresizingMaskIntoConstraints = false
+        splitDividerView.isHidden = true
+        splitDividerView.onDragRatio = { [weak self] ratio in
+            self?.applySplitRatio(ratio)
+        }
+        splitDividerView.onDoubleClick = { [weak self] in
+            self?.applySplitRatio(SplitViewMath.resetRatio())
+        }
+        canvasHostView.addSubview(splitDividerView)
+
+        secondaryPaneContainer.translatesAutoresizingMaskIntoConstraints = false
+        secondaryPaneContainer.wantsLayer = true
+        secondaryPaneContainer.layer?.backgroundColor = DesignTokens.nsCanvasBackdrop.cgColor
+        secondaryPaneContainer.isHidden = true
+        secondaryHeaderView.onRequestSwitchMenu = { [weak self] anchor in
+            self?.presentSplitSwitchMenu(relativeTo: anchor)
+        }
+        secondaryHeaderView.onSwap = { [weak self] in
+            self?.swapSplitPanesAction()
+        }
+        secondaryHeaderView.onClose = { [weak self] in
+            self?.closeSplitView()
+        }
+        secondaryPaneContainer.addSubview(secondaryHeaderView)
+        canvasHostView.addSubview(secondaryPaneContainer)
         // Ensure ribbon, pinned bar & optionsBar render above canvasView (below the 38pt tab strip)
         canvasHostView.addSubview(hobonichiRibbonBar)
         canvasHostView.addSubview(pinnedPagesBar)
@@ -647,21 +689,39 @@ final class MacWorkspaceWindowController: NSWindowController,
         pinnedPagesHeightConstraint = pinH
         let barH = optionsBar.heightAnchor.constraint(equalToConstant: 0)
         optionsBarHeightConstraint = barH
+        let pTrail = canvasView.trailingAnchor.constraint(equalTo: canvasHostView.trailingAnchor)
+        primaryTrailingConstraint = pTrail
+        let sLead = splitDividerView.leadingAnchor.constraint(equalTo: canvasView.trailingAnchor)
+        secondaryLeadingConstraint = sLead
 
         NSLayoutConstraint.activate([
             canvasView.topAnchor.constraint(equalTo: canvasHostView.topAnchor),
             canvasView.leadingAnchor.constraint(equalTo: canvasHostView.leadingAnchor),
-            canvasView.trailingAnchor.constraint(equalTo: canvasHostView.trailingAnchor),
+            pTrail,
             canvasView.bottomAnchor.constraint(equalTo: canvasHostView.bottomAnchor),
+
+            sLead,
+            splitDividerView.topAnchor.constraint(equalTo: canvasHostView.topAnchor, constant: 38),
+            splitDividerView.bottomAnchor.constraint(equalTo: canvasHostView.bottomAnchor),
+            splitDividerView.widthAnchor.constraint(equalToConstant: 6),
+
+            secondaryPaneContainer.topAnchor.constraint(equalTo: canvasHostView.topAnchor, constant: 38),
+            secondaryPaneContainer.leadingAnchor.constraint(equalTo: splitDividerView.trailingAnchor),
+            secondaryPaneContainer.trailingAnchor.constraint(equalTo: canvasHostView.trailingAnchor),
+            secondaryPaneContainer.bottomAnchor.constraint(equalTo: canvasHostView.bottomAnchor),
+
+            secondaryHeaderView.topAnchor.constraint(equalTo: secondaryPaneContainer.topAnchor),
+            secondaryHeaderView.leadingAnchor.constraint(equalTo: secondaryPaneContainer.leadingAnchor),
+            secondaryHeaderView.trailingAnchor.constraint(equalTo: secondaryPaneContainer.trailingAnchor),
 
             hobonichiRibbonBar.topAnchor.constraint(equalTo: canvasHostView.topAnchor, constant: 38),
             hobonichiRibbonBar.leadingAnchor.constraint(equalTo: canvasHostView.leadingAnchor),
-            hobonichiRibbonBar.trailingAnchor.constraint(equalTo: canvasHostView.trailingAnchor),
+            hobonichiRibbonBar.trailingAnchor.constraint(equalTo: canvasView.trailingAnchor),
             ribbonH,
 
             pinnedPagesBar.topAnchor.constraint(equalTo: hobonichiRibbonBar.bottomAnchor),
             pinnedPagesBar.leadingAnchor.constraint(equalTo: canvasHostView.leadingAnchor),
-            pinnedPagesBar.trailingAnchor.constraint(equalTo: canvasHostView.trailingAnchor),
+            pinnedPagesBar.trailingAnchor.constraint(equalTo: canvasView.trailingAnchor),
             pinH,
 
             pinnedPagesStack.leadingAnchor.constraint(equalTo: pinnedPagesBar.leadingAnchor, constant: 12),
@@ -670,7 +730,7 @@ final class MacWorkspaceWindowController: NSWindowController,
 
             optionsBar.topAnchor.constraint(equalTo: pinnedPagesBar.bottomAnchor),
             optionsBar.leadingAnchor.constraint(equalTo: canvasHostView.leadingAnchor),
-            optionsBar.trailingAnchor.constraint(equalTo: canvasHostView.trailingAnchor),
+            optionsBar.trailingAnchor.constraint(equalTo: canvasView.trailingAnchor),
             barH,
 
             jumpBackBtn.topAnchor.constraint(equalTo: optionsBar.bottomAnchor, constant: 10),
@@ -693,6 +753,15 @@ final class MacWorkspaceWindowController: NSWindowController,
     private func wireLibraryCallbacks() {
         libraryVC.onOpenPDF = { [weak self] item in
             self?.openPDFTab(at: item.url, relativePath: item.relativePath)
+        }
+        libraryVC.onOpenInSplitView = { [weak self] item in
+            guard let self else { return }
+            if let existingPrimary = self.tabs.first(where: { !$0.isLibrary }) {
+                self.switchToTab(id: existingPrimary.id)
+                self.openInSplitView(url: item.url, relativePath: item.relativePath, title: item.name)
+            } else {
+                self.openPDFTab(at: item.url, relativePath: item.relativePath)
+            }
         }
         libraryVC.onOpenSyncSettings = { [weak self] in
             self?.onRequestOpenSyncSettings?()
@@ -921,6 +990,9 @@ final class MacWorkspaceWindowController: NSWindowController,
         guard id != "library", let idx = tabs.firstIndex(where: { $0.id == id }) else { return }
         let closing = tabs[idx]
         let wasActive = (closing.id == activeTabID)
+        if secondarySession?.id == closing.id {
+            closeSplitView()
+        }
 
         if discardChanges {
             saveWorkItem?.cancel()
@@ -986,6 +1058,9 @@ final class MacWorkspaceWindowController: NSWindowController,
         if session.id == activeTabID {
             commitActiveTextBox()
         }
+        if secondarySession?.id == session.id || secondarySession?.relativePath.lowercased() == low {
+            closeSplitView()
+        }
         saveWorkItem?.cancel()
         saveWorkItem = nil
         syncManager.cancelScheduledSync(for: session.relativePath)
@@ -1032,6 +1107,7 @@ final class MacWorkspaceWindowController: NSWindowController,
         }
 
         if target.isLibrary {
+            closeSplitView()
             libraryVC.setTabActive(true)
             let libView = libraryVC.view
             libView.translatesAutoresizingMaskIntoConstraints = false
@@ -2701,6 +2777,12 @@ final class MacWorkspaceWindowController: NSWindowController,
             _ = jumpBackIfPossible()
         case .openPageOverview:
             presentPageOverviewSheet()
+        case .toggleSplitView:
+            toggleSplitViewAction()
+        case .swapSplitPanes:
+            swapSplitPanesAction()
+        case .closeSplitView:
+            closeSplitView()
         }
     }
 
@@ -4283,6 +4365,7 @@ final class MacWorkspaceWindowController: NSWindowController,
     func saveAllDirtySessionsBeforeTerminate() {
         commitActiveTextBox()
         cancelMacShapeHoldTimer()
+        closeSplitView()
         saveWorkItem?.cancel()
         saveWorkItem = nil
         cancelIdleCheckTimer()
@@ -4569,11 +4652,11 @@ final class MacWorkspaceWindowController: NSWindowController,
     // MARK: - NSToolbarDelegate
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.sidebarToggle, .undoRedo, .bookmark, .flexibleSpace, .toolMode, .flexibleSpace, .pageIndicator, .zoomControls, .paperMode, .syncStatus, .diagnostics]
+        [.sidebarToggle, .undoRedo, .bookmark, .flexibleSpace, .toolMode, .flexibleSpace, .pageIndicator, .zoomControls, .paperMode, .splitView, .syncStatus, .diagnostics]
     }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.sidebarToggle, .undoRedo, .bookmark, .flexibleSpace, .toolMode, .flexibleSpace, .pageIndicator, .zoomControls, .paperMode, .syncStatus, .diagnostics]
+        [.sidebarToggle, .undoRedo, .bookmark, .flexibleSpace, .toolMode, .flexibleSpace, .pageIndicator, .zoomControls, .paperMode, .splitView, .syncStatus, .diagnostics]
     }
 
     func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier, willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
@@ -4678,6 +4761,15 @@ final class MacWorkspaceWindowController: NSWindowController,
             item.view = pageField
             item.label = "Page"
 
+        case .splitView:
+            splitToggleButton.bezelStyle = .texturedRounded
+            splitToggleButton.image = NSImage(systemSymbolName: "rectangle.split.2x1", accessibilityDescription: "Split View")
+            splitToggleButton.toolTip = "Toggle In-App Split View (⌘\\)"
+            splitToggleButton.target = self
+            splitToggleButton.action = #selector(toggleSplitViewAction)
+            item.view = splitToggleButton
+            item.label = "Split"
+
         case .syncStatus:
             syncButton.bezelStyle = .texturedRounded
             syncButton.image = Self.iconSyncOff
@@ -4699,5 +4791,318 @@ final class MacWorkspaceWindowController: NSWindowController,
             return nil
         }
         return item
+    }
+
+    // MARK: - Milestone 3C: Lazy In-App Split View (0 MB VRAM / 0% CPU when closed)
+
+    func windowDidResize(_ notification: Notification) {
+        if secondaryCanvasView != nil {
+            applySplitRatio(splitState.ratio)
+        }
+    }
+
+    @objc func toggleSplitViewAction() {
+        if secondaryCanvasView != nil {
+            closeSplitView()
+            return
+        }
+        guard let primary = activeReaderSession else { return }
+        if let other = tabs.first(where: { !$0.isLibrary && $0.id != primary.id }) {
+            openSplitView(withSession: other, sameBook: false, ownsSession: false)
+        } else {
+            openSplitView(withSession: primary, sameBook: true, ownsSession: false)
+        }
+    }
+
+    func openInSplitView(url: URL, relativePath: String, title: String) {
+        if let existing = tabs.first(where: { !$0.isLibrary && $0.pdfURL?.standardizedFileURL.path == url.standardizedFileURL.path }) {
+            let same = (existing.id == activeReaderSession?.id)
+            openSplitView(withSession: existing, sameBook: same, ownsSession: false)
+            return
+        }
+        let tempSession = MacTabSession(
+            id: url.standardizedFileURL.path,
+            isLibrary: false,
+            title: title,
+            pdfURL: url,
+            relativePath: relativePath
+        )
+        openSplitView(withSession: tempSession, sameBook: false, ownsSession: true)
+    }
+
+    private func openSplitView(withSession target: MacTabSession, sameBook: Bool, ownsSession: Bool) {
+        // Release any previous secondary canvas if switching books
+        if let prevCanvas = secondaryCanvasView {
+            prevCanvas.hibernate()
+            prevCanvas.removeFromSuperview()
+            secondaryCanvasView = nil
+        }
+        if secondaryOwnsSession, let prevOwned = secondarySession, prevOwned.id != target.id {
+            saveSessionNow(prevOwned, flushDriveImmediately: false)
+            prevOwned.virtualResult = nil
+        }
+
+        secondarySession = target
+        secondaryOwnsSession = ownsSession
+        splitState.open(secondaryID: target.id, isSameBook: sameBook)
+
+        let proxy = MacSecondarySplitCanvasDelegateProxy()
+        proxy.sessionProvider = { [weak self] in self?.secondarySession }
+        proxy.onPageChanged = { [weak self] idx in
+            guard let self, let sec = self.secondarySession else { return }
+            self.secondaryHeaderView.update(
+                title: sec.title,
+                pageNumber: idx + 1,
+                totalPages: sec.virtualResult?.slots.count ?? 0,
+                isSameBook: self.splitState.isSameBook
+            )
+        }
+        proxy.onHighlight = { [weak self] sel, pageIdx, colorHex in
+            self?.applySecondaryHighlight(selection: sel, pageIndex: pageIdx, colorHexOverride: colorHex)
+        }
+        proxy.onSingleClickRead = { [weak self] pt, pageIdx, _ in
+            self?.handleSecondarySingleClick(at: pt, pageIndex: pageIdx) ?? false
+        }
+        secondaryDelegateProxy = proxy
+
+        let secCanvas = MacZeroScrollCanvasView()
+        secCanvas.translatesAutoresizingMaskIntoConstraints = false
+        secCanvas.toolMode = .read
+        secCanvas.canvasDelegate = proxy
+        secondaryPaneContainer.addSubview(secCanvas)
+        NSLayoutConstraint.activate([
+            secCanvas.topAnchor.constraint(equalTo: secondaryHeaderView.bottomAnchor),
+            secCanvas.leadingAnchor.constraint(equalTo: secondaryPaneContainer.leadingAnchor),
+            secCanvas.trailingAnchor.constraint(equalTo: secondaryPaneContainer.trailingAnchor),
+            secCanvas.bottomAnchor.constraint(equalTo: secondaryPaneContainer.bottomAnchor)
+        ])
+        secondaryCanvasView = secCanvas
+        splitDividerView.isHidden = false
+        secondaryPaneContainer.isHidden = false
+        splitToggleButton.contentTintColor = DesignTokens.nsAccent
+        applySplitRatio(splitState.ratio)
+
+        secondaryHeaderView.update(title: target.title, pageNumber: 1, totalPages: target.virtualResult?.slots.count ?? 0, isSameBook: sameBook)
+
+        if let ready = target.virtualResult, let url = target.pdfURL {
+            configureSecondaryCanvas(secCanvas, url: url, result: ready, session: target)
+        } else if let url = target.pdfURL {
+            let targetID = target.id
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                var doc = InkDocument.load(for: url)
+                guard let built = MacVirtualPDFBuilder.build(from: url, inkDoc: &doc) else { return }
+                DispatchQueue.main.async {
+                    guard let self, self.secondarySession?.id == targetID, let sc = self.secondaryCanvasView else { return }
+                    target.inkDoc = doc
+                    target.isInitialInkLoaded = true
+                    target.virtualResult = built
+                    self.configureSecondaryCanvas(sc, url: url, result: built, session: target)
+                }
+            }
+        }
+    }
+
+    private func configureSecondaryCanvas(_ secCanvas: MacZeroScrollCanvasView, url: URL, result: MacVirtualPDFResult, session: MacTabSession) {
+        secCanvas.configure(
+            pdfURL: url,
+            document: result.document,
+            slots: result.slots,
+            isHobonichi: result.isHobonichi,
+            initialScale: nil,
+            initialAutoScales: true,
+            docSnapshotProvider: { [weak session] in
+                session?.inkDoc ?? InkDocument.empty(name: "")
+            }
+        )
+        let saved = max(0, min(max(0, result.slots.count - 1), session.savedPageIndex))
+        if saved > 0 {
+            secCanvas.goToPage(at: saved, triggerSettle: false)
+        }
+        secondaryHeaderView.update(
+            title: session.title,
+            pageNumber: saved + 1,
+            totalPages: result.slots.count,
+            isSameBook: splitState.isSameBook
+        )
+    }
+
+    private func applySecondaryHighlight(selection: PDFSelection, pageIndex: Int, colorHexOverride: String?) {
+        guard let sec = secondarySession, let res = sec.virtualResult,
+              pageIndex >= 0, pageIndex < res.slots.count,
+              let page = res.document.page(at: pageIndex) else { return }
+        let slot = res.slots[pageIndex]
+        let lines = selection.selectionsByLine()
+        guard !lines.isEmpty else { return }
+        let crop = page.bounds(for: .cropBox)
+        let colorHex = colorHexOverride ?? MacPreferences.shared.activeHlColorHex
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let sx = slot.size.width / max(1.0, crop.width)
+        let sy = slot.size.height / max(1.0, crop.height)
+        for lineSel in lines {
+            let r = lineSel.bounds(for: page)
+            guard r.width > 1, r.height > 1 else { continue }
+            let yMid = (Double((crop.maxY - r.maxY) * sy + r.height * sy * 0.5) * 100).rounded() / 100
+            let x0 = (Double((r.minX - crop.minX) * sx) * 100).rounded() / 100
+            let x1 = (Double((r.maxX - crop.minX) * sx) * 100).rounded() / 100
+            let stroke = InkStroke(
+                id: InkStroke.newID(), t: nowMs, tool: "highlighter", style: "ball",
+                color: colorHex, size: max(8.0, min(40.0, Double(r.height * sy) * 1.05)),
+                pts: [x0, yMid, 0.5, x1, yMid, 0.5], straight: true,
+                _bakedSmooth: false, _smoothLevel: 0, _sens: 1.0, _smartShape: nil
+            )
+            var list = sec.inkDoc.pages[slot.key] ?? []
+            list.append(stroke)
+            sec.inkDoc.pages[slot.key] = list
+            secondaryCanvasView?.appendStroke(stroke, forPageKey: slot.key)
+            if splitState.isSameBook {
+                canvasView.appendStroke(stroke, forPageKey: slot.key)
+            }
+        }
+        scheduleSave(for: sec)
+    }
+
+    private func handleSecondarySingleClick(at pagePoint: CGPoint, pageIndex: Int) -> Bool {
+        guard let sec = secondarySession, let res = sec.virtualResult,
+              pageIndex >= 0, pageIndex < res.slots.count else { return false }
+        let slot = res.slots[pageIndex]
+        if let links = sec.inkDoc.links[slot.key],
+           let lIdx = StudyToolsEngine.hitTestDeepLink(at: pagePoint, in: links) {
+            let ln = links[lIdx]
+            if let rel = ln.targetBookPath, !rel.isEmpty, let target = vault.pdfs.first(where: { $0.relativePath == rel }) {
+                openInSplitView(url: target.url, relativePath: target.relativePath, title: target.name)
+            } else if let idx = res.slots.firstIndex(where: { $0.key == ln.targetPageKey }) {
+                secondaryCanvasView?.goToPage(at: idx, triggerSettle: true)
+            } else if let n = Int(ln.targetPageKey) {
+                secondaryCanvasView?.goToPage(at: max(0, min(res.slots.count - 1, n - 1)), triggerSettle: true)
+            }
+            return true
+        }
+        if let tapes = sec.inkDoc.tapes[slot.key],
+           let hitIdx = StudyTapeItem.hitTest(at: pagePoint, in: tapes) {
+            if StudyToolsEngine.toggleTapeReveal(id: tapes[hitIdx].id, onPageKey: slot.key, in: &sec.inkDoc) != nil {
+                secondaryCanvasView?.refreshAllMountedOverlays()
+                if splitState.isSameBook { canvasView.refreshAllMountedOverlays() }
+                scheduleSave(for: sec)
+                return true
+            }
+        }
+        if let boxes = sec.inkDoc.texts[slot.key], !boxes.isEmpty {
+            for (i, box) in boxes.enumerated().reversed() {
+                if let updated = ChecklistNoteHelper.toggleCheckbox(at: pagePoint, in: box) {
+                    var next = boxes
+                    next[i] = updated
+                    sec.inkDoc.texts[slot.key] = next
+                    sec.inkDoc.updated = max(sec.inkDoc.updated, updated.t)
+                    secondaryCanvasView?.refreshAllMountedOverlays()
+                    if splitState.isSameBook { canvasView.refreshAllMountedOverlays() }
+                    scheduleSave(for: sec)
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    func applySplitRatio(_ rawRatio: Double) {
+        let clamped = SplitViewMath.clampRatio(rawRatio)
+        splitState.setRatio(clamped)
+        guard secondaryCanvasView != nil else {
+            primaryTrailingConstraint?.constant = 0
+            return
+        }
+        let totalW = max(200.0, Double(canvasHostView.bounds.width))
+        let rightW = totalW * (1.0 - clamped)
+        primaryTrailingConstraint?.constant = -CGFloat(rightW)
+        canvasHostView.layoutSubtreeIfNeeded()
+    }
+
+    @objc func swapSplitPanesAction() {
+        guard let primary = activeReaderSession, let sec = secondarySession, secondaryCanvasView != nil else { return }
+        let pPage = canvasView.currentPageIndex
+        let sPage = secondaryCanvasView?.currentPageIndex ?? 0
+        if splitState.isSameBook {
+            canvasView.goToPage(at: sPage, triggerSettle: true)
+            secondaryCanvasView?.goToPage(at: pPage, triggerSettle: true)
+            updatePageIndicatorAndBookmarkUI()
+            return
+        }
+        let secOwns = secondaryOwnsSession
+        if secOwns, !tabs.contains(where: { $0.id == sec.id }) {
+            tabs.append(sec)
+        }
+        secondaryOwnsSession = false
+        let prevPrimary = primary
+        primary.savedPageIndex = pPage
+        sec.savedPageIndex = sPage
+        switchToTab(id: sec.id)
+        openSplitView(withSession: prevPrimary, sameBook: false, ownsSession: false)
+    }
+
+    func closeSplitView() {
+        if let sc = secondaryCanvasView {
+            sc.hibernate()
+            sc.removeFromSuperview()
+            secondaryCanvasView = nil
+        }
+        if secondaryOwnsSession, let owned = secondarySession {
+            saveSessionNow(owned, flushDriveImmediately: false)
+            owned.virtualResult = nil
+        }
+        secondaryDelegateProxy = nil
+        secondarySession = nil
+        secondaryOwnsSession = false
+        splitState.close()
+        splitDividerView.isHidden = true
+        secondaryPaneContainer.isHidden = true
+        primaryTrailingConstraint?.constant = 0
+        splitToggleButton.contentTintColor = nil
+    }
+
+    private func presentSplitSwitchMenu(relativeTo anchor: NSView) {
+        let menu = NSMenu()
+        if let primary = activeReaderSession {
+            let sameItem = NSMenuItem(title: "Same Book (2nd View): \(primary.title)", action: #selector(splitMenuPickSameBook), keyEquivalent: "")
+            sameItem.target = self
+            sameItem.state = splitState.isSameBook ? .on : .off
+            menu.addItem(sameItem)
+        }
+        let otherTabs = tabs.filter { !$0.isLibrary && $0.id != activeReaderSession?.id }
+        if !otherTabs.isEmpty {
+            menu.addItem(.separator())
+            for tab in otherTabs {
+                let mi = NSMenuItem(title: "Tab: \(tab.title)", action: #selector(splitMenuPickTab(_:)), keyEquivalent: "")
+                mi.representedObject = tab.id
+                mi.target = self
+                mi.state = (!splitState.isSameBook && secondarySession?.id == tab.id) ? .on : .off
+                menu.addItem(mi)
+            }
+        }
+        if !vault.pdfs.isEmpty {
+            menu.addItem(.separator())
+            for pdf in vault.pdfs.prefix(16) {
+                let mi = NSMenuItem(title: pdf.name, action: #selector(splitMenuPickVaultPDF(_:)), keyEquivalent: "")
+                mi.representedObject = pdf.relativePath
+                mi.target = self
+                menu.addItem(mi)
+            }
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: 0), in: anchor)
+    }
+
+    @objc private func splitMenuPickSameBook() {
+        guard let primary = activeReaderSession else { return }
+        openSplitView(withSession: primary, sameBook: true, ownsSession: false)
+    }
+
+    @objc private func splitMenuPickTab(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String,
+              let tab = tabs.first(where: { $0.id == id }) else { return }
+        openSplitView(withSession: tab, sameBook: false, ownsSession: false)
+    }
+
+    @objc private func splitMenuPickVaultPDF(_ sender: NSMenuItem) {
+        guard let rel = sender.representedObject as? String,
+              let item = vault.pdfs.first(where: { $0.relativePath == rel }) else { return }
+        openInSplitView(url: item.url, relativePath: item.relativePath, title: item.name)
     }
 }

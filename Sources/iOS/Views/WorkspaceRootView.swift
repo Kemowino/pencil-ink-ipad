@@ -6,6 +6,8 @@ struct WorkspaceRootView: View {
     @EnvironmentObject var tabManager: TabManager
     @EnvironmentObject var incomingFiles: IncomingFileManager
     @EnvironmentObject var settings: AppSettings
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.colorScheme) private var colorScheme
     @State private var showCommandPalette = false
     @State private var showQuickCapture = false
     @State private var pendingPaletteTarget: CommandPaletteTarget? = nil
@@ -19,29 +21,65 @@ struct WorkspaceRootView: View {
 
     private let tabBarHeight: CGFloat = 36
 
+    private var isShowingSplitView: Bool {
+        horizontalSizeClass == .regular && tabManager.isSplitViewOpen
+    }
+
     var body: some View {
         ZStack(alignment: .top) {
-            ZStack {
-                if tabManager.activeTabID == nil {
-                    LibraryView(syncManager: syncManagerRef, onQuickCapture: { showQuickCapture = true })
-                        .padding(.top, shouldShowTabBar ? tabBarHeight : 0)
-                        .zIndex(5)
-                }
+            GeometryReader { geo in
+                let totalW = max(1, geo.size.width)
+                let splitOn = isShowingSplitView
+                let dividerW: CGFloat = 1
+                let leftW = splitOn ? ((totalW - dividerW) * tabManager.splitRatio).rounded() : totalW
+                let rightW = max(1, totalW - leftW - dividerW)
 
-                ForEach(tabManager.tabs) { tab in
-                    let isActive = (tabManager.activeTabID == tab.id)
-                    NotebookScreen(
-                        tab: tab,
-                        isActive: isActive,
-                        showHomeButtonInBar: !shouldShowTabBar,
-                        topTabBarInset: shouldShowTabBar ? tabBarHeight : 0,
-                        vault: vault,
-                        syncManager: syncManagerRef,
-                        tabManager: tabManager
-                    )
-                    .opacity(isActive ? 1 : 0)
-                    .allowsHitTesting(isActive)
-                    .zIndex(isActive ? 10 : 1)
+                ZStack(alignment: .topLeading) {
+                    if tabManager.activeTabID == nil {
+                        LibraryView(syncManager: syncManagerRef, onQuickCapture: { showQuickCapture = true })
+                            .padding(.top, shouldShowTabBar ? tabBarHeight : 0)
+                            .zIndex(5)
+                    }
+
+                    ForEach(tabManager.tabs) { tab in
+                        let isPrimary = (tabManager.activeTabID == tab.id)
+                        let isSecondary = splitOn && (tabManager.splitSecondaryTabID == tab.id)
+                        let isVisible = isPrimary || isSecondary
+                        let paneW: CGFloat = isSecondary ? rightW : (splitOn ? leftW : totalW)
+                        let paneX: CGFloat = isSecondary ? (leftW + dividerW) : 0
+
+                        NotebookScreen(
+                            tab: tab,
+                            isActive: isVisible,
+                            showHomeButtonInBar: !shouldShowTabBar,
+                            topTabBarInset: shouldShowTabBar ? tabBarHeight : 0,
+                            vault: vault,
+                            syncManager: syncManagerRef,
+                            tabManager: tabManager
+                        )
+                        .frame(width: paneW, height: geo.size.height)
+                        .offset(x: paneX, y: 0)
+                        .opacity(isVisible ? 1 : 0)
+                        .allowsHitTesting(isVisible)
+                        .zIndex(isPrimary ? 10 : (isSecondary ? 9 : 1))
+                    }
+
+                    if splitOn {
+                        // Opaque draggable 1px vertical divider + Swap / Close pill (zero blur, zero shadow)
+                        SplitViewDividerOverlay(
+                            xPosition: leftW,
+                            height: geo.size.height,
+                            totalWidth: totalW,
+                            topInset: shouldShowTabBar ? tabBarHeight : 0,
+                            hairlineColor: DesignTokens.hairline(colorScheme),
+                            pillBg: DesignTokens.chromePrimary(colorScheme),
+                            onDragRatio: { r in tabManager.setSplitRatio(r) },
+                            onDoubleTapReset: { tabManager.resetSplitRatio() },
+                            onSwap: { tabManager.swapSplitPanes() },
+                            onClose: { tabManager.closeSplitView() }
+                        )
+                        .zIndex(30)
+                    }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -79,6 +117,11 @@ struct WorkspaceRootView: View {
                     jumpToTodayHobonichi()
                 }
                 .keyboardShortcut("t", modifiers: [.command, .shift])
+
+                Button("") {
+                    toggleSplitViewFromShortcut()
+                }
+                .keyboardShortcut("\\", modifiers: .command)
             }
             .opacity(0)
             .allowsHitTesting(false)
@@ -287,6 +330,32 @@ struct WorkspaceRootView: View {
             _ = tabManager.activeTab?.controllerBox.vc?.jumpBackIfPossible()
         case .openPageOverview:
             break
+        case .toggleSplitView:
+            toggleSplitViewFromShortcut()
+        case .swapSplitPanes:
+            tabManager.swapSplitPanes()
+        case .closeSplitView:
+            tabManager.closeSplitView()
+        }
+    }
+
+    private func toggleSplitViewFromShortcut() {
+        if tabManager.isSplitViewOpen {
+            tabManager.closeSplitView()
+            return
+        }
+        guard let activeID = tabManager.activeTabID else { return }
+        if let otherTab = tabManager.tabs.first(where: { $0.id != activeID }) {
+            tabManager.openInSplitView(tabID: otherTab.id)
+        } else if let activeRel = tabManager.activeTab?.relativePath,
+                  let otherPDF = vault.pdfs.first(where: { $0.relativePath != activeRel }) {
+            tabManager.openDocumentInSplitView(
+                url: otherPDF.url,
+                relativePath: otherPDF.relativePath,
+                title: otherPDF.name,
+                isHobonichi: otherPDF.isHobonichi,
+                vault: vault
+            )
         }
     }
 
@@ -455,6 +524,33 @@ private struct GoodnotesTabBar: View {
                                     onSelect: { tabManager.selectTab(tab.id) },
                                     onClose: { tabManager.closeTab(tab.id) }
                                 )
+                                .contextMenu {
+                                    if tabManager.activeTabID != nil && tabManager.activeTabID != tab.id {
+                                        Button {
+                                            tabManager.openInSplitView(tabID: tab.id)
+                                        } label: {
+                                            Label("Open in Split View", systemImage: "rectangle.split.2x1")
+                                        }
+                                    }
+                                    if tabManager.isSplitViewOpen {
+                                        Button {
+                                            tabManager.swapSplitPanes()
+                                        } label: {
+                                            Label("Swap Split Panes", systemImage: "arrow.left.arrow.right")
+                                        }
+                                        Button {
+                                            tabManager.closeSplitView()
+                                        } label: {
+                                            Label("Close Split View", systemImage: "rectangle")
+                                        }
+                                    }
+                                    Divider()
+                                    Button(role: .destructive) {
+                                        tabManager.closeTab(tab.id)
+                                    } label: {
+                                        Label("Close Tab", systemImage: "xmark")
+                                    }
+                                }
                                 .zIndex(isActive ? 20 : Double(idx))
                                 .id(tab.id)
                             }
@@ -484,6 +580,68 @@ private struct GoodnotesTabBar: View {
             }
         }
         .frame(height: barHeight)
+    }
+}
+
+/// Pure opaque draggable vertical divider for iPadOS Split View (`0.28...0.72`).
+/// Double-tap resets to `0.50`. Zero blurs, zero offscreen shadows, zero timers.
+private struct SplitViewDividerOverlay: View {
+    let xPosition: CGFloat
+    let height: CGFloat
+    let totalWidth: CGFloat
+    let topInset: CGFloat
+    let hairlineColor: Color
+    let pillBg: Color
+    let onDragRatio: (CGFloat) -> Void
+    let onDoubleTapReset: () -> Void
+    let onSwap: () -> Void
+    let onClose: () -> Void
+    @State private var dragStartX: CGFloat? = nil
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            Rectangle()
+                .fill(hairlineColor)
+                .frame(width: 1, height: height)
+                .frame(width: 14, height: height)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 2)
+                        .onChanged { value in
+                            if dragStartX == nil { dragStartX = xPosition }
+                            let newX = (dragStartX ?? xPosition) + value.translation.width
+                            onDragRatio(SplitViewMath.clampCGFloatRatio(newX / max(1, totalWidth)))
+                        }
+                        .onEnded { _ in
+                            dragStartX = nil
+                        }
+                )
+                .onTapGesture(count: 2) {
+                    onDoubleTapReset()
+                }
+
+            HStack(spacing: 4) {
+                Button(action: onSwap) {
+                    Image(systemName: "arrow.left.arrow.right")
+                        .font(.system(size: 10, weight: .bold))
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(.plain)
+                Button(action: onClose) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .frame(width: 20, height: 22)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 4)
+            .background(pillBg)
+            .clipShape(Capsule())
+            .overlay(Capsule().strokeBorder(hairlineColor, lineWidth: 1))
+            .padding(.top, topInset + 8)
+        }
+        .offset(x: xPosition - 24, y: 0)
+        .frame(width: 48, height: height, alignment: .top)
     }
 }
 
