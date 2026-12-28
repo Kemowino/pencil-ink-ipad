@@ -1744,6 +1744,23 @@ final class MacWorkspaceWindowController: NSWindowController,
         }
     }
 
+    private func makeNewTextBox(at pagePoint: CGPoint, slot: PageSlot, isHobonichi: Bool) -> InkTextBox {
+        let prefs = MacPreferences.shared
+        let placement = TemplateLineGrid.placement(for: pagePoint, slot: slot, isHobonichi: isHobonichi)
+        return InkTextBox(
+            x: Double(placement.origin.x),
+            y: Double(placement.origin.y),
+            w: placement.width,
+            text: "",
+            fontSize: placement.recommendedFontSize ?? prefs.textSize,
+            color: prefs.activeTextColorHex,
+            fontName: prefs.textFont,
+            bold: prefs.textBold,
+            bgColor: prefs.textBgHex.isEmpty ? nil : prefs.textBgHex,
+            lineHeight: placement.lineHeight
+        )
+    }
+
     func zeroCanvas(_ view: MacZeroScrollCanvasView, didDoubleClickInReadModeAt pagePoint: CGPoint, pageIndex: Int, overlay: MacPageOverlayView) -> Bool {
         guard let session = activeReaderSession, let res = session.virtualResult,
               pageIndex >= 0, pageIndex < res.slots.count else { return false }
@@ -1755,7 +1772,17 @@ final class MacWorkspaceWindowController: NSWindowController,
                 return true
             }
         }
-        return false
+        // Let double-clicking real PDF text select words normally.
+        if let pdfPage = res.document.page(at: pageIndex) {
+            let pdfPt = CGPoint(x: pagePoint.x, y: slot.size.height - pagePoint.y)
+            if let word = pdfPage.selectionForWord(at: pdfPt)?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !word.isEmpty {
+                return false
+            }
+        }
+        let fresh = makeNewTextBox(at: pagePoint, slot: slot, isHobonichi: res.isHobonichi)
+        openTextBoxEditor(for: fresh, original: nil, on: overlay)
+        return true
     }
 
     func zeroCanvas(_ view: MacZeroScrollCanvasView, didClickTextBoxAt pagePoint: CGPoint, pageIndex: Int, overlay: MacPageOverlayView) {
@@ -1770,21 +1797,7 @@ final class MacWorkspaceWindowController: NSWindowController,
             }
         }
 
-        let prefs = MacPreferences.shared
-        let boxW = min(240.0, max(120.0, Double(slot.size.width) - 24.0))
-        let clampedX = max(10.0, min(Double(slot.size.width) - boxW - 10.0, Double(pagePoint.x) - 10.0))
-        let clampedY = max(10.0, min(Double(slot.size.height) - 36.0, Double(pagePoint.y) - 10.0))
-        let fresh = InkTextBox(
-            x: (clampedX * 100).rounded() / 100,
-            y: (clampedY * 100).rounded() / 100,
-            w: (boxW * 100).rounded() / 100,
-            text: "",
-            fontSize: prefs.textSize,
-            color: prefs.activeTextColorHex,
-            fontName: prefs.textFont,
-            bold: prefs.textBold,
-            bgColor: prefs.textBgHex.isEmpty ? nil : prefs.textBgHex
-        )
+        let fresh = makeNewTextBox(at: pagePoint, slot: slot, isHobonichi: res.isHobonichi)
         openTextBoxEditor(for: fresh, original: nil, on: overlay)
     }
 
@@ -1803,11 +1816,22 @@ final class MacWorkspaceWindowController: NSWindowController,
         prefs.textBold = (box.bold == true)
         prefs.textBgHex = box.bgColor ?? ""
 
-        let editor = MacInlineTextBoxView(pageKey: overlay.slot.key, hostOverlay: overlay, box: box, originalBox: original)
+        let editor = MacInlineTextBoxView(
+            pageKey: overlay.slot.key,
+            hostOverlay: overlay,
+            box: box,
+            originalBox: original,
+            isHobonichi: session.virtualResult?.isHobonichi == true
+        )
         editor.onChanged = { [weak self] _ in
             guard let self, let rel = self.activeReaderSession?.relativePath else { return }
             self.cancelIdleCheckTimer()
             self.syncManager.cancelScheduledSync(for: rel)
+        }
+        editor.onBoldToggled = { [weak self] isBold in
+            guard let self else { return }
+            MacPreferences.shared.textBold = isBold
+            self.optionsBar.update(for: self.canvasView.toolMode, hasActiveTextBox: true)
         }
         editor.onCommitRequested = { [weak self] in
             self?.commitActiveTextBox()
@@ -1873,7 +1897,8 @@ final class MacWorkspaceWindowController: NSWindowController,
                            || orig.x != finalBox.x || orig.y != finalBox.y || orig.w != finalBox.w
                            || orig.fontSize != finalBox.fontSize || orig.color != finalBox.color
                            || orig.fontName != finalBox.fontName || orig.bold != finalBox.bold
-                           || orig.bgColor != finalBox.bgColor)
+                           || orig.bgColor != finalBox.bgColor
+                           || orig.lineHeight != finalBox.lineHeight)
             if changed {
                 list.removeAll { $0.id == orig.id }
                 list.append(finalBox)

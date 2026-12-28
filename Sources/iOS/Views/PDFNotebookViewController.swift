@@ -266,19 +266,82 @@ private final class InkScrollView: UIScrollView {
 }
 
 
+/// Hardware-keyboard-aware `UITextView` subclass supporting `Cmd+B` bold toggle,
+/// `Tab` / `Shift+Tab` 4-space indentation, and `Esc` / `Cmd+Return` commit.
+private final class LineSnappedUITextView: UITextView {
+    var onCommitShortcut: (() -> Void)?
+    var onToggleBoldShortcut: (() -> Void)?
+
+    override var keyCommands: [UIKeyCommand]? {
+        var cmds: [UIKeyCommand] = []
+        let bold = UIKeyCommand(input: "b", modifierFlags: .command, action: #selector(handleBoldKey))
+        bold.wantsPriorityOverSystemBehavior = true
+        cmds.append(bold)
+
+        let tab = UIKeyCommand(input: "\t", modifierFlags: [], action: #selector(handleTabKey))
+        tab.wantsPriorityOverSystemBehavior = true
+        cmds.append(tab)
+
+        let shiftTab = UIKeyCommand(input: "\t", modifierFlags: .shift, action: #selector(handleShiftTabKey))
+        shiftTab.wantsPriorityOverSystemBehavior = true
+        cmds.append(shiftTab)
+
+        let esc = UIKeyCommand(input: UIKeyCommand.inputEscape, modifierFlags: [], action: #selector(handleCommitKey))
+        esc.wantsPriorityOverSystemBehavior = true
+        cmds.append(esc)
+
+        let cmdEnter = UIKeyCommand(input: "\r", modifierFlags: .command, action: #selector(handleCommitKey))
+        cmdEnter.wantsPriorityOverSystemBehavior = true
+        cmds.append(cmdEnter)
+
+        return cmds + (super.keyCommands ?? [])
+    }
+
+    @objc private func handleBoldKey() {
+        onToggleBoldShortcut?()
+    }
+
+    @objc private func handleCommitKey() {
+        onCommitShortcut?()
+    }
+
+    @objc private func handleTabKey() {
+        insertText("    ")
+    }
+
+    @objc private func handleShiftTabKey() {
+        let sel = selectedRange
+        let ns = (text ?? "") as NSString
+        let lineRange = ns.lineRange(for: sel)
+        let lineStr = ns.substring(with: lineRange)
+        var removeCount = 0
+        for ch in lineStr {
+            if ch == " " && removeCount < 4 { removeCount += 1 } else { break }
+        }
+        guard removeCount > 0,
+              let startPos = position(from: beginningOfDocument, offset: lineRange.location),
+              let endPos = position(from: startPos, offset: removeCount),
+              let rng = textRange(from: startPos, to: endPos) else { return }
+        replace(rng, withText: "")
+    }
+}
+
 /// Interactive Goodnotes-style inline text box editor hosted directly on `documentContainer`.
 private final class InlineTextBoxEditorView: UIView, UITextViewDelegate {
     var pageKey: String
     var pageFrame: CGRect
+    var slot: PageSlot?
+    var isHobonichi: Bool
     var box: InkTextBox
     var originalBox: InkTextBox?
 
     var onChanged: ((InkTextBox) -> Void)?
     var onCommitRequested: (() -> Void)?
+    var onBoldToggled: ((Bool) -> Void)?
 
     private let dragBar = UIView()
     private let gripPill = UIView()
-    private let textView = UITextView()
+    private let textView = LineSnappedUITextView()
     private let resizeHandle = UIView()
     private let borderLayer = CAShapeLayer()
     private let dragBarHeight: CGFloat = 18
@@ -286,9 +349,11 @@ private final class InlineTextBoxEditorView: UIView, UITextViewDelegate {
     private var dragStartOrigin: CGPoint = .zero
     private var resizeStartWidth: CGFloat = 220
 
-    init(pageKey: String, pageFrame: CGRect, box: InkTextBox, originalBox: InkTextBox?) {
+    init(pageKey: String, pageFrame: CGRect, slot: PageSlot?, isHobonichi: Bool, box: InkTextBox, originalBox: InkTextBox?) {
         self.pageKey = pageKey
         self.pageFrame = pageFrame
+        self.slot = slot
+        self.isHobonichi = isHobonichi
         self.box = box
         self.originalBox = originalBox
         super.init(frame: .zero)
@@ -330,11 +395,28 @@ private final class InlineTextBoxEditorView: UIView, UITextViewDelegate {
         textView.delegate = self
         textView.backgroundColor = .clear
         textView.isScrollEnabled = false
-        textView.textContainerInset = UIEdgeInsets(top: 4, left: 6, bottom: 4, right: 6)
+        textView.textContainerInset = UIEdgeInsets(
+            top: TemplateLineGrid.padY,
+            left: TemplateLineGrid.padX,
+            bottom: TemplateLineGrid.padY,
+            right: TemplateLineGrid.padX
+        )
         textView.textContainer.lineFragmentPadding = 0
         textView.autocorrectionType = .default
         textView.spellCheckingType = .default
         textView.text = box.text
+        textView.onCommitShortcut = { [weak self] in
+            self?.onCommitRequested?()
+        }
+        textView.onToggleBoldShortcut = { [weak self] in
+            guard let self else { return }
+            let nextBold = !(self.box.bold == true)
+            self.box.bold = nextBold
+            self.box.t = Int64(Date().timeIntervalSince1970 * 1000)
+            self.applyStyling()
+            self.onBoldToggled?(nextBold)
+            self.onChanged?(self.box)
+        }
         addSubview(textView)
 
         // Right-edge circular resize handle
@@ -355,10 +437,29 @@ private final class InlineTextBoxEditorView: UIView, UITextViewDelegate {
     }
 
     func applyStyling() {
-        textView.font = box.resolvedUIFont()
-        textView.textColor = UIColor.cached(hex: box.color)
+        let font = box.resolvedUIFont()
+        let textColor = UIColor.cached(hex: box.color)
+        let para = box.resolvedParagraphStyle(scale: 1.0)
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: textColor,
+            .paragraphStyle: para
+        ]
+        textView.font = font
+        textView.textColor = textColor
+        textView.typingAttributes = attrs
+        if let raw = textView.text, !raw.isEmpty {
+            let sel = textView.selectedRange
+            textView.attributedText = NSAttributedString(string: raw, attributes: attrs)
+            let maxLen = (textView.text ?? "").utf16.count
+            textView.selectedRange = NSRange(location: min(sel.location, maxLen), length: min(sel.length, max(0, maxLen - min(sel.location, maxLen))))
+        }
         textView.tintColor = UIColor.systemBlue
-        if let bgHex = box.bgColor, !bgHex.isEmpty {
+        let isLineSnappedClear = (box.lineHeight ?? 0) > 0 && (box.bgColor == nil || box.bgColor!.isEmpty)
+        if isLineSnappedClear {
+            textView.backgroundColor = .clear
+            textView.layer.cornerRadius = 5
+        } else if let bgHex = box.bgColor, !bgHex.isEmpty {
             textView.backgroundColor = UIColor.cached(hex: bgHex).withAlphaComponent(0.88)
             textView.layer.cornerRadius = 5
         } else {
@@ -387,6 +488,14 @@ private final class InlineTextBoxEditorView: UIView, UITextViewDelegate {
     }
 
     func textViewDidChange(_ textView: UITextView) {
+        if (box.lineHeight ?? 0) > 0, textView.textStorage.length > 0 {
+            let para = box.resolvedParagraphStyle(scale: 1.0)
+            let sel = textView.selectedRange
+            textView.textStorage.beginEditing()
+            textView.textStorage.addAttribute(.paragraphStyle, value: para, range: NSRange(location: 0, length: textView.textStorage.length))
+            textView.textStorage.endEditing()
+            textView.selectedRange = sel
+        }
         box.text = textView.text ?? ""
         box.t = Int64(Date().timeIntervalSince1970 * 1000)
         updateFrameFromBox()
@@ -401,7 +510,19 @@ private final class InlineTextBoxEditorView: UIView, UITextViewDelegate {
         case .changed:
             let tr = gr.translation(in: parent)
             let nx = max(4, min(pageFrame.width - CGFloat(box.w) - 4, dragStartOrigin.x + tr.x))
-            let ny = max(4, min(pageFrame.height - 28, dragStartOrigin.y + tr.y))
+            let rawNY = max(4, min(pageFrame.height - 28, dragStartOrigin.y + tr.y))
+            let ny: CGFloat
+            if let s = slot {
+                ny = TemplateLineGrid.snappedDragY(
+                    rawY: rawNY,
+                    referenceX: nx,
+                    slot: s,
+                    isHobonichi: isHobonichi,
+                    lineHeight: box.lineHeight
+                )
+            } else {
+                ny = rawNY
+            }
             box.x = (Double(nx) * 100).rounded() / 100
             box.y = (Double(ny) * 100).rounded() / 100
             box.t = Int64(Date().timeIntervalSince1970 * 1000)
@@ -3010,20 +3131,20 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
             }
         }
 
-        // Otherwise create a brand new text box right where the user tapped!
-        let boxW = min(240.0, max(120.0, Double(pv.pageSize.width) - 24.0))
-        let clampedX = max(10.0, min(Double(pv.pageSize.width) - boxW - 10.0, Double(localPt.x) - 10.0))
-        let clampedY = max(10.0, min(Double(pv.pageSize.height) - 36.0, Double(localPt.y) - 10.0))
+        // Otherwise create a brand new text box snapped cleanly to the page's printed line grid!
+        let slot = pageSlots[idx]
+        let placement = TemplateLineGrid.placement(for: localPt, slot: slot, isHobonichi: isHoboDoc)
         let fresh = InkTextBox(
-            x: (clampedX * 100).rounded() / 100,
-            y: (clampedY * 100).rounded() / 100,
-            w: (boxW * 100).rounded() / 100,
+            x: Double(placement.origin.x),
+            y: Double(placement.origin.y),
+            w: placement.width,
             text: "",
-            fontSize: toolState.textSize,
+            fontSize: placement.recommendedFontSize ?? toolState.textSize,
             color: toolState.activeTextColorHex,
             fontName: toolState.textFont.rawValue,
             bold: toolState.textBold,
-            bgColor: toolState.textBgHex.isEmpty ? nil : toolState.textBgHex
+            bgColor: toolState.textBgHex.isEmpty ? nil : toolState.textBgHex,
+            lineHeight: placement.lineHeight
         )
         openTextBoxEditor(for: fresh, original: nil, on: pv, pageFrame: frame)
     }
@@ -3042,9 +3163,12 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         toolState.textBold = (box.bold == true)
         toolState.textBgHex = box.bgColor ?? ""
 
+        let slot = slotIndexByKey[pv.pageKey].flatMap { pageSlots.indices.contains($0) ? pageSlots[$0] : nil }
         let editor = InlineTextBoxEditorView(
             pageKey: pv.pageKey,
             pageFrame: pageFrame,
+            slot: slot,
+            isHobonichi: isHoboDoc,
             box: box,
             originalBox: original
         )
@@ -3053,6 +3177,9 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
             guard let self else { return }
             self.idleCheckTimer?.cancel()
             self.syncManager?.cancelScheduledSync(for: self.relativePath)
+        }
+        editor.onBoldToggled = { [weak self] isBold in
+            self?.toolState.textBold = isBold
         }
         editor.onCommitRequested = { [weak self] in
             self?.commitActiveTextBox()
@@ -3118,7 +3245,8 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
                            || orig.x != finalBox.x || orig.y != finalBox.y || orig.w != finalBox.w
                            || orig.fontSize != finalBox.fontSize || orig.color != finalBox.color
                            || orig.fontName != finalBox.fontName || orig.bold != finalBox.bold
-                           || orig.bgColor != finalBox.bgColor)
+                           || orig.bgColor != finalBox.bgColor
+                           || orig.lineHeight != finalBox.lineHeight)
             if changed {
                 list.removeAll { $0.id == orig.id }
                 list.append(finalBox)

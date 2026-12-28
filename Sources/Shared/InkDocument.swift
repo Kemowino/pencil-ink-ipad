@@ -384,6 +384,7 @@ struct InkTextBox: Codable, Identifiable, Equatable, Sendable {
     var fontName: String?   // "sans" | "serif" | "mono"
     var bold: Bool?
     var bgColor: String?    // nil = clear, or hex tint
+    var lineHeight: Double? // exact PDF-point line pitch when snapped to a template/journal grid
 
     init(
         id: String = InkStroke.newID(),
@@ -396,7 +397,8 @@ struct InkTextBox: Codable, Identifiable, Equatable, Sendable {
         color: String = "#1c1c1e",
         fontName: String? = "sans",
         bold: Bool? = false,
-        bgColor: String? = nil
+        bgColor: String? = nil,
+        lineHeight: Double? = nil
     ) {
         self.id = id
         self.t = t
@@ -409,10 +411,11 @@ struct InkTextBox: Codable, Identifiable, Equatable, Sendable {
         self.fontName = fontName
         self.bold = bold
         self.bgColor = bgColor
+        self.lineHeight = (lineHeight.flatMap { $0 > 0 ? $0 : nil })
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, t, x, y, w, text, fontSize, color, fontName, bold, bgColor
+        case id, t, x, y, w, text, fontSize, color, fontName, bold, bgColor, lineHeight
     }
 
     init(from decoder: Decoder) throws {
@@ -430,6 +433,11 @@ struct InkTextBox: Codable, Identifiable, Equatable, Sendable {
         fontName = try? c.decode(String.self, forKey: .fontName)
         bold = try? c.decode(Bool.self, forKey: .bold)
         bgColor = try? c.decode(String.self, forKey: .bgColor)
+        if let lh = try? c.decode(Double.self, forKey: .lineHeight), lh > 0 {
+            lineHeight = lh
+        } else {
+            lineHeight = nil
+        }
     }
 
     func encode(to encoder: Encoder) throws {
@@ -445,10 +453,15 @@ struct InkTextBox: Codable, Identifiable, Equatable, Sendable {
         if let f = fontName, !f.isEmpty, f != "sans" { try c.encode(f, forKey: .fontName) }
         if bold == true { try c.encode(true, forKey: .bold) }
         if let bg = bgColor, !bg.isEmpty { try c.encode(bg, forKey: .bgColor) }
+        if let lh = lineHeight, lh > 0 { try c.encode(lh, forKey: .lineHeight) }
     }
 
     func resolvedFont() -> PlatformFont {
         TextBoxRenderCache.shared.font(name: fontName ?? "sans", size: fontSize, bold: bold == true)
+    }
+
+    func resolvedParagraphStyle(scale: CGFloat = 1.0) -> NSParagraphStyle {
+        TextBoxRenderCache.shared.paragraphStyle(lineHeight: lineHeight, scale: scale)
     }
 
     #if canImport(UIKit)
@@ -461,7 +474,8 @@ struct InkTextBox: Codable, Identifiable, Equatable, Sendable {
             width: w,
             fontName: fontName ?? "sans",
             fontSize: fontSize,
-            bold: bold == true
+            bold: bold == true,
+            lineHeight: lineHeight
         )
         return CGRect(x: CGFloat(x), y: CGFloat(y), width: CGFloat(w), height: h)
     }
@@ -741,12 +755,38 @@ struct InkDocument: Codable, Sendable {
     }
 }
 
-/// Thread-safe O(1) cache for `InkTextBox` fonts & measured heights (eliminates per-draw NSLayoutManager churn!).
-private final class TextBoxRenderCache {
+/// Thread-safe O(1) cache for `InkTextBox` fonts, paragraph styles & measured heights (eliminates per-draw NSLayoutManager churn!).
+final class TextBoxRenderCache {
     static let shared = TextBoxRenderCache()
     private let lock = NSLock()
     private var fonts: [String: PlatformFont] = [:]
+    private var paragraphStyles: [Int: NSParagraphStyle] = [:]
     private var heights: [String: CGFloat] = [:]
+
+    func paragraphStyle(lineHeight: Double?, scale: CGFloat = 1.0) -> NSParagraphStyle {
+        let scaledLH: CGFloat = (lineHeight.flatMap { $0 > 0 ? CGFloat($0) * max(0.1, scale) : nil }) ?? 0
+        let bucket = Int((scaledLH * 10).rounded())
+        lock.lock()
+        if let hit = paragraphStyles[bucket] {
+            lock.unlock()
+            return hit
+        }
+        lock.unlock()
+
+        let p = NSMutableParagraphStyle()
+        p.lineBreakMode = .byWordWrapping
+        if scaledLH > 0 {
+            let lh = CGFloat(bucket) / 10.0
+            p.minimumLineHeight = lh
+            p.maximumLineHeight = lh
+        }
+        let immutable = p.copy() as! NSParagraphStyle
+        lock.lock()
+        if paragraphStyles.count > 128 { paragraphStyles.removeAll(keepingCapacity: true) }
+        paragraphStyles[bucket] = immutable
+        lock.unlock()
+        return immutable
+    }
 
     func font(name: String, size: Double, bold: Bool) -> PlatformFont {
         let key = "\(name)|\(Int((size * 10).rounded()))|\(bold ? 1 : 0)"
@@ -776,10 +816,18 @@ private final class TextBoxRenderCache {
         return resolved
     }
 
-    func measuredHeight(text: String, width: Double, fontName: String, fontSize: Double, bold: Bool) -> CGFloat {
+    func measuredHeight(
+        text: String,
+        width: Double,
+        fontName: String,
+        fontSize: Double,
+        bold: Bool,
+        lineHeight: Double? = nil
+    ) -> CGFloat {
         let wBucket = Int((width * 10).rounded())
         let sBucket = Int((fontSize * 10).rounded())
-        let cacheKey = "\(fontName)|\(sBucket)|\(bold ? 1 : 0)|\(wBucket)|\(text)"
+        let lhBucket = Int(((lineHeight ?? 0) * 10).rounded())
+        let cacheKey = "\(fontName)|\(sBucket)|\(bold ? 1 : 0)|\(lhBucket)|\(wBucket)|\(text)"
         lock.lock()
         if let hit = heights[cacheKey] {
             lock.unlock()
@@ -787,18 +835,20 @@ private final class TextBoxRenderCache {
         }
         lock.unlock()
 
-        let padX: CGFloat = 6
-        let padY: CGFloat = 4
+        let padX: CGFloat = TemplateLineGrid.padX
+        let padY: CGFloat = TemplateLineGrid.padY
         let f = font(name: fontName, size: fontSize, bold: bold)
+        let para = paragraphStyle(lineHeight: lineHeight)
         let str = (text.isEmpty ? " " : text) as NSString
         let constraint = CGSize(width: max(48, CGFloat(width) - padX * 2), height: 4000)
         let bounds = str.boundingRect(
             with: constraint,
             options: [.usesLineFragmentOrigin, .usesFontLeading],
-            attributes: [.font: f],
+            attributes: [.font: f, .paragraphStyle: para],
             context: nil
         )
-        let h = max(f.lineHeight + padY * 2 + 2, ceil(bounds.height) + padY * 2 + 4)
+        let minLineH = max(f.lineHeight, (lineHeight.flatMap { $0 > 0 ? CGFloat($0) : nil }) ?? 0)
+        let h = max(minLineH + padY * 2 + 2, ceil(bounds.height) + padY * 2 + 4)
 
         lock.lock()
         if heights.count > 512 { heights.removeAll(keepingCapacity: true) }
