@@ -1212,15 +1212,16 @@ final class MacWorkspaceWindowController: NSWindowController,
     }
 
     private func updateHobonichiRibbonState() {
+        let pinH: CGFloat = pinnedPagesBar.isHidden ? 0 : 26
         guard let session = activeReaderSession, let res = session.virtualResult, res.isHobonichi else {
             hobonichiRibbonBar.isHidden = true
             hobonichiRibbonHeightConstraint?.constant = 0
-            canvasView.topChromeInset = 38
+            canvasView.topChromeInset = 38 + pinH
             return
         }
         hobonichiRibbonBar.isHidden = false
         hobonichiRibbonHeightConstraint?.constant = 32
-        canvasView.topChromeInset = 70
+        canvasView.topChromeInset = 70 + pinH
         let idx = max(0, min(res.slots.count - 1, canvasView.currentPageIndex))
         let slot = res.slots[idx]
         let kind = HobonichiEngine.slotKind(for: slot, isHobo: true)

@@ -422,22 +422,6 @@ final class MacToolOptionsBar: NSView {
             bottomDivider.leadingAnchor.constraint(equalTo: leadingAnchor),
             bottomDivider.trailingAnchor.constraint(equalTo: trailingAnchor),
             bottomDivider.bottomAnchor.constraint(equalTo: bottomAnchor),
-
-            penStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
-            penStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
-            penStack.centerYAnchor.constraint(equalTo: centerYAnchor),
-
-            eraserStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
-            eraserStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
-            eraserStack.centerYAnchor.constraint(equalTo: centerYAnchor),
-
-            hlStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
-            hlStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
-            hlStack.centerYAnchor.constraint(equalTo: centerYAnchor),
-
-            textStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
-            textStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
-            textStack.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
 
         // Study Tape Controls
@@ -452,10 +436,8 @@ final class MacToolOptionsBar: NSView {
         tapeStack.addArrangedSubview(tapeLbl)
         let tapeHexes = MacPreferences.shared.tapeColors
         for (i, hex) in tapeHexes.enumerated() {
-            let sw = MacColorSwatchButton(hex: hex)
+            let sw = MacColorSwatchButton(hex: hex, target: self, action: #selector(tapeSwatchClicked(_:)))
             sw.tag = i
-            sw.target = self
-            sw.action = #selector(tapeSwatchClicked(_:))
             tapeSwatchButtons.append(sw)
             tapeStack.addArrangedSubview(sw)
         }
@@ -512,6 +494,22 @@ final class MacToolOptionsBar: NSView {
         addSubview(rightStudyStack)
 
         NSLayoutConstraint.activate([
+            penStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+            penStack.trailingAnchor.constraint(lessThanOrEqualTo: rightStudyStack.leadingAnchor, constant: -10),
+            penStack.centerYAnchor.constraint(equalTo: centerYAnchor),
+
+            eraserStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+            eraserStack.trailingAnchor.constraint(lessThanOrEqualTo: rightStudyStack.leadingAnchor, constant: -10),
+            eraserStack.centerYAnchor.constraint(equalTo: centerYAnchor),
+
+            hlStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+            hlStack.trailingAnchor.constraint(lessThanOrEqualTo: rightStudyStack.leadingAnchor, constant: -10),
+            hlStack.centerYAnchor.constraint(equalTo: centerYAnchor),
+
+            textStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+            textStack.trailingAnchor.constraint(equalTo: rightStudyStack.leadingAnchor, constant: -10),
+            textStack.centerYAnchor.constraint(equalTo: centerYAnchor),
+
             tapeStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
             tapeStack.trailingAnchor.constraint(lessThanOrEqualTo: rightStudyStack.leadingAnchor, constant: -10),
             tapeStack.centerYAnchor.constraint(equalTo: centerYAnchor),
