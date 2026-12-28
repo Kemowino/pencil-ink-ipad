@@ -377,7 +377,11 @@ final class SharedPerformanceEfficiencyTests: XCTestCase {
         }
         let elapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
         XCTAssertEqual(chunkCount, 32)
+        #if targetEnvironment(simulator)
+        XCTAssertLessThan(elapsedMs, 500.0, "All 32 uniform + fountain chunks should build quickly on Simulator")
+        #else
         XCTAssertLessThan(elapsedMs, 100.0, "All 32 uniform + fountain chunks should build in just a few ms")
+        #endif
     }
 
     func testSerialSaveQueueAndDriveClientActorHygiene() async throws {
