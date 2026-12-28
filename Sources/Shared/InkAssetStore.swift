@@ -38,7 +38,7 @@ final class InkAssetStore {
     }
 
     private func cacheKey(pdfURL: URL, id: String, ext: String) -> NSString {
-        "\(pdfURL.standardizedFileURL.path)#\(assetFilename(id: id, ext: ext))" as NSString
+        "\(pdfURL.standardizedFileURL.path)#\(Self.assetFilename(id: id, ext: ext))" as NSString
     }
 
     static func hasNonOpaqueAlpha(_ image: CGImage) -> Bool {
