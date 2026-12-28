@@ -126,6 +126,11 @@ final class MacToolOptionsBar: NSView {
     var onOpenLayers: (() -> Void)?
     var onRevealAllTape: (() -> Void)?
     var onCoverAllTape: (() -> Void)?
+    var onLassoRecolor: ((String) -> Void)?
+    var onLassoCopy: (() -> Void)?
+    var onLassoPaste: (() -> Void)?
+    var onLassoDelete: (() -> Void)?
+    var onLassoClear: (() -> Void)?
 
     private let bottomDivider = NSBox()
     private let penStack = NSStackView()
@@ -133,6 +138,7 @@ final class MacToolOptionsBar: NSView {
     private let eraserStack = NSStackView()
     private let textStack = NSStackView()
     private let tapeStack = NSStackView()
+    private let lassoStack = NSStackView()
     private let rightStudyStack = NSStackView()
     private var presetButtons: [NSButton] = []
     private let layersBtn = NSButton()
@@ -452,6 +458,35 @@ final class MacToolOptionsBar: NSView {
         tapeStack.addArrangedSubview(covAllBtn)
         addSubview(tapeStack)
 
+        // Lasso Selection Controls
+        lassoStack.orientation = .horizontal
+        lassoStack.spacing = 6
+        lassoStack.alignment = .centerY
+        lassoStack.translatesAutoresizingMaskIntoConstraints = false
+        lassoStack.isHidden = true
+        let lassoLbl = NSTextField(labelWithString: "Lasso:")
+        lassoLbl.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        lassoLbl.textColor = .secondaryLabelColor
+        lassoStack.addArrangedSubview(lassoLbl)
+        for hex in ["#1c1c1e", "#c93838", "#1d5fa7", "#2e7d32"] {
+            let sw = MacColorSwatchButton(hex: hex, target: self, action: #selector(lassoRecolorClicked(_:)))
+            lassoStack.addArrangedSubview(sw)
+        }
+        lassoStack.addArrangedSubview(makeVDivider())
+        let lCopy = NSButton(title: "Copy", target: self, action: #selector(lassoCopyClicked))
+        lCopy.bezelStyle = .rounded; lCopy.controlSize = .small
+        let lPaste = NSButton(title: "Paste", target: self, action: #selector(lassoPasteClicked))
+        lPaste.bezelStyle = .rounded; lPaste.controlSize = .small
+        let lDel = NSButton(title: "Delete", target: self, action: #selector(lassoDeleteClicked))
+        lDel.bezelStyle = .rounded; lDel.controlSize = .small; lDel.contentTintColor = .systemRed
+        let lClr = NSButton(title: "Clear", target: self, action: #selector(lassoClearClicked))
+        lClr.bezelStyle = .rounded; lClr.controlSize = .small
+        lassoStack.addArrangedSubview(lCopy)
+        lassoStack.addArrangedSubview(lPaste)
+        lassoStack.addArrangedSubview(lDel)
+        lassoStack.addArrangedSubview(lClr)
+        addSubview(lassoStack)
+
         // Right-aligned Quick Presets (1..4, right-click saves current tool) + Layers Button
         rightStudyStack.orientation = .horizontal
         rightStudyStack.spacing = 5
@@ -514,6 +549,10 @@ final class MacToolOptionsBar: NSView {
             tapeStack.trailingAnchor.constraint(lessThanOrEqualTo: rightStudyStack.leadingAnchor, constant: -10),
             tapeStack.centerYAnchor.constraint(equalTo: centerYAnchor),
 
+            lassoStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+            lassoStack.trailingAnchor.constraint(lessThanOrEqualTo: rightStudyStack.leadingAnchor, constant: -10),
+            lassoStack.centerYAnchor.constraint(equalTo: centerYAnchor),
+
             rightStudyStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
             rightStudyStack.centerYAnchor.constraint(equalTo: centerYAnchor)
         ])
@@ -527,6 +566,7 @@ final class MacToolOptionsBar: NSView {
         hlStack.isHidden = showText || (mode != .highlighter)
         eraserStack.isHidden = showText || (mode != .eraser)
         tapeStack.isHidden = showText || (mode != .studyTape)
+        lassoStack.isHidden = showText || (mode != .lasso)
         textStack.isHidden = !showText
         setActiveTextBoxControlsVisible(hasActiveTextBox)
         syncFromPreferences()
@@ -609,6 +649,11 @@ final class MacToolOptionsBar: NSView {
     }
 
     @objc private func layersClicked() { onOpenLayers?() }
+    @objc private func lassoRecolorClicked(_ sender: MacColorSwatchButton) { onLassoRecolor?(sender.hexColor) }
+    @objc private func lassoCopyClicked() { onLassoCopy?() }
+    @objc private func lassoPasteClicked() { onLassoPaste?() }
+    @objc private func lassoDeleteClicked() { onLassoDelete?() }
+    @objc private func lassoClearClicked() { onLassoClear?() }
 
     @objc private func penSwatchClicked(_ sender: MacColorSwatchButton) {
         MacPreferences.shared.penColorIndex = sender.tag

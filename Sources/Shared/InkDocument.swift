@@ -531,10 +531,12 @@ struct InkDocument: Codable, Sendable {
     var layers: [AnnotationLayer]
     var extendedMargins: [String: ExtendedMarginSpec]
     var pinnedPages: [String: PageMark]
+    var images: [String: [InkImageItem]]
+    var links: [String: [PageDeepLink]]
 
     enum CodingKeys: String, CodingKey {
         case version, name, pages, deleted, updated, blanks, bookmarks, removed, texts
-        case tapes, layers, extendedMargins, pinnedPages
+        case tapes, layers, extendedMargins, pinnedPages, images, links
     }
 
     init(
@@ -550,7 +552,9 @@ struct InkDocument: Codable, Sendable {
         tapes: [String: [StudyTapeItem]] = [:],
         layers: [AnnotationLayer] = [],
         extendedMargins: [String: ExtendedMarginSpec] = [:],
-        pinnedPages: [String: PageMark] = [:]
+        pinnedPages: [String: PageMark] = [:],
+        images: [String: [InkImageItem]] = [:],
+        links: [String: [PageDeepLink]] = [:]
     ) {
         self.version = version
         self.name = name
@@ -565,6 +569,8 @@ struct InkDocument: Codable, Sendable {
         self.layers = layers
         self.extendedMargins = extendedMargins
         self.pinnedPages = pinnedPages
+        self.images = images
+        self.links = links
     }
 
     init(from decoder: Decoder) throws {
@@ -582,6 +588,8 @@ struct InkDocument: Codable, Sendable {
         layers = (try? c.decode([AnnotationLayer].self, forKey: .layers)) ?? []
         extendedMargins = (try? c.decode([String: ExtendedMarginSpec].self, forKey: .extendedMargins)) ?? [:]
         pinnedPages = (try? c.decode([String: PageMark].self, forKey: .pinnedPages)) ?? [:]
+        images = (try? c.decode([String: [InkImageItem]].self, forKey: .images)) ?? [:]
+        links = (try? c.decode([String: [PageDeepLink]].self, forKey: .links)) ?? [:]
     }
 
     func encode(to encoder: Encoder) throws {
@@ -599,6 +607,8 @@ struct InkDocument: Codable, Sendable {
         if !layers.isEmpty { try c.encode(layers, forKey: .layers) }
         if !extendedMargins.isEmpty { try c.encode(extendedMargins, forKey: .extendedMargins) }
         if !pinnedPages.isEmpty { try c.encode(pinnedPages, forKey: .pinnedPages) }
+        if !images.isEmpty { try c.encode(images, forKey: .images) }
+        if !links.isEmpty { try c.encode(links, forKey: .links) }
     }
 
     static func blankKey(_ id: String) -> String { "b:" + id }
@@ -627,10 +637,12 @@ struct InkDocument: Codable, Sendable {
         tapes.values.contains(where: { !$0.isEmpty }) ||
         !layers.isEmpty ||
         !extendedMargins.isEmpty ||
-        !pinnedPages.isEmpty
+        !pinnedPages.isEmpty ||
+        images.values.contains(where: { !$0.isEmpty }) ||
+        links.values.contains(where: { !$0.isEmpty })
     }
 
-    /// Pure O(N) helper returning all page keys with strokes, typed notes, active bookmarks, pinned status, or Study Tape.
+    /// Pure O(N) helper returning all page keys with strokes, typed notes, active bookmarks, pinned status, Study Tape, images, or deep links.
     func annotatedPageKeys(slots: [PageSlot]) -> Set<String> {
         var out = Set<String>()
         out.reserveCapacity(min(slots.count, 128))
@@ -640,6 +652,8 @@ struct InkDocument: Codable, Sendable {
             if let t = texts[k], !t.isEmpty { out.insert(k); continue }
             if isBookmarked(k) || isPinned(k) { out.insert(k); continue }
             if let tp = tapes[k], !tp.isEmpty { out.insert(k); continue }
+            if let im = images[k], !im.isEmpty { out.insert(k); continue }
+            if let ln = links[k], !ln.isEmpty { out.insert(k); continue }
             if let em = extendedMargins[k], em.enabled { out.insert(k); continue }
         }
         return out
@@ -652,6 +666,8 @@ struct InkDocument: Codable, Sendable {
         if removed.values.contains(where: { $0.on }) { return true }
         if texts.values.contains(where: { !$0.isEmpty }) { return true }
         if tapes.values.contains(where: { !$0.isEmpty }) { return true }
+        if images.values.contains(where: { !$0.isEmpty }) { return true }
+        if links.values.contains(where: { !$0.isEmpty }) { return true }
         if !layers.isEmpty || !extendedMargins.isEmpty || pinnedPages.values.contains(where: { $0.on }) { return true }
         return false
     }
@@ -828,6 +844,8 @@ struct InkDocument: Codable, Sendable {
         copy.pages = copy.pages.filter { !$0.value.isEmpty }
         copy.texts = copy.texts.filter { !$0.value.isEmpty }
         copy.tapes = copy.tapes.filter { !$0.value.isEmpty }
+        copy.images = copy.images.filter { !$0.value.isEmpty }
+        copy.links = copy.links.filter { !$0.value.isEmpty }
         copy.updated = Int64(Date().timeIntervalSince1970 * 1000)
         let encoder = JSONEncoder()
         let data = try encoder.encode(copy)

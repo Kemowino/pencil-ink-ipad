@@ -27,6 +27,11 @@ enum CommandPaletteTarget: Equatable {
     case coverAllTape
     case togglePinPage
     case manageLayers
+    case pasteImage
+    case addPageLink
+    case pinExcerptCard
+    case jumpBack
+    case openPageOverview
 }
 
 struct CommandPaletteCandidate: Equatable {
@@ -451,8 +456,65 @@ enum CommandPaletteEngine {
                     category: .action,
                     keywords: "layers annotations hide show toggle organize",
                     baseBoost: 32
+                ),
+                CommandPaletteCandidate(
+                    id: "act:paste-image",
+                    title: "Paste Image onto Page",
+                    subtitle: "Insert clipboard image onto the current page",
+                    iconName: "photo.on.rectangle.angled",
+                    shortcutHint: "Cmd+V",
+                    target: .pasteImage,
+                    category: .action,
+                    keywords: "paste image screenshot photo insert figure",
+                    baseBoost: 35
+                ),
+                CommandPaletteCandidate(
+                    id: "act:add-link",
+                    title: "Add Page Link…",
+                    subtitle: "Drop a clickable link pill to another page or book",
+                    iconName: "link.badge.plus",
+                    shortcutHint: "",
+                    target: .addPageLink,
+                    category: .action,
+                    keywords: "link deep jump cross reference page book",
+                    baseBoost: 34
+                ),
+                CommandPaletteCandidate(
+                    id: "act:excerpt",
+                    title: "Pin Excerpt Card from Current Page",
+                    subtitle: "Float a static snapshot of this page in the corner while reading elsewhere",
+                    iconName: "rectangle.inset.topright.filled",
+                    shortcutHint: "",
+                    target: .pinExcerptCard,
+                    category: .action,
+                    keywords: "excerpt peek pin card snapshot figure formula reference",
+                    baseBoost: 34
+                ),
+                CommandPaletteCandidate(
+                    id: "act:jump-back",
+                    title: "Jump Back",
+                    subtitle: "Return to the previous page before following a link",
+                    iconName: "arrow.uturn.backward",
+                    shortcutHint: "Cmd+[",
+                    target: .jumpBack,
+                    category: .action,
+                    keywords: "back jump return history previous link",
+                    baseBoost: 31
                 )
             ])
+            if !isPadPlatform {
+                actions.append(CommandPaletteCandidate(
+                    id: "act:overview",
+                    title: "Page Overview & Management",
+                    subtitle: "Thumbnails, insert/duplicate/hide pages, annotated filter",
+                    iconName: "square.grid.2x2",
+                    shortcutHint: "Cmd+Shift+G",
+                    target: .openPageOverview,
+                    category: .action,
+                    keywords: "overview thumbnails pages insert duplicate delete hide manage",
+                    baseBoost: 38
+                ))
+            }
             if isPadPlatform {
                 actions.append(CommandPaletteCandidate(
                     id: "act:tool-laser",

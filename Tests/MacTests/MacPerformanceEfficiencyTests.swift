@@ -175,13 +175,14 @@ final class MacPerformanceEfficiencyTests: XCTestCase {
 
     @MainActor
     func testMacFiveToolModesPreferencesAndPowerCooldowns() {
-        XCTAssertEqual(MacToolMode.allCases.count, 6, "macOS toolbar must expose Read, Pen, Highlight, Eraser, Text, Study Tape")
+        XCTAssertEqual(MacToolMode.allCases.count, 7, "macOS toolbar must expose Read, Pen, Highlight, Eraser, Text, Study Tape, Lasso")
         XCTAssertEqual(MacToolMode.read.rawValue, 0)
         XCTAssertEqual(MacToolMode.pen.rawValue, 1)
         XCTAssertEqual(MacToolMode.highlighter.rawValue, 2)
         XCTAssertEqual(MacToolMode.eraser.rawValue, 3)
         XCTAssertEqual(MacToolMode.textBox.rawValue, 4)
         XCTAssertEqual(MacToolMode.studyTape.rawValue, 5)
+        XCTAssertEqual(MacToolMode.lasso.rawValue, 6)
 
         let p = MacPreferences.shared
         XCTAssertFalse(p.activePenColorHex.isEmpty)
@@ -202,5 +203,39 @@ final class MacPerformanceEfficiencyTests: XCTestCase {
         XCTAssertLessThan(nom.coldDecodeCooldownMs, fair.coldDecodeCooldownMs)
         XCTAssertLessThan(fair.coldDecodeCooldownMs, serious.coldDecodeCooldownMs)
         XCTAssertLessThan(serious.coldDecodeCooldownMs, critical.coldDecodeCooldownMs)
+    }
+
+    func testSharedLassoAndShapeDetectorOnMac() {
+        // Shared LassoEngine works identically inside PencilInkMacTests
+        let strokeInside = InkStroke(
+            id: "ls-in", t: 10, tool: "pen", style: "ball", color: "#1c1c1e", size: 2.0,
+            pts: [100, 100, 0.5, 110, 110, 0.5, 120, 105, 0.5], straight: false,
+            _bakedSmooth: nil, _smoothLevel: nil, _sens: nil, _smartShape: nil
+        )
+        let strokeOut = InkStroke(
+            id: "ls-out", t: 11, tool: "pen", style: "ball", color: "#1c1c1e", size: 2.0,
+            pts: [400, 400, 0.5, 410, 410, 0.5], straight: true,
+            _bakedSmooth: nil, _smoothLevel: nil, _sens: nil, _smartShape: nil
+        )
+        let poly = [CGPoint(x: 80, y: 80), CGPoint(x: 160, y: 80), CGPoint(x: 160, y: 160), CGPoint(x: 80, y: 160)]
+        let found = LassoMath.selectStrokes(in: [strokeInside, strokeOut], polygon: poly)
+        XCTAssertEqual(found.selected.map(\.id), ["ls-in"])
+        let moved = LassoMath.transformedStroke(strokeInside, pivot: CGPoint(x: 110, y: 105), tx: 20, ty: -10, scale: 1.0, rotation: 0.0)
+        XCTAssertEqual(moved.pts[0], 120, accuracy: 0.01)
+        XCTAssertEqual(moved.pts[1], 90, accuracy: 0.01)
+
+        // Shared ShapeDetector recognizes a drawn straight line and circle inside PencilInkMacTests
+        let linePts = (0...12).map { i in
+            InkPoint(x: CGFloat(20 + i * 10), y: 50, p: 0.5, t: Double(i) * 0.02)
+        }
+        let line = ShapeDetector.detect(from: linePts, zoomScale: 1.0)
+        XCTAssertEqual(line?.kind, "Line")
+
+        let circlePts = (0...32).map { i -> InkPoint in
+            let a = CGFloat(i) / 32.0 * CGFloat.pi * 2.0
+            return InkPoint(x: 200 + 60 * cos(a), y: 200 + 60 * sin(a), p: 0.5, t: Double(i) * 0.02)
+        }
+        let circle = ShapeDetector.detect(from: circlePts, zoomScale: 1.0)
+        XCTAssertEqual(circle?.kind, "Circle")
     }
 }

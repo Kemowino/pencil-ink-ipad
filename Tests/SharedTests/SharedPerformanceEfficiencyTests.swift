@@ -861,4 +861,79 @@ final class SharedPerformanceEfficiencyTests: XCTestCase {
         XCTAssertTrue(actions.contains(where: { $0.target == .manageLayers }))
         XCTAssertTrue(actions.contains(where: { $0.target == .switchTool("tape") }))
     }
+
+    func testImagesDeepLinksJumpBackAndCRDT() throws {
+        let enc = JSONEncoder()
+        let emptyDoc = InkDocument.empty(name: "Empty.pdf")
+        let emptyJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: enc.encode(emptyDoc)) as? [String: Any])
+        XCTAssertNil(emptyJSON["images"])
+        XCTAssertNil(emptyJSON["links"])
+
+        // 1. InkAssetStore save / load / delete round-trip on temp PDF path
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("pink-assets-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let fakePDF = tmpDir.appendingPathComponent("Sample.pdf")
+
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let ctx = try XCTUnwrap(CGContext(
+            data: nil, width: 64, height: 48, bitsPerComponent: 8, bytesPerRow: 0,
+            space: cs, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ))
+        ctx.setFillColor(CGColor(red: 0.2, green: 0.5, blue: 0.85, alpha: 1.0))
+        ctx.fill(CGRect(x: 0, y: 0, width: 64, height: 48))
+        let cg = try XCTUnwrap(ctx.makeImage())
+        let saved = try InkAssetStore.shared.saveImage(cg, for: fakePDF, id: "unit-img-1")
+        XCTAssertEqual(saved.ext, "jpg")
+        let reloaded = try XCTUnwrap(InkAssetStore.shared.loadImage(id: "unit-img-1", ext: saved.ext, for: fakePDF))
+        XCTAssertEqual(reloaded.width, 64)
+        XCTAssertEqual(reloaded.height, 48)
+        InkAssetStore.shared.removeAsset(id: "unit-img-1", ext: saved.ext, for: fakePDF)
+        XCTAssertNil(InkAssetStore.shared.loadImage(id: "unit-img-1", ext: saved.ext, for: fakePDF))
+
+        // 2. InkImageItem crop & JSON round-trip (omits crop when uncropped)
+        let uncropped = InkImageItem(id: "im0", t: 10, x: 20, y: 30, w: 120, h: 90)
+        let uncroppedJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: enc.encode(uncropped)) as? [String: Any])
+        XCTAssertNil(uncroppedJSON["cropX"])
+        XCTAssertNil(uncroppedJSON["ext"])
+        let cropped = InkImageItem(id: "im1", t: 100, x: 20, y: 30, w: 120, h: 90, cropX: 0.1, cropY: 0.2, cropW: 0.7, cropH: 0.6)
+        XCTAssertTrue(cropped.hasCrop)
+        let decCropped = try JSONDecoder().decode(InkImageItem.self, from: enc.encode(cropped))
+        XCTAssertEqual(decCropped, cropped)
+
+        // 3. PageDeepLink hit-test & JumpBackStack bounded cap (20 entries)
+        let ln1 = PageDeepLink(id: "lk1", t: 50, x: 40, y: 60, label: "Theorem 4", targetPageKey: "12")
+        let pill = ln1.pillRect()
+        XCTAssertEqual(PageDeepLink.hitTest(at: CGPoint(x: pill.midX, y: pill.midY), in: [ln1]), 0)
+        XCTAssertNil(PageDeepLink.hitTest(at: CGPoint(x: 400, y: 400), in: [ln1]))
+
+        var stack = JumpBackStack(maxEntries: 20)
+        for i in 1...25 {
+            stack.push(JumpBackEntry(bookRelativePath: "Book.pdf", pageKey: "\(i)", pageNumber: i))
+        }
+        XCTAssertEqual(stack.count, 20)
+        XCTAssertEqual(stack.pop()?.pageNumber, 25)
+        XCTAssertEqual(stack.peek?.pageNumber, 24)
+
+        // 4. StudyExtrasLogPayload CRDT merge for images & links
+        var croppedNewer = cropped
+        croppedNewer.cropW = 0.5
+        croppedNewer.t = 500
+        let lnCross = PageDeepLink(id: "lk2", t: 80, x: 100, y: 120, label: "Ref", targetPageKey: "3", targetBookPath: "Notes.pdf")
+        let pA = WireCodec.StudyExtrasLogPayload(v: 1, images: ["1": [cropped]], links: ["1": [ln1]])
+        let pB = WireCodec.StudyExtrasLogPayload(v: 1, images: ["1": [croppedNewer]], links: ["1": [lnCross]])
+        let eA = try XCTUnwrap(DriveSyncManager.parseRemoteEntryStatic(name: "study.ipad.json.gz", bytes: WireCodec.gzipCompress(enc.encode(pA))))
+        let eB = try XCTUnwrap(DriveSyncManager.parseRemoteEntryStatic(name: "study.mac.json.gz", bytes: WireCodec.gzipCompress(enc.encode(pB))))
+        let combined = DriveSyncManager.combineRemoteEntriesStatic(eA, eB)
+        XCTAssertEqual(combined.images?["1"]?.first?.cropW, 0.5)
+        XCTAssertEqual(combined.links?["1"]?.count, 2)
+
+        // 5. CommandPaletteEngine actions for Milestone 3B
+        let macActs = CommandPaletteEngine.defaultActions(hasOpenDocument: true, isPadPlatform: false)
+        XCTAssertTrue(macActs.contains(where: { $0.target == .pasteImage }))
+        XCTAssertTrue(macActs.contains(where: { $0.target == .addPageLink }))
+        XCTAssertTrue(macActs.contains(where: { $0.target == .pinExcerptCard }))
+        XCTAssertTrue(macActs.contains(where: { $0.target == .jumpBack }))
+        XCTAssertTrue(macActs.contains(where: { $0.target == .openPageOverview }))
+    }
 }

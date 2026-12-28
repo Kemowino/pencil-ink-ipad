@@ -195,6 +195,16 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidatio
         workspaceController?.performDocumentRedo()
     }
 
+    @objc private func menuPaste() {
+        if let fr = NSApp.keyWindow?.firstResponder, (fr is NSTextView || fr is NSTextField) {
+            NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: nil)
+            return
+        }
+        if workspaceController?.pasteFromClipboardAction() != true {
+            NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: nil)
+        }
+    }
+
     @objc private func menuExportAnnotatedPDF() {
         workspaceController?.exportAnnotatedPDFAction()
     }
@@ -217,8 +227,8 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidatio
         case #selector(menuNewRuledNotebook), #selector(menuNewFolder):
             return !hasReader
         case #selector(menuExportAnnotatedPDF), #selector(menuToggleSidebar),
-             #selector(menuModeRead), #selector(menuModePen), #selector(menuModeHighlight), #selector(menuModeEraser), #selector(menuModeTextBox),
-             #selector(menuToggleBookmark), #selector(menuNamePage), #selector(menuZoomIn), #selector(menuZoomOut),
+             #selector(menuModeRead), #selector(menuModePen), #selector(menuModeHighlight), #selector(menuModeEraser), #selector(menuModeTextBox), #selector(menuModeLasso),
+             #selector(menuToggleBookmark), #selector(menuNamePage), #selector(menuPageOverview), #selector(menuZoomIn), #selector(menuZoomOut),
              #selector(menuZoomFit), #selector(menuToggleTwoUp):
             return hasReader
         case #selector(menuToggleHighQualityImages):
@@ -259,7 +269,12 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidatio
     @objc private func menuModeHighlight() { workspaceController?.setToolMode(.highlighter) }
     @objc private func menuModeEraser() { workspaceController?.setToolMode(.eraser) }
     @objc private func menuModeTextBox() { workspaceController?.setToolMode(.textBox) }
-    @objc private func menuLibraryBack() { workspaceController?.navigateLibraryBack() }
+    @objc private func menuModeLasso() { workspaceController?.setToolMode(.lasso) }
+    @objc private func menuPageOverview() { workspaceController?.presentPageOverviewSheet() }
+    @objc private func menuLibraryBack() {
+        if workspaceController?.jumpBackIfPossible() == true { return }
+        workspaceController?.navigateLibraryBack()
+    }
     @objc private func menuLibraryForward() { workspaceController?.navigateLibraryForward() }
     @objc private func menuToggleBookmark() { workspaceController?.toggleBookmarkAction() }
     @objc private func menuNamePage() { workspaceController?.nameCurrentPageAction() }
@@ -330,7 +345,7 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidatio
         editMenu.addItem(.separator())
         editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
         editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
-        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Paste", action: #selector(menuPaste), keyEquivalent: "v")
         editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editMenu.addItem(.separator())
         editMenu.addItem(withTitle: "Command Palette…", action: #selector(menuCommandPalette), keyEquivalent: "k")
@@ -356,6 +371,13 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidatio
         let tItem = NSMenuItem(title: "Text Box Mode", action: #selector(menuModeTextBox), keyEquivalent: "t")
         tItem.keyEquivalentModifierMask = [.command, .option]
         toolsMenu.addItem(tItem)
+        let lItem = NSMenuItem(title: "Lasso Tool", action: #selector(menuModeLasso), keyEquivalent: "l")
+        lItem.keyEquivalentModifierMask = [.command, .option]
+        toolsMenu.addItem(lItem)
+        toolsMenu.addItem(.separator())
+        let ovItem = NSMenuItem(title: "Page Overview & Management…", action: #selector(menuPageOverview), keyEquivalent: "G")
+        ovItem.keyEquivalentModifierMask = [.command, .shift]
+        toolsMenu.addItem(ovItem)
         toolsMenu.addItem(.separator())
         let hlSel = NSMenuItem(title: "Highlight Selected Text", action: #selector(menuHighlightSelection), keyEquivalent: "H")
         hlSel.keyEquivalentModifierMask = [.command, .shift]
