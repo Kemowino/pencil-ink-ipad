@@ -4130,7 +4130,8 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         }
 
         if toolState.tool == .tape {
-            let pt = localPoint(of: touch, in: pv, prev: nil)
+            let ip = localPoint(of: touch, in: pv, prev: nil)
+            let pt = CGPoint(x: ip.x, y: ip.y)
             activeTapeStartPt = pt
             activeTapeCurrentPt = pt
             activeTapePV = pv
@@ -4261,7 +4262,8 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         }
 
         if toolState.tool == .tape, let start = activeTapeStartPt {
-            let pt = localPoint(of: touch, in: pv, prev: nil)
+            let ip = localPoint(of: touch, in: pv, prev: nil)
+            let pt = CGPoint(x: ip.x, y: ip.y)
             activeTapeCurrentPt = pt
             let r = CGRect(x: min(start.x, pt.x), y: min(start.y, pt.y), width: abs(pt.x - start.x), height: abs(pt.y - start.y))
             pv.updateLiveTapeRect(r, colorHex: AppSettings.shared.activeTapeColorHex)
