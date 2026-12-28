@@ -214,6 +214,8 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidatio
             return workspaceController?.canRedoDocument ?? false
         case #selector(menuHighlightSelection):
             return workspaceController?.hasTextSelection ?? false
+        case #selector(menuNewRuledNotebook), #selector(menuNewFolder):
+            return !hasReader
         case #selector(menuExportAnnotatedPDF), #selector(menuToggleSidebar),
              #selector(menuModeRead), #selector(menuModePen), #selector(menuModeHighlight), #selector(menuModeEraser), #selector(menuModeTextBox),
              #selector(menuToggleBookmark), #selector(menuZoomIn), #selector(menuZoomOut),
@@ -247,6 +249,9 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidatio
     }
 
     @objc private func menuToggleSidebar() { workspaceController?.toggleSidebarAction() }
+    @objc private func menuCommandPalette() { workspaceController?.showCommandPaletteAction() }
+    @objc private func menuNewRuledNotebook() { workspaceController?.createNewRuledNotebookFromMenu() }
+    @objc private func menuNewFolder() { workspaceController?.createNewFolderFromMenu() }
     @objc private func menuFind() { workspaceController?.focusSearchAction() }
     @objc private func menuHighlightSelection() { workspaceController?.highlightSelectionAction() }
     @objc private func menuModeRead() { workspaceController?.setToolMode(.read) }
@@ -295,6 +300,11 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidatio
         // File Menu
         let fileItem = NSMenuItem()
         let fileMenu = NSMenu(title: "File")
+        fileMenu.addItem(withTitle: "New Ruled Notebook…", action: #selector(menuNewRuledNotebook), keyEquivalent: "n")
+        let newFolderItem = NSMenuItem(title: "New Folder…", action: #selector(menuNewFolder), keyEquivalent: "N")
+        newFolderItem.keyEquivalentModifierMask = [.command, .shift]
+        fileMenu.addItem(newFolderItem)
+        fileMenu.addItem(.separator())
         fileMenu.addItem(withTitle: "New Tab (Search Library)", action: #selector(newTabLibraryAction), keyEquivalent: "t")
         fileMenu.addItem(withTitle: "Library Tab", action: #selector(showLibraryTabAction), keyEquivalent: "l")
         fileMenu.addItem(withTitle: "Choose Vault Folder…", action: #selector(chooseVaultAction), keyEquivalent: "O")
@@ -320,6 +330,7 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidatio
         editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "Command Palette…", action: #selector(menuCommandPalette), keyEquivalent: "k")
         editMenu.addItem(withTitle: "Find…", action: #selector(menuFind), keyEquivalent: "f")
         editItem.submenu = editMenu
         mainMenu.addItem(editItem)

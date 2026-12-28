@@ -284,6 +284,7 @@ final class MacWorkspaceWindowController: NSWindowController,
     private let tabScroll = NSScrollView()
     private let tabStack = NSStackView()
     private let contentHost = NSView()
+    private let commandPaletteView = MacCommandPaletteView()
 
     // Pinned Library tab VC
     private let libraryVC: MacLibraryViewController
@@ -446,12 +447,26 @@ final class MacWorkspaceWindowController: NSWindowController,
         rootView.addSubview(contentHost)
         rootView.addSubview(tabStripContainer)
         tabStripContainer.layer?.zPosition = 200
+        commandPaletteView.translatesAutoresizingMaskIntoConstraints = false
+        commandPaletteView.onSelectTarget = { [weak self] target in
+            self?.executeCommandPaletteTarget(target)
+        }
+        commandPaletteView.onDismiss = { [weak self] in
+            self?.restoreFocusAfterPaletteDismiss()
+        }
+        rootView.addSubview(commandPaletteView)
+        commandPaletteView.layer?.zPosition = 400
 
         NSLayoutConstraint.activate([
             rootView.topAnchor.constraint(equalTo: contentView.topAnchor),
             rootView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
             rootView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
             rootView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
+
+            commandPaletteView.topAnchor.constraint(equalTo: rootView.topAnchor),
+            commandPaletteView.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
+            commandPaletteView.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
+            commandPaletteView.bottomAnchor.constraint(equalTo: rootView.bottomAnchor),
 
             contentHost.topAnchor.constraint(equalTo: rootView.topAnchor),
             contentHost.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
@@ -1297,7 +1312,7 @@ final class MacWorkspaceWindowController: NSWindowController,
         UserDefaults.standard.set(index + 1, forKey: session.lastPageStorageKey)
     }
 
-    func zeroCanvas(_ view: MacZeroScrollCanvasView, didHighlightSelection selection: PDFSelection, pageIndex: Int) {
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, didHighlightSelection selection: PDFSelection, pageIndex: Int, colorHexOverride: String? = nil) {
         guard let session = activeReaderSession, let res = session.virtualResult,
               pageIndex >= 0, pageIndex < res.slots.count,
               let page = res.document.page(at: pageIndex) else { return }
@@ -1306,7 +1321,7 @@ final class MacWorkspaceWindowController: NSWindowController,
         guard !lines.isEmpty else { return }
 
         let crop = page.bounds(for: .cropBox)
-        let colorHex = MacPreferences.shared.activeHlColorHex
+        let colorHex = colorHexOverride ?? MacPreferences.shared.activeHlColorHex
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         var added: [InkStroke] = []
 
@@ -1610,6 +1625,153 @@ final class MacWorkspaceWindowController: NSWindowController,
             return dirty
         }
         return .null
+    }
+
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, didRequestToolMode mode: MacToolMode) {
+        setToolMode(mode)
+    }
+
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, didRequestStepToolSize delta: Int) {
+        stepActiveToolSize(delta: delta)
+    }
+
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, didRequestAddNoteAt pagePoint: CGPoint, pageIndex: Int, overlay: MacPageOverlayView) {
+        guard let session = activeReaderSession, let res = session.virtualResult,
+              pageIndex >= 0, pageIndex < res.slots.count else { return }
+        let slot = res.slots[pageIndex]
+        let fresh = makeNewTextBox(at: pagePoint, slot: slot, isHobonichi: res.isHobonichi)
+        openTextBoxEditor(for: fresh, original: nil, on: overlay)
+    }
+
+    func zeroCanvasDidRequestToggleBookmark(_ view: MacZeroScrollCanvasView) {
+        toggleBookmarkAction()
+    }
+
+    func zeroCanvasDidRequestFitToWidth(_ view: MacZeroScrollCanvasView) {
+        zoomToFitAction()
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        canvasView.resetSpacebarPanState()
+    }
+
+    func stepActiveToolSize(delta: Int) {
+        let prefs = MacPreferences.shared
+        switch canvasView.toolMode {
+        case .pen:
+            prefs.penSizeIndex = max(0, min(prefs.penSizes.count - 1, prefs.penSizeIndex + delta))
+        case .highlighter:
+            prefs.hlSizeIndex = max(0, min(prefs.hlSizes.count - 1, prefs.hlSizeIndex + delta))
+        case .eraser:
+            prefs.eraserSizeIndex = max(0, min(prefs.eraserSizes.count - 1, prefs.eraserSizeIndex + delta))
+        case .textBox:
+            prefs.textSize = max(8, min(72, prefs.textSize + Double(delta * 2)))
+            if activeTextEditor != nil {
+                updateActiveTextBoxStyle()
+            }
+        case .read:
+            break
+        }
+        optionsBar.update(for: canvasView.toolMode, hasActiveTextBox: activeTextEditor != nil)
+    }
+
+    @objc func showCommandPaletteAction() {
+        if !commandPaletteView.isHidden {
+            commandPaletteView.dismiss()
+            return
+        }
+        let hasDoc = (activeReaderSession != nil)
+        let maxP = activeReaderSession?.virtualResult?.slots.count
+        var candidates = CommandPaletteEngine.defaultActions(hasOpenDocument: hasDoc, isPadPlatform: false)
+
+        for tab in tabs where !tab.isLibrary {
+            candidates.append(CommandPaletteCandidate(
+                id: "tab:\(tab.id)",
+                title: tab.title,
+                subtitle: "Open Tab",
+                iconName: "doc.text.fill",
+                shortcutHint: "",
+                target: .openTab(tab.id),
+                category: .tab,
+                keywords: tab.relativePath,
+                baseBoost: 20
+            ))
+        }
+        for pdf in vault.pdfs {
+            candidates.append(CommandPaletteCandidate(
+                id: "book:\(pdf.relativePath)",
+                title: pdf.name,
+                subtitle: pdf.relativeFolder.isEmpty ? (pdf.isHobonichi ? "Hobonichi Journal" : "Vault Root") : pdf.relativeFolder,
+                iconName: pdf.isHobonichi ? "calendar" : "doc.text",
+                shortcutHint: "",
+                target: .openBook(relativePath: pdf.relativePath),
+                category: .book,
+                keywords: pdf.relativePath,
+                baseBoost: vault.isFavorite(pdf.relativePath) ? 15 : 0
+            ))
+        }
+        commandPaletteView.present(candidates: candidates, maxPageCount: maxP)
+    }
+
+    private func restoreFocusAfterPaletteDismiss() {
+        if activeReaderSession != nil {
+            window?.makeFirstResponder(canvasView)
+        } else {
+            libraryVC.focusContentListOrGrid()
+        }
+    }
+
+    private func executeCommandPaletteTarget(_ target: CommandPaletteTarget) {
+        switch target {
+        case .goToPage(let pageNum):
+            if let res = activeReaderSession?.virtualResult {
+                let idx = max(0, min(res.slots.count - 1, pageNum - 1))
+                canvasView.goToPage(at: idx, triggerSettle: true)
+            }
+            window?.makeFirstResponder(canvasView)
+        case .openTab(let id):
+            switchToTab(id: id)
+        case .openBook(let relPath):
+            let low = relPath.lowercased()
+            if let pdf = vault.pdfs.first(where: { $0.relativePath.lowercased() == low }) {
+                vault.recordRecentlyOpened(pdf.relativePath)
+                openPDFTab(at: pdf.url, relativePath: pdf.relativePath)
+            }
+        case .newRuledNotebook:
+            showLibraryTab(focusSearch: false)
+            libraryVC.createNotebookFromShortcut()
+        case .newHobonichiJournal:
+            showLibraryTab(focusSearch: false)
+            libraryVC.createJournalFromShortcut()
+        case .toggleBookmark:
+            toggleBookmarkAction()
+            window?.makeFirstResponder(canvasView)
+        case .fitToWidth:
+            zoomToFitAction()
+            window?.makeFirstResponder(canvasView)
+        case .switchTool(let name):
+            switch name {
+            case "read": setToolMode(.read)
+            case "pen": setToolMode(.pen)
+            case "highlight": setToolMode(.highlighter)
+            case "eraser": setToolMode(.eraser)
+            case "text": setToolMode(.textBox)
+            default: break
+            }
+            window?.makeFirstResponder(canvasView)
+        case .syncNow:
+            syncNowAction()
+        }
+    }
+
+    func createNewRuledNotebookFromMenu() {
+        showLibraryTab(focusSearch: false)
+        libraryVC.createNotebookFromShortcut()
+    }
+
+    func createNewFolderFromMenu() {
+        showLibraryTab(focusSearch: false)
+        libraryVC.createFolderFromShortcut()
     }
 
     func zeroCanvas(_ view: MacZeroScrollCanvasView, canSwipeToTabDelta delta: Int) -> Bool {
@@ -2180,7 +2342,7 @@ final class MacWorkspaceWindowController: NSWindowController,
         guard let sel = canvasView.currentSelection,
               let idx = canvasView.currentSelectionPageIndex,
               !(sel.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        zeroCanvas(canvasView, didHighlightSelection: sel, pageIndex: idx)
+        zeroCanvas(canvasView, didHighlightSelection: sel, pageIndex: idx, colorHexOverride: nil)
         canvasView.clearSelection()
     }
 

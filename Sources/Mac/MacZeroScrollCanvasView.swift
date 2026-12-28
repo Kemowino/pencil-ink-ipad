@@ -9,7 +9,12 @@ protocol MacZeroScrollCanvasDelegate: AnyObject {
     func zeroCanvas(_ view: MacZeroScrollCanvasView, strokesForPageKey key: String) -> [InkStroke]
     func zeroCanvas(_ view: MacZeroScrollCanvasView, textBoxesForPageKey key: String) -> [InkTextBox]
     func zeroCanvas(_ view: MacZeroScrollCanvasView, activeHiddenTextBoxIDForPageKey key: String) -> String?
-    func zeroCanvas(_ view: MacZeroScrollCanvasView, didHighlightSelection selection: PDFSelection, pageIndex: Int)
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, didHighlightSelection selection: PDFSelection, pageIndex: Int, colorHexOverride: String?)
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, didRequestToolMode mode: MacToolMode)
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, didRequestStepToolSize delta: Int)
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, didRequestAddNoteAt pagePoint: CGPoint, pageIndex: Int, overlay: MacPageOverlayView)
+    func zeroCanvasDidRequestToggleBookmark(_ view: MacZeroScrollCanvasView)
+    func zeroCanvasDidRequestFitToWidth(_ view: MacZeroScrollCanvasView)
     func zeroCanvas(_ view: MacZeroScrollCanvasView, didBeginPenAt pagePoint: CGPoint, pageIndex: Int, overlay: MacPageOverlayView)
     func zeroCanvas(_ view: MacZeroScrollCanvasView, didDragPenTo pagePoint: CGPoint, pageIndex: Int, shiftHeld: Bool)
     func zeroCanvas(_ view: MacZeroScrollCanvasView, didEndPenOn pageIndex: Int)
@@ -311,6 +316,13 @@ final class MacZeroScrollCanvasView: NSView {
 
     // Live GPU pinch-to-zoom state (0% tile/surface churn mid-gesture)
     private var isLiveZooming = false
+    private var isSpacebarHeld = false
+    private var didDragWhileSpaceHeld = false
+    private var isSpacebarPanning = false
+    private var spacePanShiftHeld = false
+    private var spacePanLastWindowPt: NSPoint = .zero
+    private var lastContextHitPageIndex: Int? = nil
+    private var lastContextHitPoint: CGPoint = .zero
     private var liveZoomBaseScale: CGFloat = 1.0
     private var liveZoomRatio: CGFloat = 1.0
     private var liveZoomAnchor: CGPoint = .zero
@@ -1436,6 +1448,21 @@ final class MacZeroScrollCanvasView: NSView {
     }
 
     override func scrollWheel(with event: NSEvent) {
+        // Option/Cmd + Scroll Wheel zooms smoothly anchored at the mouse cursor position
+        if !isTrackingHorizontalTabSwipe,
+           (event.modifierFlags.contains(.option) || event.modifierFlags.contains(.command)),
+           abs(event.scrollingDeltaY) > 0.01 {
+            let local = convert(event.locationInWindow, from: nil)
+            let anchor = CGPoint(
+                x: max(0, min(bounds.width, local.x)),
+                y: max(0, min(bounds.height, local.y))
+            )
+            let coeff: CGFloat = event.hasPreciseScrollingDeltas ? 0.006 : 0.06
+            let factor = exp(event.scrollingDeltaY * coeff)
+            setScaleFactor(scaleFactor * factor, anchorInViewport: anchor)
+            return
+        }
+
         // Native 2-finger horizontal trackpad swipe between open tabs / back to Library when not horizontally scrollable
         if event.hasPreciseScrollingDeltas,
            !isLiveZooming,
@@ -1600,27 +1627,133 @@ final class MacZeroScrollCanvasView: NSView {
         setScaleFactor(finalScale, anchorInViewport: anchor)
     }
 
+    func resetSpacebarPanState() {
+        let changed = isSpacebarHeld || isSpacebarPanning
+        isSpacebarHeld = false
+        isSpacebarPanning = false
+        didDragWhileSpaceHeld = false
+        spacePanShiftHeld = false
+        if changed {
+            window?.invalidateCursorRects(for: self)
+        }
+    }
+
+    override func resignFirstResponder() -> Bool {
+        resetSpacebarPanState()
+        return super.resignFirstResponder()
+    }
+
     override func keyDown(with event: NSEvent) {
+        // Never intercept typing while a text box or search field has focus!
+        if let fr = window?.firstResponder, (fr is NSTextView || fr is NSTextField) {
+            super.keyDown(with: event)
+            return
+        }
+
+        let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
+
+        // Hold Spacebar + Drag to Pan in ANY tool mode; tap Spacebar (release without drag) to Page Down / Up.
+        if event.keyCode == 49 && !mods.contains(.command) && !mods.contains(.control) && !mods.contains(.option) {
+            if !isSpacebarHeld {
+                isSpacebarHeld = true
+                didDragWhileSpaceHeld = false
+                spacePanShiftHeld = mods.contains(.shift)
+                window?.invalidateCursorRects(for: self)
+                NSCursor.openHand.set()
+            }
+            return
+        }
+
         let pageStep = max(120, bounds.height * 0.88)
         switch event.keyCode {
-        case 49: // Space
-            let dir: CGFloat = event.modifierFlags.contains(.shift) ? -1 : 1
-            applyScrollDelta(dx: 0, dy: pageStep * dir, gestureEnded: true, smoothWheel: true)
         case 121: // Page Down
             applyScrollDelta(dx: 0, dy: pageStep, gestureEnded: true, smoothWheel: true)
+            return
         case 116: // Page Up
             applyScrollDelta(dx: 0, dy: -pageStep, gestureEnded: true, smoothWheel: true)
+            return
         case 125: // Down Arrow
             applyScrollDelta(dx: 0, dy: 72, gestureEnded: true, smoothWheel: true)
+            return
         case 126: // Up Arrow
             applyScrollDelta(dx: 0, dy: -72, gestureEnded: true, smoothWheel: true)
+            return
         case 115: // Home
             goToPage(at: 0, triggerSettle: true)
+            return
         case 119: // End
             goToPage(at: max(0, slots.count - 1), triggerSettle: true)
+            return
         default:
-            super.keyDown(with: event)
+            break
         }
+
+        // Single-key Reader shortcuts (strictly when Cmd/Ctrl/Opt are NOT held)
+        if !mods.contains(.command), !mods.contains(.control), !mods.contains(.option),
+           let chars = event.charactersIgnoringModifiers, !chars.isEmpty {
+            let lower = chars.lowercased()
+            // Selection quick-highlight colors (Y/G/B/K or Shift+H)
+            if let sel = currentSelection,
+               let idx = currentSelectionPageIndex,
+               !(sel.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let quickHex: String?
+                if lower == "y" { quickHex = "#ffde59" }
+                else if lower == "g" { quickHex = "#69e6a6" }
+                else if lower == "b" { quickHex = "#74c7ff" }
+                else if lower == "k" || (lower == "h" && mods.contains(.shift)) { quickHex = "#ff94af" }
+                else { quickHex = nil }
+                if let hex = quickHex {
+                    canvasDelegate?.zeroCanvas(self, didHighlightSelection: sel, pageIndex: idx, colorHexOverride: hex)
+                    clearSelection()
+                    return
+                }
+            }
+
+            if !mods.contains(.shift) {
+                switch lower {
+                case "1", "r":
+                    canvasDelegate?.zeroCanvas(self, didRequestToolMode: .read)
+                    return
+                case "2", "p":
+                    canvasDelegate?.zeroCanvas(self, didRequestToolMode: .pen)
+                    return
+                case "3", "h":
+                    canvasDelegate?.zeroCanvas(self, didRequestToolMode: .highlighter)
+                    return
+                case "4", "e":
+                    canvasDelegate?.zeroCanvas(self, didRequestToolMode: .eraser)
+                    return
+                case "5", "t":
+                    canvasDelegate?.zeroCanvas(self, didRequestToolMode: .textBox)
+                    return
+                case "[":
+                    canvasDelegate?.zeroCanvas(self, didRequestStepToolSize: -1)
+                    return
+                case "]":
+                    canvasDelegate?.zeroCanvas(self, didRequestStepToolSize: 1)
+                    return
+                default:
+                    break
+                }
+            }
+        }
+
+        super.keyDown(with: event)
+    }
+
+    override func keyUp(with event: NSEvent) {
+        if event.keyCode == 49 && isSpacebarHeld {
+            let wasDrag = didDragWhileSpaceHeld
+            let shift = spacePanShiftHeld
+            resetSpacebarPanState()
+            if !wasDrag {
+                let pageStep = max(120, bounds.height * 0.88)
+                let dir: CGFloat = shift ? -1 : 1
+                applyScrollDelta(dx: 0, dy: pageStep * dir, gestureEnded: true, smoothWheel: true)
+            }
+            return
+        }
+        super.keyUp(with: event)
     }
 
     // MARK: - O(log N) Visible Range & Directional Rendering
@@ -2166,24 +2299,79 @@ final class MacZeroScrollCanvasView: NSView {
     // MARK: - Mouse, Scrollbar Drag, Context Menu, Text Selection, Highlighter & Text Box Routing
 
     override func menu(for event: NSEvent) -> NSMenu? {
-        guard let sel = currentSelection, !(sel.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return nil
-        }
+        let hit = hitPage(for: event)
+        lastContextHitPageIndex = hit?.index
+        lastContextHitPoint = hit?.topLeftPt ?? .zero
+
+        let hasSelection = !(currentSelection?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard hasSelection || hit != nil else { return nil }
+
         let m = NSMenu()
-        let hl = NSMenuItem(title: "Highlight Selection", action: #selector(contextHighlightSelection), keyEquivalent: "H")
-        hl.keyEquivalentModifierMask = [.command, .shift]
-        hl.target = self
-        m.addItem(hl)
-        let cp = NSMenuItem(title: "Copy", action: #selector(copy(_:)), keyEquivalent: "c")
-        cp.target = self
-        m.addItem(cp)
+        if hasSelection {
+            let hl = NSMenuItem(title: "Highlight Selection", action: #selector(contextHighlightSelection), keyEquivalent: "H")
+            hl.keyEquivalentModifierMask = [.command, .shift]
+            hl.target = self
+            m.addItem(hl)
+            let cp = NSMenuItem(title: "Copy", action: #selector(copy(_:)), keyEquivalent: "c")
+            cp.target = self
+            m.addItem(cp)
+            if hit != nil { m.addItem(.separator()) }
+        }
+        if hit != nil {
+            let note = NSMenuItem(title: "Add Note Here", action: #selector(contextAddNoteHere), keyEquivalent: "")
+            note.target = self
+            m.addItem(note)
+            let bm = NSMenuItem(title: "Toggle Page Bookmark", action: #selector(contextToggleBookmark), keyEquivalent: "")
+            bm.target = self
+            m.addItem(bm)
+            let fit = NSMenuItem(title: "Fit to Width", action: #selector(contextFitToWidth), keyEquivalent: "")
+            fit.target = self
+            m.addItem(fit)
+            m.addItem(.separator())
+            let toRead = NSMenuItem(title: "Switch to Read", action: #selector(contextSwitchToRead), keyEquivalent: "")
+            toRead.target = self
+            m.addItem(toRead)
+            let toPen = NSMenuItem(title: "Switch to Pen", action: #selector(contextSwitchToPen), keyEquivalent: "")
+            toPen.target = self
+            m.addItem(toPen)
+            let toText = NSMenuItem(title: "Switch to Text", action: #selector(contextSwitchToText), keyEquivalent: "")
+            toText.target = self
+            m.addItem(toText)
+        }
         return m
     }
 
     @objc private func contextHighlightSelection() {
         guard let sel = currentSelection, let idx = currentSelectionPageIndex else { return }
-        canvasDelegate?.zeroCanvas(self, didHighlightSelection: sel, pageIndex: idx)
+        canvasDelegate?.zeroCanvas(self, didHighlightSelection: sel, pageIndex: idx, colorHexOverride: nil)
         clearSelection()
+    }
+
+    @objc private func contextAddNoteHere() {
+        guard let idx = lastContextHitPageIndex, idx >= 0, idx < slots.count else { return }
+        mountOverlayIfNeeded(for: idx)
+        guard let ov = activeOverlays[idx] else { return }
+        canvasDelegate?.zeroCanvas(self, didRequestAddNoteAt: lastContextHitPoint, pageIndex: idx, overlay: ov)
+    }
+
+    @objc private func contextToggleBookmark() {
+        canvasDelegate?.zeroCanvasDidRequestToggleBookmark(self)
+    }
+
+    @objc private func contextFitToWidth() {
+        canvasDelegate?.zeroCanvasDidRequestFitToWidth(self)
+    }
+
+    @objc private func contextSwitchToRead() {
+        canvasDelegate?.zeroCanvas(self, didRequestToolMode: .read)
+    }
+
+    @objc private func contextSwitchToPen() {
+        canvasDelegate?.zeroCanvas(self, didRequestToolMode: .pen)
+    }
+
+    @objc private func contextSwitchToText() {
+        canvasDelegate?.zeroCanvas(self, didRequestToolMode: .textBox)
     }
 
     @objc func copy(_ sender: Any?) {
@@ -2198,6 +2386,14 @@ final class MacZeroScrollCanvasView: NSView {
         }
         window?.makeFirstResponder(self)
         canvasDelegate?.zeroCanvasDidClickOutsideTextBox(self)
+
+        if isSpacebarHeld {
+            isSpacebarPanning = true
+            didDragWhileSpaceHeld = true
+            spacePanLastWindowPt = event.locationInWindow
+            NSCursor.closedHand.set()
+            return
+        }
 
         let viewPt = convert(event.locationInWindow, from: nil)
         if maxScrollY() > 8 && viewPt.x >= bounds.width - (scrollbarWidth + scrollbarInset * 2 + 6) {
@@ -2275,6 +2471,14 @@ final class MacZeroScrollCanvasView: NSView {
     }
 
     override func mouseDragged(with event: NSEvent) {
+        if isSpacebarPanning {
+            let pt = event.locationInWindow
+            let dx = -(pt.x - spacePanLastWindowPt.x)
+            let dy = (pt.y - spacePanLastWindowPt.y)
+            spacePanLastWindowPt = pt
+            applyScrollDelta(dx: dx, dy: dy, gestureEnded: false, smoothWheel: false)
+            return
+        }
         if isDraggingScrollbar {
             let viewPt = convert(event.locationInWindow, from: nil)
             scrollToScrollbarY(viewPt.y - scrollbarDragOffsetY)
@@ -2346,6 +2550,16 @@ final class MacZeroScrollCanvasView: NSView {
     }
 
     override func mouseUp(with event: NSEvent) {
+        if isSpacebarPanning {
+            isSpacebarPanning = false
+            if isSpacebarHeld {
+                NSCursor.openHand.set()
+            } else {
+                window?.invalidateCursorRects(for: self)
+            }
+            schedulePostScrollRetinaUpgrade(delayMs: 80)
+            return
+        }
         if isDraggingScrollbar {
             isDraggingScrollbar = false
             schedulePostScrollRetinaUpgrade(delayMs: 80)
@@ -2439,6 +2653,14 @@ final class MacZeroScrollCanvasView: NSView {
 
     override func resetCursorRects() {
         super.resetCursorRects()
+        if isSpacebarPanning {
+            addCursorRect(bounds, cursor: .closedHand)
+            return
+        }
+        if isSpacebarHeld {
+            addCursorRect(bounds, cursor: .openHand)
+            return
+        }
         switch toolMode {
         case .read:
             break

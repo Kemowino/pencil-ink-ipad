@@ -830,26 +830,71 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
 
     override var canBecomeFirstResponder: Bool { true }
 
+    private func isTextInputFirstResponder() -> Bool {
+        if activeTextEditor != nil { return true }
+        guard let fr = view.window?.firstResponder else { return false }
+        return fr is UITextView || fr is UITextField
+    }
+
     override var keyCommands: [UIKeyCommand]? {
-        [
+        if isTextInputFirstResponder() {
+            return [
+                UIKeyCommand(input: UIKeyCommand.inputEscape, modifierFlags: [], action: #selector(kbEscape)),
+                UIKeyCommand(input: "\r", modifierFlags: .command, action: #selector(kbEscape))
+            ]
+        }
+
+        let scrollDown = UIKeyCommand(input: " ", modifierFlags: [], action: #selector(kbScrollPageDown))
+        scrollDown.wantsPriorityOverSystemBehavior = true
+        let scrollUp = UIKeyCommand(input: " ", modifierFlags: .shift, action: #selector(kbScrollPageUp))
+        scrollUp.wantsPriorityOverSystemBehavior = true
+        let pageDown = UIKeyCommand(input: UIKeyCommand.inputPageDown, modifierFlags: [], action: #selector(kbScrollPageDown))
+        pageDown.wantsPriorityOverSystemBehavior = true
+        let pageUp = UIKeyCommand(input: UIKeyCommand.inputPageUp, modifierFlags: [], action: #selector(kbScrollPageUp))
+        pageUp.wantsPriorityOverSystemBehavior = true
+        let arrowDown = UIKeyCommand(input: UIKeyCommand.inputDownArrow, modifierFlags: [], action: #selector(kbScrollLineDown))
+        arrowDown.wantsPriorityOverSystemBehavior = true
+        let arrowUp = UIKeyCommand(input: UIKeyCommand.inputUpArrow, modifierFlags: [], action: #selector(kbScrollLineUp))
+        arrowUp.wantsPriorityOverSystemBehavior = true
+
+        return [
             UIKeyCommand(input: "z", modifierFlags: .command, action: #selector(kbUndo)),
             UIKeyCommand(input: "z", modifierFlags: [.command, .shift], action: #selector(kbRedo)),
             UIKeyCommand(input: "=", modifierFlags: .command, action: #selector(kbZoomIn)),
             UIKeyCommand(input: "+", modifierFlags: .command, action: #selector(kbZoomIn)),
             UIKeyCommand(input: "-", modifierFlags: .command, action: #selector(kbZoomOut)),
             UIKeyCommand(input: "0", modifierFlags: .command, action: #selector(kbResetZoom)),
+            UIKeyCommand(input: "d", modifierFlags: .command, action: #selector(kbToggleBookmark)),
             UIKeyCommand(input: UIKeyCommand.inputEscape, modifierFlags: [], action: #selector(kbEscape)),
-            UIKeyCommand(input: "\r", modifierFlags: .command, action: #selector(kbEscape))
+            UIKeyCommand(input: "\r", modifierFlags: .command, action: #selector(kbEscape)),
+            // Single-key tool switches (strictly disabled while editing text)
+            UIKeyCommand(input: "1", modifierFlags: [], action: #selector(kbToolHand)),
+            UIKeyCommand(input: "r", modifierFlags: [], action: #selector(kbToolHand)),
+            UIKeyCommand(input: "2", modifierFlags: [], action: #selector(kbToolPen)),
+            UIKeyCommand(input: "p", modifierFlags: [], action: #selector(kbToolPen)),
+            UIKeyCommand(input: "3", modifierFlags: [], action: #selector(kbToolHighlighter)),
+            UIKeyCommand(input: "h", modifierFlags: [], action: #selector(kbToolHighlighter)),
+            UIKeyCommand(input: "4", modifierFlags: [], action: #selector(kbToolEraser)),
+            UIKeyCommand(input: "e", modifierFlags: [], action: #selector(kbToolEraser)),
+            UIKeyCommand(input: "5", modifierFlags: [], action: #selector(kbToolText)),
+            UIKeyCommand(input: "t", modifierFlags: [], action: #selector(kbToolText)),
+            UIKeyCommand(input: "6", modifierFlags: [], action: #selector(kbToolLaser)),
+            UIKeyCommand(input: "l", modifierFlags: [], action: #selector(kbToolLaser)),
+            // Size stepping
+            UIKeyCommand(input: "[", modifierFlags: [], action: #selector(kbSizeDown)),
+            UIKeyCommand(input: "]", modifierFlags: [], action: #selector(kbSizeUp)),
+            // Keyboard scrolling
+            scrollDown, scrollUp, pageDown, pageUp, arrowDown, arrowUp
         ]
     }
 
     @objc private func kbUndo() {
-        guard activeTextEditor == nil else { return }
+        guard !isTextInputFirstResponder() else { return }
         performUndo()
     }
 
     @objc private func kbRedo() {
-        guard activeTextEditor == nil else { return }
+        guard !isTextInputFirstResponder() else { return }
         performRedo()
     }
 
@@ -865,6 +910,102 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
 
     @objc private func kbResetZoom() {
         resetZoom()
+    }
+
+    @objc private func kbToggleBookmark() {
+        guard !isTextInputFirstResponder() else { return }
+        toggleBookmarkForCurrentPage()
+    }
+
+    @objc private func kbToolHand() { guard !isTextInputFirstResponder() else { return }; selectToolFromShortcut(.hand) }
+    @objc private func kbToolPen() { guard !isTextInputFirstResponder() else { return }; selectToolFromShortcut(.pen) }
+    @objc private func kbToolHighlighter() { guard !isTextInputFirstResponder() else { return }; selectToolFromShortcut(.highlighter) }
+    @objc private func kbToolEraser() { guard !isTextInputFirstResponder() else { return }; selectToolFromShortcut(.eraser) }
+    @objc private func kbToolText() { guard !isTextInputFirstResponder() else { return }; selectToolFromShortcut(.text) }
+    @objc private func kbToolLaser() { guard !isTextInputFirstResponder() else { return }; selectToolFromShortcut(.laser) }
+
+    @objc private func kbSizeDown() {
+        guard !isTextInputFirstResponder() else { return }
+        stepActiveToolSize(delta: -1)
+    }
+
+    @objc private func kbSizeUp() {
+        guard !isTextInputFirstResponder() else { return }
+        stepActiveToolSize(delta: 1)
+    }
+
+    @objc private func kbScrollPageDown() {
+        guard !isTextInputFirstResponder() else { return }
+        scrollBy(dy: max(180, scrollView.bounds.height * 0.85))
+    }
+
+    @objc private func kbScrollPageUp() {
+        guard !isTextInputFirstResponder() else { return }
+        scrollBy(dy: -max(180, scrollView.bounds.height * 0.85))
+    }
+
+    @objc private func kbScrollLineDown() {
+        guard !isTextInputFirstResponder() else { return }
+        scrollBy(dy: 120)
+    }
+
+    @objc private func kbScrollLineUp() {
+        guard !isTextInputFirstResponder() else { return }
+        scrollBy(dy: -120)
+    }
+
+    func selectToolFromShortcut(_ newTool: DrawingTool) {
+        toolState.tool = newTool
+        onToolChanged(to: newTool)
+        let label: String
+        switch newTool {
+        case .hand: label = "Read / Hand"
+        case .pen: label = "Pen"
+        case .highlighter: label = "Highlighter"
+        case .eraser: label = "Eraser"
+        case .text: label = "Text"
+        case .laser: label = "Laser"
+        case .lasso: label = "Lasso"
+        }
+        toolState.showToast(label)
+    }
+
+    func stepActiveToolSize(delta: Int) {
+        guard delta != 0 else { return }
+        switch toolState.tool {
+        case .pen:
+            guard !toolState.penSizes.isEmpty else { return }
+            let next = max(0, min(toolState.penSizes.count - 1, toolState.penSizeIndex + delta))
+            guard next != toolState.penSizeIndex else { return }
+            toolState.penSizeIndex = next
+            toolState.showToast(String(format: "Pen %.1f pt", toolState.penSizes[next]))
+        case .highlighter:
+            guard !toolState.hlSizes.isEmpty else { return }
+            let next = max(0, min(toolState.hlSizes.count - 1, toolState.hlSizeIndex + delta))
+            guard next != toolState.hlSizeIndex else { return }
+            toolState.hlSizeIndex = next
+            toolState.showToast(String(format: "Highlighter %.0f pt", toolState.hlSizes[next]))
+        case .eraser:
+            guard !toolState.eraserSizes.isEmpty else { return }
+            let next = max(0, min(toolState.eraserSizes.count - 1, toolState.eraserSizeIndex + delta))
+            guard next != toolState.eraserSizeIndex else { return }
+            toolState.eraserSizeIndex = next
+            toolState.showToast(String(format: "Eraser %.0f pt", toolState.eraserSizes[next]))
+        case .text:
+            let next = max(10.0, min(64.0, toolState.textSize + Double(delta * 2)))
+            guard next != toolState.textSize else { return }
+            toolState.textSize = next
+            toolState.showToast("Text \(Int(next)) pt")
+        default:
+            break
+        }
+    }
+
+    private func scrollBy(dy: CGFloat) {
+        let minY = -scrollView.contentInset.top
+        let maxY = max(minY, scrollView.contentSize.height - scrollView.bounds.height + scrollView.contentInset.bottom)
+        let targetY = max(minY, min(maxY, scrollView.contentOffset.y + dy))
+        scrollView.setContentOffset(CGPoint(x: scrollView.contentOffset.x, y: targetY), animated: true)
     }
 
     @objc private func kbEscape() {

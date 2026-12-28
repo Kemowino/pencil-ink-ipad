@@ -563,4 +563,90 @@ final class SharedPerformanceEfficiencyTests: XCTestCase {
         XCTAssertEqual(b5.height - b1.height, 4.0 * 28.0, accuracy: 2.0)
         XCTAssertEqual(b10.height - b5.height, 5.0 * 28.0, accuracy: 2.0)
     }
+
+    func testCommandPaletteEngineSearchAndRanking() {
+        // 1. Page jump parsing (accept valid syntaxes, reject words / zero / negative)
+        XCTAssertEqual(CommandPaletteEngine.parsePageJump(":42"), 42)
+        XCTAssertEqual(CommandPaletteEngine.parsePageJump(": 7"), 7)
+        XCTAssertEqual(CommandPaletteEngine.parsePageJump("p 12"), 12)
+        XCTAssertEqual(CommandPaletteEngine.parsePageJump("p. 3"), 3)
+        XCTAssertEqual(CommandPaletteEngine.parsePageJump("p5"), 5)
+        XCTAssertEqual(CommandPaletteEngine.parsePageJump("page 9"), 9)
+        XCTAssertNil(CommandPaletteEngine.parsePageJump("pharm"))
+        XCTAssertNil(CommandPaletteEngine.parsePageJump("paper"))
+        XCTAssertNil(CommandPaletteEngine.parsePageJump(":0"))
+        XCTAssertNil(CommandPaletteEngine.parsePageJump(":-5"))
+        XCTAssertNil(CommandPaletteEngine.parsePageJump(""))
+
+        // 2. Build realistic candidate list: tab + actions + books
+        var candidates: [CommandPaletteCandidate] = [
+            CommandPaletteCandidate(
+                id: "tab:physics",
+                title: "Physics Notes",
+                subtitle: "Active Tab",
+                iconName: "doc.text",
+                target: .openTab("physics"),
+                category: .tab,
+                keywords: "Science/Physics Notes.pdf",
+                baseBoost: 20
+            )
+        ]
+        candidates.append(contentsOf: CommandPaletteEngine.defaultActions(hasOpenDocument: true, isPadPlatform: false))
+        candidates.append(contentsOf: [
+            CommandPaletteCandidate(
+                id: "book:alpha",
+                title: "Alpha Handbook",
+                subtitle: "Reference",
+                iconName: "doc.richtext",
+                target: .openBook(relativePath: "Reference/Alpha Handbook.pdf"),
+                category: .book,
+                keywords: "Reference/Alpha Handbook.pdf"
+            ),
+            CommandPaletteCandidate(
+                id: "book:math",
+                title: "Linear Algebra",
+                subtitle: "School",
+                iconName: "doc.richtext",
+                target: .openBook(relativePath: "School/Linear Algebra.pdf"),
+                category: .book,
+                keywords: "School/Linear Algebra.pdf"
+            ),
+            CommandPaletteCandidate(
+                id: "book:mid-alpha",
+                title: "Guide to Alpha",
+                subtitle: "Reference",
+                iconName: "doc.richtext",
+                target: .openBook(relativePath: "Reference/Guide to Alpha.pdf"),
+                category: .book,
+                keywords: "Reference/Guide to Alpha.pdf"
+            )
+        ])
+
+        // 3. `:5` with maxPageCount 20 ranks Go to Page 5 strictly #1; `:999` clamps cleanly to 20
+        let pageRes = CommandPaletteEngine.search(query: ":5", candidates: candidates, maxPageCount: 20)
+        XCTAssertEqual(pageRes.first?.target, .goToPage(5))
+        let clampedRes = CommandPaletteEngine.search(query: ":999", candidates: candidates, maxPageCount: 20)
+        XCTAssertEqual(clampedRes.first?.target, .goToPage(20))
+        // Without an open document, `:5` does not inject a Go to Page item
+        let noDocRes = CommandPaletteEngine.search(query: ":5", candidates: candidates, maxPageCount: nil)
+        XCTAssertFalse(noDocRes.contains(where: { if case .goToPage = $0.target { return true }; return false }))
+
+        // 4. Empty query ordering: tabs -> actions -> books
+        let emptyRes = CommandPaletteEngine.search(query: "", candidates: candidates, maxPageCount: 20, limit: 30)
+        XCTAssertEqual(emptyRes.first?.category, .tab)
+        let firstActionIdx = emptyRes.firstIndex(where: { $0.category == .action })!
+        let firstBookIdx = emptyRes.firstIndex(where: { $0.category == .book })!
+        XCTAssertLessThan(0, firstActionIdx)
+        XCTAssertLessThan(firstActionIdx, firstBookIdx)
+
+        // 5. Prefix beats substring / fuzzy match
+        let alphaRes = CommandPaletteEngine.search(query: "alpha", candidates: candidates, maxPageCount: 20)
+        XCTAssertEqual(alphaRes.first?.id, "book:alpha")
+
+        // 6. Fuzzy subsequence matching finds "New Ruled Notebook" via "nrn" and "New Hobonichi Journal" via "nhj"
+        let nrnRes = CommandPaletteEngine.search(query: "nrn", candidates: candidates, maxPageCount: 20)
+        XCTAssertEqual(nrnRes.first?.target, .newRuledNotebook)
+        let nhjRes = CommandPaletteEngine.search(query: "nhj", candidates: candidates, maxPageCount: 20)
+        XCTAssertEqual(nhjRes.first?.target, .newHobonichiJournal)
+    }
 }
