@@ -425,17 +425,8 @@ final class MacPageOverlayView: NSView {
             let textColor = NSColor.cached(hex: box.color)
             let font = box.resolvedFont()
             let para = box.resolvedParagraphStyle()
-            let attrs: [NSAttributedString.Key: Any] = [
-                .font: font,
-                .foregroundColor: textColor,
-                .paragraphStyle: para
-            ]
             let drawRect = rect.insetBy(dx: TemplateLineGrid.padX, dy: TemplateLineGrid.padY)
-            (box.text as NSString).draw(
-                with: drawRect,
-                options: [.usesLineFragmentOrigin, .usesFontLeading],
-                attributes: attrs
-            )
+            ChecklistNoteHelper.drawTextBox(box, in: ctx, font: font, textColor: textColor, para: para, drawRect: drawRect)
         }
     }
 }

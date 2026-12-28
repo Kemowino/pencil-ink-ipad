@@ -1997,7 +1997,7 @@ private struct HobonichiRibbonBar: View {
     let controllerBox: PDFNotebookRepresentable.ControllerBox
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 7) {
             ribbonChip("Index", active: hud.isOnHoboIndex, activeColor: Color(red: 0.78, green: 0.29, blue: 0.19)) {
                 controllerBox.vc?.jumpToHoboIndex()
                 Haptics.selection()
@@ -2006,10 +2006,30 @@ private struct HobonichiRibbonBar: View {
                 controllerBox.vc?.jumpToHoboCurrentWeek()
                 Haptics.selection()
             }
-            ribbonChip(hud.isOnHoboNotes ? "⇄ Back to Week" : "⇄ Notes", active: hud.isOnHoboNotes, activeColor: Color(red: 0.78, green: 0.62, blue: 0.18)) {
+            ribbonChip(hud.isOnHoboNotes ? "⇄ Back" : "⇄ Notes", active: hud.isOnHoboNotes, activeColor: Color(red: 0.78, green: 0.62, blue: 0.18)) {
                 controllerBox.vc?.toggleHoboNotesRibbon()
                 Haptics.selection()
             }
+            Button {
+                controllerBox.vc?.presentNamePageAlert()
+                Haptics.selection()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "tag")
+                        .font(.system(size: 10, weight: .semibold))
+                    Text(hud.currentPageTitle.isEmpty ? (hud.currentPageTag.isEmpty ? "Name Page" : hud.currentPageTag) : hud.currentPageTitle)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundColor((!hud.currentPageTitle.isEmpty || !hud.currentPageTag.isEmpty) ? .accentColor : .primary.opacity(0.84))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .frame(maxWidth: 165)
+                .background((!hud.currentPageTitle.isEmpty || !hud.currentPageTag.isEmpty) ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.07))
+                .clipShape(Capsule())
+            }
+            .buttonStyle(.plain)
             Menu {
                 Button { controllerBox.vc?.expandHoboWeeks(4) } label: {
                     Label("Add +4 Weeks (1 Month)", systemImage: "calendar.badge.plus")

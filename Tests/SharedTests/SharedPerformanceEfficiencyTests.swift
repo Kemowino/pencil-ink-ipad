@@ -653,4 +653,130 @@ final class SharedPerformanceEfficiencyTests: XCTestCase {
         let nhjRes = CommandPaletteEngine.search(query: "nhj", candidates: candidates, maxPageCount: 20)
         XCTAssertEqual(nhjRes.first?.target, .newHobonichiJournal)
     }
+
+    func testHobonichiHitTestAndQuickCapture() {
+        var doc = InkDocument.empty(name: "2026 Hobonichi Weeks.pdf")
+        let cal = HobonichiEngine.calendar
+        var dc = DateComponents(); dc.year = 2026; dc.month = 10; dc.day = 14
+        let refDate = cal.date(from: dc)!
+
+        let entries = HobonichiEngine.buildPlannerEntries(startDate: refDate, numWeeks: 2, existingBlanks: [:], startNotePages: 3)
+        for b in entries { doc.blanks[b.id] = b }
+        doc.layoutBlanks()
+        let slots = doc.buildPageSlots(pdfPageSizes: [HobonichiEngine.pageSize, HobonichiEngine.pageSize])
+        let indexSlot = slots[0]
+
+        // 1. All 12 mini-month cards on Index hit-test cleanly to "2026-01" .. "2026-12"
+        let padL: CGFloat = 36, padR: CGFloat = 28, topY: CGFloat = 58, botY: CGFloat = HobonichiEngine.pageHeight - 30
+        let mid = HobonichiEngine.pageWidth * 0.5
+        let cardW = (mid - padL - padR - 24) / 3.0
+        let cardH = (botY - topY - 36) / 4.0
+        for m in 0..<12 {
+            let r = m / 3, c = m % 3
+            let cx = padL + CGFloat(c) * (cardW + 12) + cardW * 0.5
+            let cy = topY + CGFloat(r) * (cardH + 12) + cardH * 0.5
+            let hit = HobonichiEngine.hitTestSpread(at: CGPoint(x: cx, y: cy), slot: indexSlot, doc: doc, allSlots: slots, isHobo: true)
+            XCTAssertEqual(hit, .month(ym: String(format: "2026-%02d", m + 1)))
+        }
+
+        // 2. Populated Master Index row hit-tests to the exact bookmarked slot key
+        let weekSlot = slots.first(where: { $0.blank?.kind == "hobo-week" })!
+        DocumentNoteSearch.setPageTitleAndTag(title: "Midterm Week", tag: "#school", for: weekSlot, in: &doc, timestampMs: 1_700_000_000_001)
+        doc.bookmarks[weekSlot.key] = PageMark(on: true, t: 1_700_000_000_002, title: "Midterm Week", tag: "#school")
+        let rowHit = HobonichiEngine.hitTestSpread(at: CGPoint(x: mid + 80, y: topY + 21 + 10), slot: indexSlot, doc: doc, allSlots: slots, isHobo: true)
+        XCTAssertEqual(rowHit, .slotKey(weekSlot.key))
+
+        // 3. Week spread bottom-right mini-calendar: header -> .index, body -> .month(ym:)
+        let calMinX = HobonichiEngine.pageWidth - 34 - 154
+        let calMinY = (HobonichiEngine.pageHeight - 30) - 118
+        XCTAssertEqual(
+            HobonichiEngine.hitTestSpread(at: CGPoint(x: calMinX + 40, y: calMinY + 8), slot: weekSlot, doc: doc, allSlots: slots, isHobo: true),
+            .index
+        )
+        XCTAssertEqual(
+            HobonichiEngine.hitTestSpread(at: CGPoint(x: calMinX + 40, y: calMinY + 60), slot: weekSlot, doc: doc, allSlots: slots, isHobo: true),
+            .month(ym: "2026-10")
+        )
+
+        // 4. appendQuickCapture auto-creates today's week and stacks non-overlapping line-snapped boxes
+        var freshDoc = InkDocument.empty(name: "Fresh Journal.pdf")
+        let firstCap = HobonichiEngine.appendQuickCapture("Morning standup", into: &freshDoc, referenceDate: refDate)
+        XCTAssertTrue(firstCap.addedSpreads)
+        XCTAssertEqual(freshDoc.texts[firstCap.targetKey]?.count, 1)
+
+        let secondCap = HobonichiEngine.appendQuickCapture("Review PR #8", into: &freshDoc, referenceDate: refDate)
+        XCTAssertFalse(secondCap.addedSpreads)
+        let boxes = freshDoc.texts[secondCap.targetKey] ?? []
+        XCTAssertEqual(boxes.count, 2)
+        XCTAssertEqual(boxes[0].lineHeight, 21.0)
+        XCTAssertEqual(boxes[1].lineHeight, 21.0)
+        XCTAssertGreaterThan(boxes[1].y, boxes[0].measuredRect().maxY - 2.0, "Stacked quick captures must not overlap")
+    }
+
+    func testDocumentNoteSearchAndMetadataCRDT() {
+        var doc = InkDocument.empty(name: "Study.pdf")
+        var b1 = BlankPage(id: "hw-2026-10-12", anchor: 1, w: Double(HobonichiEngine.pageWidth), h: Double(HobonichiEngine.pageHeight), t: 100)
+        b1.kind = "hobo-week"
+        b1.monday = "2026-10-12"
+        doc.blanks[b1.id] = b1
+        let slots = doc.buildPageSlots(pdfPageSizes: [HobonichiEngine.pageSize, HobonichiEngine.pageSize])
+        let weekSlot = slots.first(where: { $0.blank?.id == b1.id })!
+        let pdfSlot = slots[0]
+
+        // 1. Blank page metadata updates doc.blanks[id] with CRDT timestamp
+        DocumentNoteSearch.setPageTitleAndTag(title: "Cardiology Block", tag: "#med #exam", for: weekSlot, in: &doc, timestampMs: 1_750_000_000_123)
+        XCTAssertEqual(doc.blanks[b1.id]?.t, 1_750_000_000_123)
+        XCTAssertEqual(DocumentNoteSearch.getPageTitleAndTag(for: weekSlot, in: doc).title, "Cardiology Block")
+        XCTAssertEqual(DocumentNoteSearch.getPageTitleAndTag(for: weekSlot, in: doc).tag, "#med #exam")
+
+        // 2. PDF page metadata updates doc.bookmarks[key] with on=true and CRDT timestamp
+        DocumentNoteSearch.setPageTitleAndTag(title: "Year Overview", tag: "#index", for: pdfSlot, in: &doc, timestampMs: 1_750_000_000_456)
+        XCTAssertEqual(doc.bookmarks[pdfSlot.key]?.on, true)
+        XCTAssertEqual(doc.bookmarks[pdfSlot.key]?.t, 1_750_000_000_456)
+
+        // 3. Typed text box search returns concise snippet
+        doc.texts[weekSlot.key] = [
+            InkTextBox(id: "t1", t: 500, x: 620, y: 80, w: 300, text: "Check Frank-Starling preload curve before lecture", fontSize: 12.5, lineHeight: 21.0)
+        ]
+
+        let titleHits = DocumentNoteSearch.search(query: "Cardiology", doc: doc, slots: slots, isHobonichi: true)
+        XCTAssertEqual(titleHits.first?.kind, .title)
+        XCTAssertEqual(titleHits.first?.pageKey, weekSlot.key)
+
+        let tagHits = DocumentNoteSearch.search(query: "#med", doc: doc, slots: slots, isHobonichi: true)
+        XCTAssertEqual(tagHits.first?.kind, .tag)
+        XCTAssertEqual(tagHits.first?.pageKey, weekSlot.key)
+
+        let textHits = DocumentNoteSearch.search(query: "preload", doc: doc, slots: slots, isHobonichi: true)
+        XCTAssertEqual(textHits.first?.kind, .textBox)
+        XCTAssertTrue(textHits.first?.snippet.contains("preload") == true)
+    }
+
+    func testChecklistNoteHelperParseToggleAndPrefix() {
+        let sample = "- [ ] Buy groceries\n  - [x] Send email\n[ ] Bare item\n[X] Uppercase\nPlain line"
+        let lines = ChecklistNoteHelper.parseLines(in: sample)
+        XCTAssertEqual(lines.count, 4)
+        XCTAssertEqual(lines.map(\.isChecked), [false, true, false, true])
+
+        // Hit-point toggle flips first line `[ ]` <-> `[x]` while keeping plain-text format
+        let box = InkTextBox(id: "cb1", t: 100, x: 84, y: 40, w: 360, text: sample, fontSize: 15, lineHeight: 28.0)
+        let firstLineHitPt = CGPoint(x: 84 + TemplateLineGrid.padX + 12, y: 40 + TemplateLineGrid.padY + 14)
+        let toggled = ChecklistNoteHelper.toggleCheckbox(at: firstLineHitPt, in: box)
+        XCTAssertNotNil(toggled)
+        XCTAssertTrue(toggled!.text.hasPrefix("- [x] Buy groceries\n"))
+        let untoggled = ChecklistNoteHelper.toggleCheckbox(at: firstLineHitPt, in: toggled!)
+        XCTAssertNotNil(untoggled)
+        XCTAssertTrue(untoggled!.text.hasPrefix("- [ ] Buy groceries\n"))
+
+        // Clicking far right of the line (not on checkbox) returns nil
+        XCTAssertNil(ChecklistNoteHelper.toggleCheckbox(at: CGPoint(x: 350, y: 58), in: box))
+
+        // Cmd+Shift+L prefix toggle adds and removes `- [ ] ` cleanly
+        let added = ChecklistNoteHelper.toggleChecklistPrefix(text: "Write tests", selectedRange: NSRange(location: 5, length: 0))
+        XCTAssertEqual(added.newText, "- [ ] Write tests")
+        XCTAssertEqual(added.newSelectedRange.location, 11)
+        let removed = ChecklistNoteHelper.toggleChecklistPrefix(text: added.newText, selectedRange: added.newSelectedRange)
+        XCTAssertEqual(removed.newText, "Write tests")
+        XCTAssertEqual(removed.newSelectedRange.location, 5)
+    }
 }

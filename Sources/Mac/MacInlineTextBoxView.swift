@@ -22,6 +22,13 @@ private final class MacCommitTextView: NSTextView {
             onToggleBoldShortcut?()
             return
         }
+        if mods == [.command, .shift] && event.charactersIgnoringModifiers?.lowercased() == "l" {
+            let res = ChecklistNoteHelper.toggleChecklistPrefix(text: string, selectedRange: selectedRange())
+            let fullRange = NSRange(location: 0, length: (string as NSString).length)
+            insertText(res.newText, replacementRange: fullRange)
+            setSelectedRange(res.newSelectedRange)
+            return
+        }
         if event.keyCode == 48 && !mods.contains(.command) && !mods.contains(.control) {
             if mods.contains(.shift) {
                 let sel = selectedRange()

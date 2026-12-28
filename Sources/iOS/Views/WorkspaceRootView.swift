@@ -7,7 +7,9 @@ struct WorkspaceRootView: View {
     @EnvironmentObject var incomingFiles: IncomingFileManager
     @EnvironmentObject var settings: AppSettings
     @State private var showCommandPalette = false
+    @State private var showQuickCapture = false
     @State private var pendingPaletteTarget: CommandPaletteTarget? = nil
+    @State private var pendingNewHoboAfterCapture = false
     @State private var showPaletteNewNotebook = false
     @State private var showPaletteNewHobonichi = false
 
@@ -21,7 +23,7 @@ struct WorkspaceRootView: View {
         ZStack(alignment: .top) {
             ZStack {
                 if tabManager.activeTabID == nil {
-                    LibraryView(syncManager: syncManagerRef)
+                    LibraryView(syncManager: syncManagerRef, onQuickCapture: { showQuickCapture = true })
                         .padding(.top, shouldShowTabBar ? tabBarHeight : 0)
                         .zIndex(5)
                 }
@@ -67,6 +69,16 @@ struct WorkspaceRootView: View {
                     showCommandPalette = true
                 }
                 .keyboardShortcut("k", modifiers: .command)
+
+                Button("") {
+                    showQuickCapture = true
+                }
+                .keyboardShortcut("j", modifiers: [.command, .shift])
+
+                Button("") {
+                    jumpToTodayHobonichi()
+                }
+                .keyboardShortcut("t", modifiers: [.command, .shift])
             }
             .opacity(0)
             .allowsHitTesting(false)
@@ -104,6 +116,24 @@ struct WorkspaceRootView: View {
             ) { target in
                 pendingPaletteTarget = target
             }
+            .preferredColorScheme(settings.appTheme.preferredColorScheme)
+        }
+        .sheet(isPresented: $showQuickCapture, onDismiss: {
+            if pendingNewHoboAfterCapture {
+                pendingNewHoboAfterCapture = false
+                showPaletteNewHobonichi = true
+            }
+        }) {
+            QuickCaptureSheet(
+                journals: vault.pdfs.filter { $0.isHobonichi },
+                preferredRelativePath: tabManager.activeTab?.isHobonichi == true ? tabManager.activeTab?.relativePath : nil,
+                onCapture: { text, target in
+                    handleQuickCapture(text: text, target: target)
+                },
+                onCreateJournal: {
+                    pendingNewHoboAfterCapture = true
+                }
+            )
             .preferredColorScheme(settings.appTheme.preferredColorScheme)
         }
         .sheet(isPresented: $showPaletteNewNotebook) {
@@ -157,6 +187,10 @@ struct WorkspaceRootView: View {
             hasOpenDocument: tabManager.activeTab != nil,
             isPadPlatform: true
         ))
+
+        if let activeVC = tabManager.activeTab?.controllerBox.vc {
+            candidates.append(contentsOf: CommandPaletteEngine.noteCandidates(from: activeVC.namedNoteEntriesForPalette()))
+        }
 
         for pdf in vault.pdfs {
             candidates.append(CommandPaletteCandidate(
@@ -213,6 +247,62 @@ struct WorkspaceRootView: View {
                 active.controllerBox.vc?.syncNowWithDrive(silent: false, forceFolderScan: true)
             } else if vault.vaultURL != nil {
                 Task { _ = await syncManagerRef.syncVault(vault: vault, force: true) }
+            }
+        case .quickCapture:
+            showQuickCapture = true
+        }
+    }
+
+    private func jumpToTodayHobonichi() {
+        if let active = tabManager.activeTab, active.isHobonichi {
+            active.controllerBox.vc?.jumpToHoboCurrentWeek()
+            return
+        }
+        if let openHobo = tabManager.tabs.first(where: { $0.isHobonichi }) {
+            tabManager.selectTab(openHobo.id)
+            openHobo.controllerBox.vc?.jumpToHoboCurrentWeek()
+            return
+        }
+        if let firstHobo = vault.pdfs.first(where: { $0.isHobonichi }) {
+            tabManager.openDocument(
+                url: firstHobo.url,
+                relativePath: firstHobo.relativePath,
+                title: firstHobo.name,
+                isHobonichi: true,
+                vault: vault
+            )
+        }
+    }
+
+    private func handleQuickCapture(text: String, target: PDFItem) {
+        if let openTab = tabManager.tabs.first(where: { $0.relativePath == target.relativePath }),
+           let vc = openTab.controllerBox.vc {
+            vc.appendQuickCaptureInMemory(text)
+            return
+        }
+        let targetURL = target.url
+        let rel = target.relativePath
+        let syncRef = syncManagerRef
+        DispatchQueue.global(qos: .utility).async {
+            var doc = InkDocument.load(for: targetURL)
+            if doc.name.isEmpty { doc.name = rel }
+            _ = HobonichiEngine.appendQuickCapture(text, into: &doc)
+            try? doc.save(for: targetURL)
+            let savedSnapshot = doc
+            Task { @MainActor in
+                syncRef.scheduleBookSync(
+                    pdfURL: targetURL,
+                    relativePath: rel,
+                    delaySeconds: 0.4,
+                    localDocProvider: { savedSnapshot },
+                    onMerged: { merged in
+                        DispatchQueue.global(qos: .utility).async {
+                            var m = merged
+                            m.name = rel
+                            try? m.save(for: targetURL)
+                        }
+                    }
+                )
             }
         }
     }

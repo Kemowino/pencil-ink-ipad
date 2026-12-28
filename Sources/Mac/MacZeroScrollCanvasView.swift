@@ -13,6 +13,8 @@ protocol MacZeroScrollCanvasDelegate: AnyObject {
     func zeroCanvas(_ view: MacZeroScrollCanvasView, didRequestToolMode mode: MacToolMode)
     func zeroCanvas(_ view: MacZeroScrollCanvasView, didRequestStepToolSize delta: Int)
     func zeroCanvas(_ view: MacZeroScrollCanvasView, didRequestAddNoteAt pagePoint: CGPoint, pageIndex: Int, overlay: MacPageOverlayView)
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, didRequestNamePageAt pageIndex: Int)
+    func zeroCanvas(_ view: MacZeroScrollCanvasView, didSingleClickInReadModeAt pagePoint: CGPoint, pageIndex: Int, overlay: MacPageOverlayView) -> Bool
     func zeroCanvasDidRequestToggleBookmark(_ view: MacZeroScrollCanvasView)
     func zeroCanvasDidRequestFitToWidth(_ view: MacZeroScrollCanvasView)
     func zeroCanvas(_ view: MacZeroScrollCanvasView, didBeginPenAt pagePoint: CGPoint, pageIndex: Int, overlay: MacPageOverlayView)
@@ -903,6 +905,22 @@ final class MacZeroScrollCanvasView: NSView {
         } else {
             goToPage(at: pageIndex, triggerSettle: true)
         }
+    }
+
+    func refreshHobonichiSnapshot(doc: InkDocument, slots: [PageSlot], invalidatedIndices: [Int]) {
+        guard let pdfDoc = pdfDocument else { return }
+        for idx in invalidatedIndices where idx >= 0 && idx < pdfDoc.pageCount {
+            if let hp = pdfDoc.page(at: idx) as? MacHobonichiPDFPage {
+                hp.docSnapshot = doc
+                hp.allSlotsSnapshot = slots
+            }
+        }
+        renderer.invalidateCacheForScaleOrQuality()
+        for layer in activeLayers.values {
+            layer.appliedTier = nil
+            layer.clearZoomDetail(insideTransaction: true)
+        }
+        reconcileVisiblePages(tier: .retina, allowVelocitySkip: false, forceOverlayCheck: true)
     }
 
     func applyRenderQuality(highQualityImages: Bool) {
@@ -2321,6 +2339,9 @@ final class MacZeroScrollCanvasView: NSView {
             let note = NSMenuItem(title: "Add Note Here", action: #selector(contextAddNoteHere), keyEquivalent: "")
             note.target = self
             m.addItem(note)
+            let namePage = NSMenuItem(title: "Name / Tag Page…", action: #selector(contextNamePage), keyEquivalent: "")
+            namePage.target = self
+            m.addItem(namePage)
             let bm = NSMenuItem(title: "Toggle Page Bookmark", action: #selector(contextToggleBookmark), keyEquivalent: "")
             bm.target = self
             m.addItem(bm)
@@ -2352,6 +2373,11 @@ final class MacZeroScrollCanvasView: NSView {
         mountOverlayIfNeeded(for: idx)
         guard let ov = activeOverlays[idx] else { return }
         canvasDelegate?.zeroCanvas(self, didRequestAddNoteAt: lastContextHitPoint, pageIndex: idx, overlay: ov)
+    }
+
+    @objc private func contextNamePage() {
+        guard let idx = lastContextHitPageIndex, idx >= 0, idx < slots.count else { return }
+        canvasDelegate?.zeroCanvas(self, didRequestNamePageAt: idx)
     }
 
     @objc private func contextToggleBookmark() {
@@ -2438,6 +2464,14 @@ final class MacZeroScrollCanvasView: NSView {
                 currentSelectionPageIndex = hit.index
                 updateSelectionHighlightPath()
                 return
+            }
+            if event.clickCount == 1 {
+                mountOverlayIfNeeded(for: hit.index)
+                if let ov = activeOverlays[hit.index],
+                   canvasDelegate?.zeroCanvas(self, didSingleClickInReadModeAt: hit.topLeftPt, pageIndex: hit.index, overlay: ov) == true {
+                    clearSelection()
+                    return
+                }
             }
             clearSelection()
             draggingSelectionPageIndex = hit.index
