@@ -1,4 +1,5 @@
 import AppKit
+import PDFKit
 
 /// Compact opaque header bar for the lazy secondary Split View pane on macOS.
 /// Zero blur, zero shadow, zero timers.

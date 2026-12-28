@@ -5010,10 +5010,10 @@ final class MacWorkspaceWindowController: NSWindowController,
             primaryTrailingConstraint?.constant = 0
             return
         }
-        let totalW = max(200.0, Double(canvasHostView.bounds.width))
+        let totalW = max(200.0, Double(canvasHostVC.view.bounds.width))
         let rightW = totalW * (1.0 - clamped)
         primaryTrailingConstraint?.constant = -CGFloat(rightW)
-        canvasHostView.layoutSubtreeIfNeeded()
+        canvasHostVC.view.layoutSubtreeIfNeeded()
     }
 
     @objc func swapSplitPanesAction() {
