@@ -137,7 +137,7 @@ final class MacPageOverviewSheet: NSWindowController, NSCollectionViewDataSource
             defer: false
         )
         win.title = "Page Overview & Management"
-        win.backgroundColor = DesignTokens.nsChrome
+        win.backgroundColor = DesignTokens.nsChromePrimary
         win.isReleasedWhenClosed = false
         super.init(window: win)
         win.delegate = self
@@ -161,7 +161,7 @@ final class MacPageOverviewSheet: NSWindowController, NSCollectionViewDataSource
     private func rebuildUI() {
         guard let root = window?.contentView else { return }
         root.wantsLayer = true
-        root.layer?.backgroundColor = DesignTokens.nsChrome.cgColor
+        root.layer?.backgroundColor = DesignTokens.nsChromePrimary.cgColor
 
         let topBar = NSView()
         topBar.translatesAutoresizingMaskIntoConstraints = false
@@ -200,14 +200,14 @@ final class MacPageOverviewSheet: NSWindowController, NSCollectionViewDataSource
         collectionView.dataSource = self
         collectionView.delegate = self
         collectionView.isSelectable = true
-        collectionView.backgroundColors = [DesignTokens.nsChrome]
+        collectionView.backgroundColors = [DesignTokens.nsChromePrimary]
         collectionView.register(MacPageOverviewCell.self, forItemWithIdentifier: MacPageOverviewCell.identifier)
 
         scrollView.translatesAutoresizingMaskIntoConstraints = false
         scrollView.documentView = collectionView
         scrollView.hasVerticalScroller = true
         scrollView.drawsBackground = true
-        scrollView.backgroundColor = DesignTokens.nsChrome
+        scrollView.backgroundColor = DesignTokens.nsChromePrimary
         root.addSubview(scrollView)
 
         NSLayoutConstraint.activate([

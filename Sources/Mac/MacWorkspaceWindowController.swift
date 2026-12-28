@@ -609,7 +609,7 @@ final class MacWorkspaceWindowController: NSWindowController,
         imageActionBar.edgeInsets = NSEdgeInsets(top: 5, left: 10, bottom: 5, right: 10)
         imageActionBar.translatesAutoresizingMaskIntoConstraints = false
         imageActionBar.wantsLayer = true
-        imageActionBar.layer?.backgroundColor = DesignTokens.nsChrome.cgColor
+        imageActionBar.layer?.backgroundColor = DesignTokens.nsChromePrimary.cgColor
         imageActionBar.layer?.cornerRadius = 8
         imageActionBar.layer?.borderWidth = 1.0
         imageActionBar.layer?.borderColor = DesignTokens.nsHairline.cgColor

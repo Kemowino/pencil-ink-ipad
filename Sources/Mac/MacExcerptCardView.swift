@@ -31,7 +31,7 @@ final class MacExcerptCardView: NSView {
         super.init(frame: frameRect)
         translatesAutoresizingMaskIntoConstraints = false
         wantsLayer = true
-        layer?.backgroundColor = DesignTokens.nsChrome.cgColor
+        layer?.backgroundColor = DesignTokens.nsChromePrimary.cgColor
         layer?.cornerRadius = 10
         layer?.borderWidth = 1.0
         layer?.borderColor = DesignTokens.nsHairline.cgColor
