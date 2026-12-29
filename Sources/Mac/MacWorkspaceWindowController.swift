@@ -680,8 +680,10 @@ final class MacWorkspaceWindowController: NSWindowController,
 
         // Opaque Draggable Corner Excerpt Card
         excerptCardView.onJumpToSource = { [weak self] pageIdx in
-            self?.canvasView.goToPage(at: pageIdx, triggerSettle: true)
-            self?.updatePageIndicatorAndBookmarkUI()
+            guard let self, let res = self.activeReaderSession?.virtualResult, !res.slots.isEmpty else { return }
+            let clamped = max(0, min(res.slots.count - 1, pageIdx))
+            self.canvasView.goToPage(at: clamped, triggerSettle: true)
+            self.updatePageIndicatorAndBookmarkUI()
         }
         canvasHostView.addSubview(excerptCardView)
         let exTrail = excerptCardView.trailingAnchor.constraint(equalTo: canvasHostView.trailingAnchor, constant: -18)
@@ -1589,6 +1591,9 @@ final class MacWorkspaceWindowController: NSWindowController,
         updatePinnedPagesBar()
         sidebarVC.updateAnnotated(currentAnnotatedItems(for: session))
         updatePageIndicatorAndBookmarkUI()
+        if splitState.isSameBook, secondarySession === session, let sc = secondaryCanvasView {
+            configureSecondaryCanvas(sc, url: url, result: res, session: session)
+        }
         window?.makeFirstResponder(canvasView)
     }
 
@@ -2019,12 +2024,7 @@ final class MacWorkspaceWindowController: NSWindowController,
         let dirty = applyMacEraseAt(pagePoint, pageKey: res.slots[pageIndex].key, in: session)
         if !dirty.isNull {
             let key = res.slots[pageIndex].key
-            canvasView.refreshOverlay(
-                forPageKey: key,
-                strokes: session.inkDoc.pages[key] ?? [],
-                textBoxes: session.inkDoc.texts[key] ?? [],
-                dirtyPageRect: dirty
-            )
+            refreshMacOverlay(forPageKey: key, on: session, dirtyPageRect: dirty)
         }
     }
 
@@ -2046,12 +2046,7 @@ final class MacWorkspaceWindowController: NSWindowController,
         }
         activeEraseLastPt = pagePoint
         if !batchDirty.isNull {
-            canvasView.refreshOverlay(
-                forPageKey: key,
-                strokes: session.inkDoc.pages[key] ?? [],
-                textBoxes: session.inkDoc.texts[key] ?? [],
-                dirtyPageRect: batchDirty
-            )
+            refreshMacOverlay(forPageKey: key, on: session, dirtyPageRect: batchDirty)
         }
     }
 
@@ -2076,6 +2071,7 @@ final class MacWorkspaceWindowController: NSWindowController,
         let radius = CGFloat(prefs.activeEraserRadius)
         let hlOnly = prefs.eraseHlOnly
         let pixelMode = (prefs.eraserMode == "pixel")
+        let hiddenLayers = StudyToolsEngine.hiddenLayerIDs(in: session.inkDoc)
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
 
         var kept: [InkStroke] = []
@@ -2084,6 +2080,10 @@ final class MacWorkspaceWindowController: NSWindowController,
         var dirty = CGRect.null
 
         for s in list {
+            if !hiddenLayers.isEmpty && hiddenLayers.contains(StudyToolsEngine.effectiveLayerID(s.layerId)) {
+                kept.append(s)
+                continue
+            }
             if hlOnly && s.tool != "highlighter" {
                 kept.append(s)
                 continue
@@ -2384,12 +2384,14 @@ final class MacWorkspaceWindowController: NSWindowController,
             }
         }
 
-        // 1. Check clickable checkboxes inside any committed InkTextBox on this page
-        if let boxes = session.inkDoc.texts[slot.key], !boxes.isEmpty {
-            for (i, box) in boxes.enumerated().reversed() {
-                if let updated = ChecklistNoteHelper.toggleCheckbox(at: pagePoint, in: box) {
-                    var next = boxes
-                    next[i] = updated
+        // 1. Check clickable checkboxes inside any visible InkTextBox on this page (skip hidden layers!)
+        let visBoxes = StudyToolsEngine.visibleTextBoxes(forPageKey: slot.key, in: session.inkDoc)
+        if !visBoxes.isEmpty, let rawBoxes = session.inkDoc.texts[slot.key] {
+            for box in visBoxes.reversed() {
+                if let updated = ChecklistNoteHelper.toggleCheckbox(at: pagePoint, in: box),
+                   let rawIdx = rawBoxes.firstIndex(where: { $0.id == box.id }) {
+                    var next = rawBoxes
+                    next[rawIdx] = updated
                     session.inkDoc.texts[slot.key] = next
                     session.inkDoc.updated = max(session.inkDoc.updated, updated.t)
                     pushUndo(.texts(pageKey: slot.key, added: [updated], removed: [box]), on: session)
@@ -3024,7 +3026,7 @@ final class MacWorkspaceWindowController: NSWindowController,
         guard let session = activeReaderSession, let res = session.virtualResult,
               pageIndex >= 0, pageIndex < res.slots.count else { return false }
         let slot = res.slots[pageIndex]
-        let existing = session.inkDoc.texts[slot.key] ?? []
+        let existing = StudyToolsEngine.visibleTextBoxes(forPageKey: slot.key, in: session.inkDoc)
         for tb in existing.reversed() {
             if tb.measuredRect().insetBy(dx: -6, dy: -6).contains(pagePoint) {
                 openTextBoxEditor(for: tb, original: tb, on: overlay)
@@ -3048,7 +3050,7 @@ final class MacWorkspaceWindowController: NSWindowController,
         guard let session = activeReaderSession, let res = session.virtualResult,
               pageIndex >= 0, pageIndex < res.slots.count else { return }
         let slot = res.slots[pageIndex]
-        let existing = session.inkDoc.texts[slot.key] ?? []
+        let existing = StudyToolsEngine.visibleTextBoxes(forPageKey: slot.key, in: session.inkDoc)
         for tb in existing.reversed() {
             if tb.measuredRect().insetBy(dx: -6, dy: -6).contains(pagePoint) {
                 openTextBoxEditor(for: tb, original: tb, on: overlay)
@@ -3162,7 +3164,7 @@ final class MacWorkspaceWindowController: NSWindowController,
                 list.removeAll { $0.id == orig.id }
                 list.append(finalBox)
                 session.inkDoc.texts[key] = list
-                canvasView.refreshOverlay(forPageKey: key, strokes: session.inkDoc.pages[key] ?? [], textBoxes: list, hiddenTextBoxID: nil)
+                refreshMacOverlay(forPageKey: key, on: session)
                 pushUndo(.texts(pageKey: key, added: [finalBox], removed: [orig]), on: session)
                 scheduleSave(for: session)
             } else {
@@ -3171,7 +3173,7 @@ final class MacWorkspaceWindowController: NSWindowController,
         } else {
             list.append(finalBox)
             session.inkDoc.texts[key] = list
-            canvasView.refreshOverlay(forPageKey: key, strokes: session.inkDoc.pages[key] ?? [], textBoxes: list, hiddenTextBoxID: nil)
+            refreshMacOverlay(forPageKey: key, on: session)
             pushUndo(.texts(pageKey: key, added: [finalBox], removed: []), on: session)
             scheduleSave(for: session)
         }
@@ -3214,7 +3216,7 @@ final class MacWorkspaceWindowController: NSWindowController,
             session.inkDoc.deleted[orig.id] = nowMs
             if list.isEmpty { session.inkDoc.texts.removeValue(forKey: key) }
             else { session.inkDoc.texts[key] = list }
-            canvasView.refreshOverlay(forPageKey: key, strokes: session.inkDoc.pages[key] ?? [], textBoxes: list, hiddenTextBoxID: nil)
+            refreshMacOverlay(forPageKey: key, on: session)
             pushUndo(.texts(pageKey: key, added: [], removed: [orig]), on: session)
             scheduleSave(for: session)
         } else {
@@ -3272,11 +3274,7 @@ final class MacWorkspaceWindowController: NSWindowController,
                 list.sort { $0.t < $1.t }
                 if list.isEmpty { session.inkDoc.pages.removeValue(forKey: entry.pageKey) }
                 else { session.inkDoc.pages[entry.pageKey] = list }
-                canvasView.refreshOverlay(
-                    forPageKey: entry.pageKey,
-                    strokes: list,
-                    textBoxes: session.inkDoc.texts[entry.pageKey] ?? []
-                )
+                refreshMacOverlay(forPageKey: entry.pageKey, on: session)
             }
 
         case let .texts(pageKey, added, removed):
@@ -4057,11 +4055,25 @@ final class MacWorkspaceWindowController: NSWindowController,
             let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
             if let b = slot.blank {
                 session.inkDoc.blanks.removeValue(forKey: b.id)
+                session.inkDoc.pages.removeValue(forKey: slot.key)
+                session.inkDoc.texts.removeValue(forKey: slot.key)
+                session.inkDoc.tapes.removeValue(forKey: slot.key)
+                session.inkDoc.images.removeValue(forKey: slot.key)
+                session.inkDoc.links.removeValue(forKey: slot.key)
+                session.inkDoc.pinnedPages.removeValue(forKey: slot.key)
                 session.inkDoc.deleted[b.id] = nowMs
                 session.inkDoc.layoutBlanks()
+                jumpBackStack.removeEntries(bookRelativePath: session.relativePath, pageKey: slot.key)
             } else if let pdfN = slot.pdfN {
                 session.inkDoc.removed[String(pdfN)] = PageMark(on: true, t: nowMs)
+                if session.inkDoc.pinnedPages[slot.key]?.on == true {
+                    session.inkDoc.pinnedPages[slot.key] = PageMark(on: false, t: nowMs)
+                }
+                jumpBackStack.removeEntries(bookRelativePath: session.relativePath, pageKey: slot.key)
             }
+            updateJumpBackUI()
+            updatePinnedPagesBar()
+            excerptCardView.dismissAndRelease()
             var docCopy = session.inkDoc
             if let rebuilt = MacVirtualPDFBuilder.build(from: url, inkDoc: &docCopy) {
                 session.inkDoc = docCopy
@@ -5148,11 +5160,13 @@ final class MacWorkspaceWindowController: NSWindowController,
                 return true
             }
         }
-        if let boxes = sec.inkDoc.texts[slot.key], !boxes.isEmpty {
-            for (i, box) in boxes.enumerated().reversed() {
-                if let updated = ChecklistNoteHelper.toggleCheckbox(at: pagePoint, in: box) {
-                    var next = boxes
-                    next[i] = updated
+        let visBoxes = StudyToolsEngine.visibleTextBoxes(forPageKey: slot.key, in: sec.inkDoc)
+        if !visBoxes.isEmpty, let rawBoxes = sec.inkDoc.texts[slot.key] {
+            for box in visBoxes.reversed() {
+                if let updated = ChecklistNoteHelper.toggleCheckbox(at: pagePoint, in: box),
+                   let rawIdx = rawBoxes.firstIndex(where: { $0.id == box.id }) {
+                    var next = rawBoxes
+                    next[rawIdx] = updated
                     sec.inkDoc.texts[slot.key] = next
                     sec.inkDoc.updated = max(sec.inkDoc.updated, updated.t)
                     secondaryCanvasView?.refreshAllMountedOverlays()

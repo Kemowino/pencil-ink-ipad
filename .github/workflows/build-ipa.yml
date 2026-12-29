@@ -17,7 +17,7 @@ concurrency:
 jobs:
   build-release:
     runs-on: macos-26-intel
-    timeout-minutes: 35
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -135,6 +135,41 @@ jobs:
             AD_HOC_CODE_SIGNING_ALLOWED=YES \
             CODE_SIGN_IDENTITY="-" \
             test
+
+      - name: Run Automated iPhone Tests on iPhone Simulator (PencilInkNativeTests)
+        run: |
+          PHONE_ID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, re, sys
+          data = json.load(sys.stdin)
+          candidates = []
+          for runtime, devs in data.get("devices", {}).items():
+              if "iOS" not in runtime:
+                  continue
+              ver = tuple(int(x) for x in re.findall(r"\d+", runtime))
+              for d in devs:
+                  if d.get("isAvailable") and d.get("name", "").startswith("iPhone"):
+                      candidates.append((ver, d.get("name", ""), d["udid"], runtime))
+          if not candidates:
+              sys.exit(1)
+          candidates.sort(reverse=True)
+          ver, name, udid, runtime = candidates[0]
+          print(f"Selected simulator: {name} ({runtime}) [{udid}]", file=sys.stderr)
+          print(udid)
+          ')
+          echo "Using iPhone Simulator ID: $PHONE_ID"
+          xcodebuild \
+            -project PencilInkNative.xcodeproj \
+            -scheme PencilInkNative \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=$PHONE_ID" \
+            -derivedDataPath build-ios-test \
+            -parallel-testing-enabled NO \
+            ONLY_ACTIVE_ARCH=YES \
+            CODE_SIGNING_ALLOWED=YES \
+            CODE_SIGNING_REQUIRED=NO \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            CODE_SIGN_IDENTITY="-" \
+            test-without-building
 
       - name: Ad-hoc Sign & Package Native Intel macOS .app
         run: |

@@ -1609,6 +1609,7 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         let handDoubleTap = UITapGestureRecognizer(target: self, action: #selector(handleHandDoubleTap(_:)))
         handDoubleTap.numberOfTouchesRequired = 1
         handDoubleTap.numberOfTapsRequired = 2
+        handDoubleTap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
         handDoubleTap.cancelsTouchesInView = false
         handDoubleTap.delaysTouchesBegan = false
         handDoubleTap.delaysTouchesEnded = false
@@ -1658,7 +1659,7 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
                   let selID = selectedImageID, let pk = selectedImagePageKey,
                   let pv = pageView(forKey: pk) else { return false }
             let pt = gestureRecognizer.location(in: pv)
-            guard let item = inkDoc.images[pk]?.first(where: { $0.id == selID }) else { return false }
+            guard let item = StudyToolsEngine.visibleImages(forPageKey: pk, in: inkDoc).first(where: { $0.id == selID }) else { return false }
             return item.rect().insetBy(dx: -16, dy: -16).contains(pt)
         }
         if gestureRecognizer === handSingleTapRecognizer {
@@ -1742,14 +1743,16 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
                     return
                 }
             }
-            if let boxes = inkDoc.texts[slot.key], !boxes.isEmpty {
-                for (i, box) in boxes.enumerated().reversed() {
-                    if let updated = ChecklistNoteHelper.toggleCheckbox(at: localPt, in: box) {
-                        var next = boxes
-                        next[i] = updated
+            let visBoxes = StudyToolsEngine.visibleTextBoxes(forPageKey: slot.key, in: inkDoc)
+            if !visBoxes.isEmpty, let rawBoxes = inkDoc.texts[slot.key] {
+                for box in visBoxes.reversed() {
+                    if let updated = ChecklistNoteHelper.toggleCheckbox(at: localPt, in: box),
+                       let rawIdx = rawBoxes.firstIndex(where: { $0.id == box.id }) {
+                        var next = rawBoxes
+                        next[rawIdx] = updated
                         inkDoc.texts[slot.key] = next
                         inkDoc.updated = max(inkDoc.updated, updated.t)
-                        pageView(forKey: slot.key)?.setTextBoxes(next)
+                        pageView(forKey: slot.key)?.setTextBoxes(StudyToolsEngine.visibleTextBoxes(forPageKey: slot.key, in: inkDoc))
                         pushUndo(.texts(pageKey: slot.key, added: [updated], removed: [box]))
                         scheduleSave()
                         Haptics.selection()
@@ -2998,13 +3001,21 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
             let strokes = inkDoc.pages[slot.key] ?? []
             inkDoc.blanks.removeValue(forKey: blank.id)
             inkDoc.pages.removeValue(forKey: slot.key)
+            inkDoc.pinnedPages.removeValue(forKey: slot.key)
             inkDoc.deleted[blank.id] = nowMs
+            jumpBackStack.removeEntries(bookRelativePath: relativePath, pageKey: slot.key)
+            toolState.jumpBackPageNumber = jumpBackStack.peek?.pageNumber
             pushUndo(.deleteBlank(blank: blank, strokes: strokes))
             rebuildPageViews(focusKey: focusAfter)
             scheduleSave()
             toolState.showToast("Page deleted (Undo to restore)")
         } else if let pdfN = slot.pdfN {
             inkDoc.removed[String(pdfN)] = PageMark(on: true, t: nowMs)
+            if inkDoc.pinnedPages[slot.key]?.on == true {
+                inkDoc.pinnedPages[slot.key] = PageMark(on: false, t: nowMs)
+            }
+            jumpBackStack.removeEntries(bookRelativePath: relativePath, pageKey: slot.key)
+            toolState.jumpBackPageNumber = jumpBackStack.peek?.pageNumber
             pushUndo(.setRemoved(pdfN: pdfN, newRemoved: true))
             rebuildPageViews(focusKey: focusAfter)
             scheduleSave()
@@ -3255,7 +3266,7 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
             inkDoc.layoutBlanks()
             rebuildPageViews(focusKey: nil)
         } else {
-            pageView(forKey: res.targetKey)?.setTextBoxes(inkDoc.texts[res.targetKey] ?? [])
+            pageView(forKey: res.targetKey)?.setTextBoxes(StudyToolsEngine.visibleTextBoxes(forPageKey: res.targetKey, in: inkDoc))
             syncDocumentMetadataToUI()
         }
         scheduleSave()
@@ -3696,8 +3707,8 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         let frame = pageFrames[idx]
         let localPt = CGPoint(x: docPt.x - frame.minX, y: docPt.y - frame.minY)
 
-        // Check if user tapped an existing text box on this page (topmost first)
-        let existing = inkDoc.texts[pv.pageKey] ?? []
+        // Check if user tapped an existing visible text box on this page (skip hidden layers!)
+        let existing = StudyToolsEngine.visibleTextBoxes(forPageKey: pv.pageKey, in: inkDoc)
         for tb in existing.reversed() {
             if tb.measuredRect().insetBy(dx: -8, dy: -8).contains(localPt) {
                 openTextBoxEditor(for: tb, original: tb, on: pv, pageFrame: frame)
@@ -3805,7 +3816,7 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
                 inkDoc.deleted[orig.id] = nowMs
                 if list.isEmpty { inkDoc.texts.removeValue(forKey: key) }
                 else { inkDoc.texts[key] = list }
-                pageView(forKey: key)?.setTextBoxes(list, hiddenID: nil)
+                pageView(forKey: key)?.setTextBoxes(StudyToolsEngine.visibleTextBoxes(forPageKey: key, in: inkDoc), hiddenID: nil)
                 pushUndo(.texts(pageKey: key, added: [], removed: [orig]))
                 scheduleSave()
             } else {
@@ -3826,7 +3837,7 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
                 list.removeAll { $0.id == orig.id }
                 list.append(finalBox)
                 inkDoc.texts[key] = list
-                pageView(forKey: key)?.setTextBoxes(list, hiddenID: nil)
+                pageView(forKey: key)?.setTextBoxes(StudyToolsEngine.visibleTextBoxes(forPageKey: key, in: inkDoc), hiddenID: nil)
                 pushUndo(.texts(pageKey: key, added: [finalBox], removed: [orig]))
                 scheduleSave()
             } else {
@@ -3835,7 +3846,7 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         } else {
             list.append(finalBox)
             inkDoc.texts[key] = list
-            pageView(forKey: key)?.setTextBoxes(list, hiddenID: nil)
+            pageView(forKey: key)?.setTextBoxes(StudyToolsEngine.visibleTextBoxes(forPageKey: key, in: inkDoc), hiddenID: nil)
             pushUndo(.texts(pageKey: key, added: [finalBox], removed: []))
             scheduleSave()
         }
@@ -3856,7 +3867,7 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         var list = inkDoc.texts[key] ?? []
         list.append(copy)
         inkDoc.texts[key] = list
-        pv.setTextBoxes(list)
+        pv.setTextBoxes(StudyToolsEngine.visibleTextBoxes(forPageKey: key, in: inkDoc))
         pushUndo(.texts(pageKey: key, added: [copy], removed: []))
         scheduleSave()
         openTextBoxEditor(for: copy, original: copy, on: pv, pageFrame: pFrame)
@@ -3878,7 +3889,7 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
             inkDoc.deleted[orig.id] = nowMs
             if list.isEmpty { inkDoc.texts.removeValue(forKey: key) }
             else { inkDoc.texts[key] = list }
-            pageView(forKey: key)?.setTextBoxes(list, hiddenID: nil)
+            pageView(forKey: key)?.setTextBoxes(StudyToolsEngine.visibleTextBoxes(forPageKey: key, in: inkDoc), hiddenID: nil)
             pushUndo(.texts(pageKey: key, added: [], removed: [orig]))
             scheduleSave()
             toolState.showToast("Text box deleted")
@@ -3953,7 +3964,7 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         lassoSelection = sel
 
         if let pv = pageView(forKey: sel.pageKey) {
-            pv.setStrokes(nextList, hiddenIDs: sel.hiddenStrokeIDs)
+            pv.setStrokes(StudyToolsEngine.visibleStrokes(forPageKey: sel.pageKey, in: inkDoc), hiddenIDs: sel.hiddenStrokeIDs)
             pv.updateLasso(selection: sel, zoomScale: scrollView.zoomScale)
         }
         pushUndo(.strokes(pageKey: sel.pageKey, added: added, removed: removed))
@@ -3985,7 +3996,7 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         sel.strokes = added
         lassoSelection = sel
         if let pv = pageView(forKey: sel.pageKey) {
-            pv.setStrokes(nextList, hiddenIDs: sel.hiddenStrokeIDs)
+            pv.setStrokes(StudyToolsEngine.visibleStrokes(forPageKey: sel.pageKey, in: inkDoc), hiddenIDs: sel.hiddenStrokeIDs)
             pv.updateLasso(selection: sel, zoomScale: scrollView.zoomScale)
         }
         pushUndo(.strokes(pageKey: sel.pageKey, added: added, removed: removed))
@@ -4497,7 +4508,7 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
                 }
                 return
             }
-            let pageStrokes = inkDoc.pages[pv.pageKey] ?? []
+            let pageStrokes = StudyToolsEngine.visibleStrokes(forPageKey: pv.pageKey, in: inkDoc)
             let res = LassoMath.selectStrokes(in: pageStrokes, polygon: sel.poly)
             if res.selected.isEmpty {
                 clearLassoSelection(commitFirst: false)
@@ -4880,6 +4891,7 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         let radius = CGFloat(toolState.activeEraserRadius)
         let hlOnly = toolState.eraseHlOnly
         let pixelMode = toolState.eraserMode == .pixel
+        let hiddenLayers = StudyToolsEngine.hiddenLayerIDs(in: inkDoc)
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
 
         var kept: [InkStroke] = []
@@ -4888,6 +4900,10 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         var dirtyRect = CGRect.null
 
         for stroke in list {
+            if !hiddenLayers.isEmpty && hiddenLayers.contains(StudyToolsEngine.effectiveLayerID(stroke.layerId)) {
+                kept.append(stroke)
+                continue
+            }
             if hlOnly && stroke.tool != "highlighter" {
                 kept.append(stroke)
                 continue
@@ -4925,7 +4941,7 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
                 inkDoc.pages[pv.pageKey] = list
             }
             if !deferRedraw {
-                pv.setStrokes(list, dirtyRect: dirtyRect)
+                pv.setStrokes(StudyToolsEngine.visibleStrokes(forPageKey: pv.pageKey, in: inkDoc), dirtyRect: dirtyRect)
             }
             return dirtyRect
         }

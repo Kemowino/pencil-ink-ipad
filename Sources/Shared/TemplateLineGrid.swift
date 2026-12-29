@@ -51,7 +51,26 @@ enum TemplateLineGrid {
     static let baselineGap: CGFloat = 1.5
 
     static func band(for point: CGPoint, slot: PageSlot, isHobonichi: Bool) -> TemplateLineBand? {
-        let w = slot.size.width
+        // Handle Extended Right Margin (+40% lined/grid note paper) cleanly before base page rules
+        if slot.hasExtendedMargin, let spec = slot.extendedMargin, point.x >= slot.originalWidth {
+            let x0 = slot.originalWidth
+            let pad: CGFloat = 14.0
+            let left = x0 + pad
+            let right = slot.size.width - pad
+            guard right > left + 24.0 else { return nil }
+            let isGrid = (spec.template == "grid")
+            let pitch: CGFloat = isGrid ? 18.0 : 24.0
+            return TemplateLineBand(
+                x: left,
+                width: right - left,
+                firstRuleY: 36.0 + pitch,
+                lastRuleY: slot.size.height - 30.0,
+                pitch: pitch,
+                recommendedFontSize: isGrid ? 12.0 : 13.5
+            )
+        }
+
+        let w = slot.hasExtendedMargin ? slot.originalWidth : slot.size.width
         let h = slot.size.height
 
         if let kind = HobonichiEngine.slotKind(for: slot, isHobo: isHobonichi) {

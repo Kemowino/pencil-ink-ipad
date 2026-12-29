@@ -245,6 +245,7 @@ final class MacZeroScrollCanvasView: NSView {
     var toolMode: MacToolMode = .read {
         didSet {
             if toolMode != oldValue {
+                resetSpacebarPanState()
                 if toolMode != .read {
                     clearSelection()
                     resetAutoHideChrome(hidden: false)

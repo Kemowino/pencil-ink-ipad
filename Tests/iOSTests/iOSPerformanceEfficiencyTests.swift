@@ -244,4 +244,47 @@ final class iOSPerformanceEfficiencyTests: XCTestCase {
         // Zero-decode warm on missing SSD key must safely no-op
         PageRasterCache.shared.warmFromSSDIntoRAMIfPresent(key: "nonexistent-ssd-warm-key-\(UUID().uuidString)")
     }
+
+    @MainActor
+    func testIOSTabSplitThrashAndLeakSoak() {
+        let mgr = TabManager()
+        let tmp = FileManager.default.temporaryDirectory
+        for i in 0..<20 {
+            let a = tmp.appendingPathComponent("soak-a-\(i)-\(UUID().uuidString).pdf")
+            let b = tmp.appendingPathComponent("soak-b-\(i)-\(UUID().uuidString).pdf")
+            mgr.openDocument(url: a, relativePath: "A\(i).pdf", title: "A\(i)")
+            mgr.openDocumentInSplitView(url: b, relativePath: "B\(i).pdf", title: "B\(i)")
+            XCTAssertTrue(mgr.isSplitViewOpen)
+            mgr.swapSplitPanes()
+            mgr.setSplitRatio(i % 2 == 0 ? 0.25 : 0.85)
+            XCTAssertGreaterThanOrEqual(mgr.splitRatio, 0.28)
+            XCTAssertLessThanOrEqual(mgr.splitRatio, 0.72)
+            mgr.closeSplitView()
+            XCTAssertFalse(mgr.isSplitViewOpen)
+            mgr.closeAllTabs()
+        }
+        XCTAssertEqual(mgr.tabs.count, 0)
+        XCTAssertNil(mgr.activeTabID)
+        XCTAssertNil(mgr.splitSecondaryTabID)
+
+        // Surface pool acquire/store/evict/purge cycle leaves 0 pooled surfaces after purge
+        PageRasterCache.shared.purgeSurfacePool()
+        for i in 0..<12 {
+            if let surf = PageRasterCache.shared.acquireSurface(width: 128, height: 128) {
+                PageRasterCache.shared.store(surface: surf, zoomScale: 1.0, key: "soak-iOS-\(i)")
+                PageRasterCache.shared.recycleSurface(surf)
+            }
+        }
+        PageRasterCache.shared.removeAllRAM()
+        XCTAssertEqual(PageRasterCache.shared.snapshotTelemetry().pooledSurfaceCount, 0)
+
+        // Weak-reference deallocation check for VaultManager helper & TabManager
+        weak var weakMgr: TabManager?
+        autoreleasepool {
+            let tempMgr = TabManager()
+            weakMgr = tempMgr
+            tempMgr.closeAllTabs()
+        }
+        XCTAssertNil(weakMgr, "TabManager must not retain itself after closeAllTabs")
+    }
 }
