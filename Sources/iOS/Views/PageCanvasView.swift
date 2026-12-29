@@ -1217,7 +1217,7 @@ final class PageCanvasView: UIView {
                 height: pxH,
                 bitsPerComponent: 8,
                 bytesPerRow: bytesPerRow,
-                space: sharedSRGB,
+                space: nativeColorSpace,
                 bitmapInfo: fallbackBGRXBitmapInfo
             ) else {
                 return nil
