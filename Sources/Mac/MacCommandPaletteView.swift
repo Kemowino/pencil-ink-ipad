@@ -46,14 +46,14 @@ final class MacCommandPaletteView: NSView, NSTextFieldDelegate, NSTableViewDataS
         cardView.translatesAutoresizingMaskIntoConstraints = false
         cardView.wantsLayer = true
         cardView.layer?.backgroundColor = DesignTokens.nsChromePrimary.cgColor
-        cardView.layer?.cornerRadius = DesignTokens.radiusLarge
+        cardView.layer?.cornerRadius = DesignTokens.radiusCard
         cardView.layer?.borderWidth = 1.0
         cardView.layer?.borderColor = DesignTokens.nsElevatedBorder.cgColor
         cardView.layer?.masksToBounds = true
         addSubview(cardView)
 
         searchIcon.translatesAutoresizingMaskIntoConstraints = false
-        searchIcon.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: "Search")
+        searchIcon.image = NSImage(systemSymbolName: DesignIcons.search, accessibilityDescription: "Search")
         searchIcon.contentTintColor = .secondaryLabelColor
         cardView.addSubview(searchIcon)
 

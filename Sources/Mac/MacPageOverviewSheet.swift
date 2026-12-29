@@ -27,9 +27,9 @@ private final class MacPageOverviewCell: NSCollectionViewItem {
         card.translatesAutoresizingMaskIntoConstraints = false
         card.wantsLayer = true
         card.layer?.backgroundColor = DesignTokens.nsChromeSecondary.cgColor
-        card.layer?.cornerRadius = 8
+        card.layer?.cornerRadius = DesignTokens.radiusCard
         card.layer?.borderWidth = 1.0
-        card.layer?.borderColor = DesignTokens.nsHairline.cgColor
+        card.layer?.borderColor = DesignTokens.nsElevatedBorder.cgColor
         view.addSubview(card)
 
         thumbView.translatesAutoresizingMaskIntoConstraints = false
@@ -90,7 +90,7 @@ private final class MacPageOverviewCell: NSCollectionViewItem {
         pageLabel.stringValue = title
         badgeLabel.stringValue = badge
         thumbView.image = image
-        card.layer?.borderColor = isCurrent ? DesignTokens.nsAccent.cgColor : DesignTokens.nsHairline.cgColor
+        card.layer?.borderColor = isCurrent ? DesignTokens.nsFocusRing.cgColor : DesignTokens.nsElevatedBorder.cgColor
         card.layer?.borderWidth = isCurrent ? 2.0 : 1.0
     }
 

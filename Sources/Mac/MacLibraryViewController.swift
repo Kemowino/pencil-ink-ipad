@@ -280,7 +280,7 @@ private final class MacNewTileGridItem: NSCollectionViewItem {
     private func setupUI() {
         cardRoot.translatesAutoresizingMaskIntoConstraints = false
         cardRoot.wantsLayer = true
-        cardRoot.layer?.cornerRadius = DesignTokens.radiusMedium
+        cardRoot.layer?.cornerRadius = DesignTokens.radiusCard
         view.addSubview(cardRoot)
 
         dashedBox.translatesAutoresizingMaskIntoConstraints = false
@@ -406,7 +406,7 @@ private final class MacFolderGridItem: NSCollectionViewItem {
     private func setupUI() {
         cardRoot.translatesAutoresizingMaskIntoConstraints = false
         cardRoot.wantsLayer = true
-        cardRoot.layer?.cornerRadius = DesignTokens.radiusMedium
+        cardRoot.layer?.cornerRadius = DesignTokens.radiusCard
         cardRoot.layer?.borderWidth = 1.0
         cardRoot.layer?.borderColor = NSColor.clear.cgColor
         view.addSubview(cardRoot)
@@ -476,14 +476,16 @@ private final class MacFolderGridItem: NSCollectionViewItem {
 
     private func updateHighlight(animated: Bool) {
         let bg = isSelected
-            ? DesignTokens.nsAccent.withAlphaComponent(0.13).cgColor
-            : (isHovered ? DesignTokens.nsCardSurface.cgColor : NSColor.clear.cgColor)
+            ? DesignTokens.nsAccentSoft.cgColor
+            : (isHovered ? DesignTokens.nsCardHover.cgColor : NSColor.clear.cgColor)
         let border = isSelected
-            ? DesignTokens.nsAccent.withAlphaComponent(0.55).cgColor
+            ? DesignTokens.nsFocusRing.cgColor
             : (isHovered ? DesignTokens.nsElevatedBorder.cgColor : NSColor.clear.cgColor)
+        let borderW: CGFloat = isSelected ? 1.5 : 1.0
         let apply = {
             self.cardRoot.layer?.backgroundColor = bg
             self.cardRoot.layer?.borderColor = border
+            self.cardRoot.layer?.borderWidth = borderW
         }
         if animated {
             NSAnimationContext.runAnimationGroup { ctx in
@@ -561,7 +563,7 @@ private final class MacDocumentGridItem: NSCollectionViewItem {
     private func setupUI() {
         cardRoot.translatesAutoresizingMaskIntoConstraints = false
         cardRoot.wantsLayer = true
-        cardRoot.layer?.cornerRadius = DesignTokens.radiusMedium
+        cardRoot.layer?.cornerRadius = DesignTokens.radiusCard
         cardRoot.layer?.backgroundColor = NSColor.clear.cgColor
         cardRoot.layer?.borderWidth = 1.0
         cardRoot.layer?.borderColor = NSColor.clear.cgColor
@@ -756,18 +758,20 @@ private final class MacDocumentGridItem: NSCollectionViewItem {
     private func updateCardHighlight(animated: Bool) {
         let active = isSelected || isHovered
         let bg = isSelected
-            ? DesignTokens.nsAccent.withAlphaComponent(0.13).cgColor
-            : (isHovered ? DesignTokens.nsCardSurface.cgColor : NSColor.clear.cgColor)
+            ? DesignTokens.nsAccentSoft.cgColor
+            : (isHovered ? DesignTokens.nsCardHover.cgColor : NSColor.clear.cgColor)
         let border = isSelected
-            ? DesignTokens.nsAccent.withAlphaComponent(0.55).cgColor
+            ? DesignTokens.nsFocusRing.cgColor
             : (isHovered ? DesignTokens.nsElevatedBorder.cgColor : NSColor.clear.cgColor)
+        let borderW: CGFloat = isSelected ? 1.5 : 1.0
         let coverBorder = active
-            ? DesignTokens.nsAccent.withAlphaComponent(0.65).cgColor
+            ? DesignTokens.nsFocusRing.cgColor
             : DesignTokens.nsPageBorder.cgColor
 
         let apply = {
             self.cardRoot.layer?.backgroundColor = bg
             self.cardRoot.layer?.borderColor = border
+            self.cardRoot.layer?.borderWidth = borderW
             self.coverFrameView.layer?.borderColor = coverBorder
         }
         if animated {

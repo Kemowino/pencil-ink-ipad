@@ -84,10 +84,10 @@ struct QuickCaptureSheet: View {
                         .padding(10)
                         .background(DesignTokens.chromePrimary(colorScheme))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 10)
-                                .stroke(DesignTokens.hairline(colorScheme), lineWidth: 1)
+                            RoundedRectangle(cornerRadius: DesignTokens.radiusCard, style: .continuous)
+                                .stroke(DesignTokens.elevatedBorder(colorScheme), lineWidth: 1)
                         )
-                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                        .clipShape(RoundedRectangle(cornerRadius: DesignTokens.radiusCard, style: .continuous))
                         .focused($isEditorFocused)
                         .padding(.horizontal, 16)
                         .frame(minHeight: 160)

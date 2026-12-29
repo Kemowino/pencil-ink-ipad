@@ -41,7 +41,7 @@ final class MacSplitPaneHeaderView: NSView {
         addSubview(switchBtn)
 
         swapBtn.translatesAutoresizingMaskIntoConstraints = false
-        swapBtn.image = NSImage(systemSymbolName: "arrow.left.arrow.right", accessibilityDescription: "Swap Panes")
+        swapBtn.image = NSImage(systemSymbolName: DesignIcons.swapPanes, accessibilityDescription: "Swap Panes")
         swapBtn.isBordered = false
         swapBtn.contentTintColor = .secondaryLabelColor
         swapBtn.toolTip = "Swap Split Panes (⌥⌘\\)"
@@ -50,7 +50,7 @@ final class MacSplitPaneHeaderView: NSView {
         addSubview(swapBtn)
 
         closeBtn.translatesAutoresizingMaskIntoConstraints = false
-        closeBtn.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Close Split View")
+        closeBtn.image = NSImage(systemSymbolName: DesignIcons.close, accessibilityDescription: "Close Split View")
         closeBtn.isBordered = false
         closeBtn.contentTintColor = .secondaryLabelColor
         closeBtn.toolTip = "Close Split View (⌘\\)"

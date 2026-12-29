@@ -56,9 +56,9 @@ struct ExcerptCardOverlay: View {
             }
             .frame(width: 260)
             .background(cardBg)
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: DesignTokens.radiusCard, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                RoundedRectangle(cornerRadius: DesignTokens.radiusCard, style: .continuous)
                     .strokeBorder(hairlineColor, lineWidth: 1)
             )
         }

@@ -652,9 +652,9 @@ final class MacWorkspaceWindowController: NSWindowController,
         imageActionBar.translatesAutoresizingMaskIntoConstraints = false
         imageActionBar.wantsLayer = true
         imageActionBar.layer?.backgroundColor = DesignTokens.nsChromePrimary.cgColor
-        imageActionBar.layer?.cornerRadius = 8
+        imageActionBar.layer?.cornerRadius = DesignTokens.radiusCard
         imageActionBar.layer?.borderWidth = 1.0
-        imageActionBar.layer?.borderColor = DesignTokens.nsHairline.cgColor
+        imageActionBar.layer?.borderColor = DesignTokens.nsElevatedBorder.cgColor
         imageActionBar.isHidden = true
         imageCropBtn.title = "Crop"
         imageCropBtn.bezelStyle = .rounded; imageCropBtn.controlSize = .small
@@ -1316,6 +1316,13 @@ final class MacWorkspaceWindowController: NSWindowController,
         }
     }
 
+    private func recalculateMacTopChromeInset() {
+        let tabH: CGFloat = 38
+        let hoboH: CGFloat = hobonichiRibbonBar.isHidden ? 0 : DesignTokens.AdaptiveMetrics.regular.ribbonBarHeight
+        let pinH: CGFloat = pinnedPagesBar.isHidden ? 0 : DesignTokens.AdaptiveMetrics.regular.pinnedBarHeight
+        canvasView.topChromeInset = tabH + hoboH + pinH
+    }
+
     private func updatePinnedPagesBar() {
         for v in pinnedPagesStack.arrangedSubviews {
             pinnedPagesStack.removeArrangedSubview(v)
@@ -1324,18 +1331,18 @@ final class MacWorkspaceWindowController: NSWindowController,
         guard let session = activeReaderSession, let res = session.virtualResult else {
             pinnedPagesBar.isHidden = true
             pinnedPagesHeightConstraint?.constant = 0
+            recalculateMacTopChromeInset()
             return
         }
         let pinned = res.slots.enumerated().filter { session.inkDoc.isPinned($0.element.key) }
         guard !pinned.isEmpty else {
             pinnedPagesBar.isHidden = true
             pinnedPagesHeightConstraint?.constant = 0
-            let hoboH: CGFloat = res.isHobonichi ? 32 : 0
-            canvasView.topChromeInset = 38 + hoboH
+            recalculateMacTopChromeInset()
             return
         }
         let lbl = NSTextField(labelWithString: "PINNED:")
-        lbl.font = NSFont.systemFont(ofSize: 9.5, weight: .bold)
+        lbl.font = NSFont.systemFont(ofSize: DesignTokens.AdaptiveMetrics.regular.badgeLabelSize, weight: .bold)
         lbl.textColor = .secondaryLabelColor
         pinnedPagesStack.addArrangedSubview(lbl)
         for (idx, slot) in pinned.prefix(8) {
@@ -1348,9 +1355,8 @@ final class MacWorkspaceWindowController: NSWindowController,
             pinnedPagesStack.addArrangedSubview(btn)
         }
         pinnedPagesBar.isHidden = false
-        pinnedPagesHeightConstraint?.constant = 26
-        let hoboH: CGFloat = res.isHobonichi ? 32 : 0
-        canvasView.topChromeInset = 38 + hoboH + 26
+        pinnedPagesHeightConstraint?.constant = DesignTokens.AdaptiveMetrics.regular.pinnedBarHeight
+        recalculateMacTopChromeInset()
     }
 
     @objc private func pinnedPageChipClicked(_ sender: NSButton) {
@@ -1379,16 +1385,15 @@ final class MacWorkspaceWindowController: NSWindowController,
     }
 
     private func updateHobonichiRibbonState() {
-        let pinH: CGFloat = pinnedPagesBar.isHidden ? 0 : 26
         guard let session = activeReaderSession, let res = session.virtualResult, res.isHobonichi else {
             hobonichiRibbonBar.isHidden = true
             hobonichiRibbonHeightConstraint?.constant = 0
-            canvasView.topChromeInset = 38 + pinH
+            recalculateMacTopChromeInset()
             return
         }
         hobonichiRibbonBar.isHidden = false
-        hobonichiRibbonHeightConstraint?.constant = 32
-        canvasView.topChromeInset = 70 + pinH
+        hobonichiRibbonHeightConstraint?.constant = DesignTokens.AdaptiveMetrics.regular.ribbonBarHeight
+        recalculateMacTopChromeInset()
         let idx = max(0, min(res.slots.count - 1, canvasView.currentPageIndex))
         let slot = res.slots[idx]
         let kind = HobonichiEngine.slotKind(for: slot, isHobo: true)
@@ -4701,8 +4706,8 @@ final class MacWorkspaceWindowController: NSWindowController,
             modeSegment.setImage(NSImage(systemSymbolName: "highlighter", accessibilityDescription: "Highlight"), forSegment: 2)
             modeSegment.setImage(NSImage(systemSymbolName: "eraser", accessibilityDescription: "Eraser"), forSegment: 3)
             modeSegment.setImage(NSImage(systemSymbolName: "textbox", accessibilityDescription: "Text"), forSegment: 4)
-            modeSegment.setImage(NSImage(systemSymbolName: "rectangle.fill.on.rectangle.fill", accessibilityDescription: "Study Tape"), forSegment: 5)
-            modeSegment.setImage(NSImage(systemSymbolName: "lasso", accessibilityDescription: "Lasso"), forSegment: 6)
+            modeSegment.setImage(NSImage(systemSymbolName: DesignIcons.studyTape, accessibilityDescription: "Study Tape"), forSegment: 5)
+            modeSegment.setImage(NSImage(systemSymbolName: DesignIcons.lasso, accessibilityDescription: "Lasso"), forSegment: 6)
             modeSegment.setToolTip("Read Mode (⌥⌘R)", forSegment: 0)
             modeSegment.setToolTip("Pen Tool (⌥⌘P)", forSegment: 1)
             modeSegment.setToolTip("Highlighter (⌥⌘H)", forSegment: 2)
@@ -4763,7 +4768,7 @@ final class MacWorkspaceWindowController: NSWindowController,
 
         case .splitView:
             splitToggleButton.bezelStyle = .texturedRounded
-            splitToggleButton.image = NSImage(systemSymbolName: "rectangle.split.2x1", accessibilityDescription: "Split View")
+            splitToggleButton.image = NSImage(systemSymbolName: DesignIcons.splitView, accessibilityDescription: "Split View")
             splitToggleButton.toolTip = "Toggle In-App Split View (⌘\\)"
             splitToggleButton.target = self
             splitToggleButton.action = #selector(toggleSplitViewAction)
