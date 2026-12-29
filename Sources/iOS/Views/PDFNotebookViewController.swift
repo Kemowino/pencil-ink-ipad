@@ -3004,7 +3004,7 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
             inkDoc.pinnedPages.removeValue(forKey: slot.key)
             inkDoc.deleted[blank.id] = nowMs
             jumpBackStack.removeEntries(bookRelativePath: relativePath, pageKey: slot.key)
-            toolState.jumpBackPageNumber = jumpBackStack.peek?.pageNumber
+            toolState.hud.jumpBackPageNumber = jumpBackStack.peek?.pageNumber
             pushUndo(.deleteBlank(blank: blank, strokes: strokes))
             rebuildPageViews(focusKey: focusAfter)
             scheduleSave()
@@ -3015,7 +3015,7 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
                 inkDoc.pinnedPages[slot.key] = PageMark(on: false, t: nowMs)
             }
             jumpBackStack.removeEntries(bookRelativePath: relativePath, pageKey: slot.key)
-            toolState.jumpBackPageNumber = jumpBackStack.peek?.pageNumber
+            toolState.hud.jumpBackPageNumber = jumpBackStack.peek?.pageNumber
             pushUndo(.setRemoved(pdfN: pdfN, newRemoved: true))
             rebuildPageViews(focusKey: focusAfter)
             scheduleSave()
