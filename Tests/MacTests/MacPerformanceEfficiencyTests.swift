@@ -307,4 +307,42 @@ final class MacPerformanceEfficiencyTests: XCTestCase {
             XCTFail("Expected IOSurface allocation for display colorspace")
         }
     }
+
+    @MainActor
+    func testMacScrollHibernateAndSplitViewThrashSoak() {
+        MacIOSurfacePool.shared.purgeAll()
+        MacIOSurfacePool.shared.resetCounters()
+        let canvas = MacZeroScrollCanvasView(frame: NSRect(x: 0, y: 0, width: 1024, height: 768))
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
+        let key = MacIOSurfacePool.colorSpaceKey(for: srgb)
+
+        // 20 cycles of rapid surface acquire/recycle + split-view delegate/canvas thrash
+        weak var lastSecondary: MacZeroScrollCanvasView?
+        for _ in 0..<20 {
+            autoreleasepool {
+                if let surf = MacIOSurfacePool.shared.acquire(tier: .draft, width: 256, height: 256, colorSpace: srgb) {
+                    MacIOSurfacePool.shared.recycle(surf, tier: .draft, colorSpaceName: key)
+                }
+                let proxy = MacSecondarySplitCanvasDelegateProxy()
+                let sec = MacZeroScrollCanvasView(frame: NSRect(x: 0, y: 0, width: 512, height: 768))
+                sec.toolMode = .read
+                sec.canvasDelegate = proxy
+                sec.applyScrollDelta(dx: 0, dy: 40, gestureEnded: true, smoothWheel: false)
+                sec.hibernate()
+                XCTAssertFalse(sec.isScrollCommitObserverAttachedForTesting)
+                lastSecondary = sec
+            }
+        }
+        XCTAssertNil(lastSecondary, "Secondary Split View canvas must deallocate cleanly after teardown")
+
+        canvas.toolMode = .pen
+        canvas.toolMode = .read
+        canvas.hibernate()
+        XCTAssertFalse(canvas.isScrollCommitObserverAttachedForTesting)
+
+        MacIOSurfacePool.shared.purgeAll()
+        let stats = MacIOSurfacePool.shared.snapshotStats()
+        XCTAssertEqual(stats.pooledDraftCount, 0)
+        XCTAssertEqual(stats.pooledRetinaCount, 0)
+    }
 }

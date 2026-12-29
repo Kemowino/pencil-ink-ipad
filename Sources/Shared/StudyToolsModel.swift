@@ -815,6 +815,10 @@ struct JumpBackStack: Equatable, Sendable {
         entries.popLast()
     }
 
+    mutating func removeEntries(bookRelativePath: String, pageKey: String) {
+        entries.removeAll { $0.bookRelativePath == bookRelativePath && $0.pageKey == pageKey }
+    }
+
     mutating func clear() {
         entries.removeAll(keepingCapacity: false)
     }

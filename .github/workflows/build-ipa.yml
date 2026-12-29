@@ -17,7 +17,7 @@ concurrency:
 jobs:
   build-release:
     runs-on: macos-26-intel
-    timeout-minutes: 35
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -136,6 +136,42 @@ jobs:
             CODE_SIGN_IDENTITY="-" \
             test
 
+      - name: Run Automated iPhone Tests on iPhone Simulator (PencilInkNativeTests)
+        run: |
+          xcrun simctl shutdown all || true
+          PHONE_ID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, re, sys
+          data = json.load(sys.stdin)
+          candidates = []
+          for runtime, devs in data.get("devices", {}).items():
+              if "iOS" not in runtime:
+                  continue
+              ver = tuple(int(x) for x in re.findall(r"\d+", runtime))
+              for d in devs:
+                  if d.get("isAvailable") and d.get("name", "").startswith("iPhone"):
+                      candidates.append((ver, d.get("name", ""), d["udid"], runtime))
+          if not candidates:
+              sys.exit(1)
+          candidates.sort(reverse=True)
+          ver, name, udid, runtime = candidates[0]
+          print(f"Selected simulator: {name} ({runtime}) [{udid}]", file=sys.stderr)
+          print(udid)
+          ')
+          echo "Using iPhone Simulator ID: $PHONE_ID"
+          xcodebuild \
+            -project PencilInkNative.xcodeproj \
+            -scheme PencilInkNative \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=$PHONE_ID" \
+            -derivedDataPath build-ios-test \
+            -parallel-testing-enabled NO \
+            ONLY_ACTIVE_ARCH=YES \
+            CODE_SIGNING_ALLOWED=YES \
+            CODE_SIGNING_REQUIRED=NO \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            CODE_SIGN_IDENTITY="-" \
+            test-without-building
+
       - name: Ad-hoc Sign & Package Native Intel macOS .app
         run: |
           APP_PATH="build-mac/Build/Products/Release/PencilInkNative.app"
@@ -181,6 +217,6 @@ jobs:
           else
             gh release create "$TAG" PencilInkNative.ipa PencilInkNative-macOS.zip "$SOURCE_ZIP" \
               --title "Pencil Ink Native $TAG" \
-              --notes "Pencil Ink Native $TAG — Persisted Drive Vault Index & Targeted Delta Sync (sub-second launch sync), Auto-Hiding Toolbars in Scroll/Hand Mode (iPadOS & macOS), Zero-Stutter O(1) Chunked Ink Engine & Corner-Preserving One-Euro Smoothing, Sub-Frame 60Hz HID Coalescing & Background E-Core Prefetch, Full 5-Tool macOS Toolbar (Read/Pen/Highlight/Eraser/Text + Undo/Redo), Natural Trackpad/Touch Navigation Gestures, and Unified iPad-Style macOS Home Screen." \
+              --notes "Pencil Ink Native $TAG — Whole-app Line-Snapped Typing, Cmd+K Command Palette, single-key shortcuts, Spacebar+Drag panning & keyboard-drivable Library; Journaling & Hobonichi Overhaul (named pages & #tags, instant title/tag/note search, clickable Index & mini-calendars, activity dots, clickable - [ ] checklists, Mac Hobonichi Ribbon, Quick Daily Capture); Active-Study Superpowers & Mac Parity (Study Tape, Annotation Layers, Pasted & Cropped Images, Page-to-Page Deep Links + Jump-Back, Peek & Pin Excerpt Cards, Extended Right Margin +40%, Annotated-Only Filter, Quick Presets, Pinned Reference Pages, Mac Lasso/Smart Shapes/Page Overview, and Lazy In-App Split View); Unified Studio Craft v6 UX/UI across iPhone, iPad, and macOS (pure native opaque surfaces, 0 blurs/shadows); Standby-Level Efficiency Engine (zero-wakeup standby reading sync, ICC/Display P3 zero-copy scanout, crash-safe .ink.wal delta saving, Mac zero-RAM tab hibernation, detachable RunLoop observer, per-stroke CGPath caching, and zero-decode 1-page SSD warmth)." \
               --latest
           fi
