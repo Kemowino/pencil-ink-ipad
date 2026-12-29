@@ -238,4 +238,27 @@ final class MacPerformanceEfficiencyTests: XCTestCase {
         let circle = ShapeDetector.detect(from: circlePts, zoomScale: 1.0)
         XCTAssertEqual(circle?.kind, "Circle")
     }
+
+    @MainActor
+    func testMacSplitViewComponentsAndTeardownHygiene() {
+        var draggedRatio: Double? = nil
+        var didReset = false
+        let divider = MacSplitDividerView(frame: NSRect(x: 0, y: 0, width: 6, height: 400))
+        divider.onDragRatio = { draggedRatio = $0 }
+        divider.onDoubleClick = { didReset = true }
+        divider.onDragRatio?(SplitViewMath.clampRatio(0.91))
+        XCTAssertEqual(draggedRatio ?? 0, 0.72, accuracy: 0.0001)
+        divider.onDoubleClick?()
+        XCTAssertTrue(didReset)
+
+        let header = MacSplitPaneHeaderView(frame: NSRect(x: 0, y: 0, width: 400, height: 30))
+        header.update(title: "Organic Chem", pageNumber: 12, totalPages: 240, isSameBook: true)
+
+        let proxy = MacSecondarySplitCanvasDelegateProxy()
+        let secCanvas = MacZeroScrollCanvasView()
+        secCanvas.toolMode = .read
+        secCanvas.canvasDelegate = proxy
+        XCTAssertFalse(proxy.zeroCanvas(secCanvas, hasAnnotationsForPageKey: "1"))
+        secCanvas.hibernate()
+    }
 }

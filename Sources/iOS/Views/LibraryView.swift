@@ -669,6 +669,15 @@ struct LibraryView: View {
                         onLoadThumb: { done in vault.loadCoverThumb(for: item, completion: done) },
                         isFavorite: vault.isFavorite(item.relativePath),
                         onOpen: { openItem(item) },
+                        onOpenInSplitView: {
+                            tabManager.openDocumentInSplitView(
+                                url: item.url,
+                                relativePath: item.relativePath,
+                                title: item.name,
+                                isHobonichi: item.isHobonichi,
+                                vault: vault
+                            )
+                        },
                         onToggleFavorite: {
                             vault.toggleFavorite(item.relativePath)
                             Haptics.selection()
@@ -814,6 +823,17 @@ struct LibraryView: View {
 
                         Menu {
                             Button { openItem(item) } label: { Label("Open", systemImage: "book.open") }
+                            Button {
+                                tabManager.openDocumentInSplitView(
+                                    url: item.url,
+                                    relativePath: item.relativePath,
+                                    title: item.name,
+                                    isHobonichi: item.isHobonichi,
+                                    vault: vault
+                                )
+                            } label: {
+                                Label("Open in Split View", systemImage: "rectangle.split.2x1")
+                            }
                             Button { vault.toggleFavorite(item.relativePath); Haptics.selection() } label: {
                                 Label(vault.isFavorite(item.relativePath) ? "Remove Favorite" : "Add to Favorites",
                                       systemImage: vault.isFavorite(item.relativePath) ? "star.slash" : "star")
@@ -1224,6 +1244,7 @@ private struct GoodnotesDocumentTile: View {
     let onLoadThumb: (@escaping (UIImage?) -> Void) -> Void
     let isFavorite: Bool
     let onOpen: () -> Void
+    let onOpenInSplitView: () -> Void
     let onToggleFavorite: () -> Void
     let onRename: () -> Void
     let onMove: () -> Void
@@ -1347,6 +1368,7 @@ private struct GoodnotesDocumentTile: View {
             VStack(spacing: 2) {
                 Menu {
                     Button { onOpen() } label: { Label("Open", systemImage: "book.open") }
+                    Button { onOpenInSplitView() } label: { Label("Open in Split View", systemImage: "rectangle.split.2x1") }
                     Button { onToggleFavorite() } label: {
                         Label(isFavorite ? "Remove Favorite" : "Add to Favorites", systemImage: isFavorite ? "star.slash" : "star")
                     }

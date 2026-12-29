@@ -569,7 +569,9 @@ enum PerformanceBenchmarkSuite {
         }
 
         // Fill realistic textbook page pattern (~82% white paper + crisp horizontal ruled/text bands)
+        // and pre-fault `out` so Simulator VM zero-fill page faults aren't timed inside LZ4 decode.
         src.initialize(repeating: 0xFF, count: rawBytes)
+        out.initialize(repeating: 0, count: rawBytes)
         for y in stride(from: 48, to: ph - 48, by: 24) {
             let row = src.advanced(by: y * bpr)
             for x in stride(from: 64 * 4, to: (pw - 64) * 4, by: 4) {

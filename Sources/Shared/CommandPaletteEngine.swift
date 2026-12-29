@@ -32,6 +32,9 @@ enum CommandPaletteTarget: Equatable {
     case pinExcerptCard
     case jumpBack
     case openPageOverview
+    case toggleSplitView
+    case swapSplitPanes
+    case closeSplitView
 }
 
 struct CommandPaletteCandidate: Equatable {
@@ -500,6 +503,39 @@ enum CommandPaletteEngine {
                     category: .action,
                     keywords: "back jump return history previous link",
                     baseBoost: 31
+                ),
+                CommandPaletteCandidate(
+                    id: "act:split-open",
+                    title: "Open in Split View",
+                    subtitle: "View two books or two pages of the same book side-by-side",
+                    iconName: "rectangle.split.2x1",
+                    shortcutHint: "Cmd+\\",
+                    target: .toggleSplitView,
+                    category: .action,
+                    keywords: "split view side by side dual pane second book compare",
+                    baseBoost: 37
+                ),
+                CommandPaletteCandidate(
+                    id: "act:split-swap",
+                    title: "Swap Split Panes",
+                    subtitle: "Exchange the left and right Split View panes",
+                    iconName: "arrow.left.arrow.right",
+                    shortcutHint: isPadPlatform ? "" : "Cmd+Opt+\\",
+                    target: .swapSplitPanes,
+                    category: .action,
+                    keywords: "swap split panes switch left right",
+                    baseBoost: 29
+                ),
+                CommandPaletteCandidate(
+                    id: "act:split-close",
+                    title: "Close Split View",
+                    subtitle: "Hibernate and release the secondary Split View pane",
+                    iconName: "rectangle",
+                    shortcutHint: "Cmd+\\",
+                    target: .closeSplitView,
+                    category: .action,
+                    keywords: "close exit single pane split view",
+                    baseBoost: 27
                 )
             ])
             if !isPadPlatform {

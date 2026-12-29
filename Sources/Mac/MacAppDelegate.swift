@@ -229,8 +229,10 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidatio
         case #selector(menuExportAnnotatedPDF), #selector(menuToggleSidebar),
              #selector(menuModeRead), #selector(menuModePen), #selector(menuModeHighlight), #selector(menuModeEraser), #selector(menuModeTextBox), #selector(menuModeLasso),
              #selector(menuToggleBookmark), #selector(menuNamePage), #selector(menuPageOverview), #selector(menuZoomIn), #selector(menuZoomOut),
-             #selector(menuZoomFit), #selector(menuToggleTwoUp):
+             #selector(menuZoomFit), #selector(menuToggleTwoUp), #selector(menuToggleSplitView):
             return hasReader
+        case #selector(menuSwapSplitPanes):
+            return workspaceController?.isSplitViewOpenForTesting ?? false
         case #selector(menuToggleHighQualityImages):
             menuItem.state = MacPreferences.shared.highQualityImages ? .on : .off
             return true
@@ -284,6 +286,8 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidatio
     @objc private func menuZoomOut() { workspaceController?.zoomOutAction() }
     @objc private func menuZoomFit() { workspaceController?.zoomToFitAction() }
     @objc private func menuToggleTwoUp() { workspaceController?.toggleTwoUpAction() }
+    @objc private func menuToggleSplitView() { workspaceController?.toggleSplitViewAction() }
+    @objc private func menuSwapSplitPanes() { workspaceController?.swapSplitPanesAction() }
     @objc private func menuToggleHighQualityImages() { MacPreferences.shared.highQualityImages.toggle() }
     @objc private func menuToggleAutoHideChrome() { MacPreferences.shared.autoHideChromeInReadMode.toggle() }
     @objc private func menuPaperOriginal() { MacPreferences.shared.paperMode = .original }
@@ -412,6 +416,12 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidatio
         let twoUpItem = NSMenuItem(title: "Toggle Two-Page Spread", action: #selector(menuToggleTwoUp), keyEquivalent: "2")
         twoUpItem.keyEquivalentModifierMask = [.command, .shift]
         viewMenu.addItem(twoUpItem)
+        let splitItem = NSMenuItem(title: "Toggle Split View", action: #selector(menuToggleSplitView), keyEquivalent: "\\")
+        splitItem.keyEquivalentModifierMask = [.command]
+        viewMenu.addItem(splitItem)
+        let swapSplitItem = NSMenuItem(title: "Swap Split Panes", action: #selector(menuSwapSplitPanes), keyEquivalent: "\\")
+        swapSplitItem.keyEquivalentModifierMask = [.command, .option]
+        viewMenu.addItem(swapSplitItem)
         viewMenu.addItem(.separator())
         let pOrig = NSMenuItem(title: "Original Paper", action: #selector(menuPaperOriginal), keyEquivalent: "1")
         pOrig.keyEquivalentModifierMask = [.command, .option]

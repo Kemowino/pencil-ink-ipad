@@ -660,6 +660,48 @@ struct NotebookScreen: View {
                     }
 
                     Menu {
+                        let others = tabManager.tabs.filter { $0.id != tab.id }
+                        if !others.isEmpty {
+                            ForEach(others) { other in
+                                Button {
+                                    tabManager.openInSplitView(tabID: other.id)
+                                } label: {
+                                    Label("Tab: \(other.title)", systemImage: other.isHobonichi ? "calendar" : "doc.text")
+                                }
+                            }
+                            Divider()
+                        }
+                        ForEach(vault.pdfs.filter { $0.relativePath != tab.relativePath }.prefix(10)) { pdf in
+                            Button {
+                                tabManager.openDocumentInSplitView(
+                                    url: pdf.url,
+                                    relativePath: pdf.relativePath,
+                                    title: pdf.name,
+                                    isHobonichi: pdf.isHobonichi,
+                                    vault: vault
+                                )
+                            } label: {
+                                Label(pdf.name, systemImage: pdf.isHobonichi ? "book.closed.fill" : "doc.richtext")
+                            }
+                        }
+                        if tabManager.isSplitViewOpen {
+                            Divider()
+                            Button {
+                                tabManager.swapSplitPanes()
+                            } label: {
+                                Label("Swap Split Panes", systemImage: "arrow.left.arrow.right")
+                            }
+                            Button {
+                                tabManager.closeSplitView()
+                            } label: {
+                                Label("Close Split View", systemImage: "rectangle")
+                            }
+                        }
+                    } label: {
+                        Label("Split View", systemImage: "rectangle.split.2x1")
+                    }
+
+                    Menu {
                         ForEach(Array(settings.quickPresets.enumerated()), id: \.element.id) { idx, pr in
                             Button {
                                 let t = settings.applyPreset(pr)
