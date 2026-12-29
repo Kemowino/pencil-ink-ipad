@@ -1,0 +1,12 @@
+# Local scratch & temporary files
+pr-*.md
+*.tmp
+.DS_Store
+
+# Xcode / build outputs
+*.xcodeproj/
+build*/
+DerivedData/
+Payload/
+PencilInkNative.ipa
+PencilInkNative-macOS.zip
