@@ -60,8 +60,8 @@ final class PageCanvasView: UIView {
     private(set) var zoomDetailScale: CGFloat = 0
     private var lastLiveDirtyRect: CGRect = .null
 
-    /// Tagged sRGB avoids WindowServer DeviceRGB->Display-P3 ColorSync shader passes on macOS!
-    private static let sharedSRGB = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    /// Native display colorspace shared with `PageRasterCache` (Display P3 when supported, else sRGB) so CGContext & IOSurface match 1:1.
+    private static var nativeColorSpace: CGColorSpace { PageRasterCache.nativeDisplayColorSpace }
     private static let surfaceBGRABitmapInfo: UInt32 =
         CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
     private static let fallbackBGRXBitmapInfo: UInt32 =
@@ -335,9 +335,10 @@ final class PageCanvasView: UIView {
 
     private func safeMaxVectorScale() -> CGFloat {
         let area = max(1.0, pageSize.width * pageSize.height)
-        // Hard 12 MP ceiling per visible annotated page so RAM stays safe while A4 gets up to 3.5x razor-sharp ink!
-        let memBounded = sqrt(12_000_000.0 / area)
-        return max(2.0, min(3.5, memBounded))
+        let budgetMult = max(0.55, PowerGovernor.shared.budget.pixelAreaMultiplier)
+        // Hard <= 6.5 MP ceiling (scaled by PowerGovernor) cuts zoomed ink RAM ~46% while keeping 2.5x–3.0x Retina ink crisp!
+        let memBounded = sqrt((6_500_000.0 * budgetMult) / area)
+        return max(1.8, min(3.0, memBounded))
     }
 
     private func syncStaticInkVisibility(dirtyRect: CGRect? = nil) {
@@ -1083,7 +1084,7 @@ final class PageCanvasView: UIView {
                 height: pxH,
                 bitsPerComponent: 8,
                 bytesPerRow: bytesPerRow,
-                space: sharedSRGB,
+                space: nativeColorSpace,
                 bitmapInfo: surfaceBGRABitmapInfo
             ) else {
                 IOSurfaceUnlock(surface, [], nil)
@@ -1151,7 +1152,7 @@ final class PageCanvasView: UIView {
                 height: pxH,
                 bitsPerComponent: 8,
                 bytesPerRow: bytesPerRow,
-                space: sharedSRGB,
+                space: nativeColorSpace,
                 bitmapInfo: surfaceBGRABitmapInfo
             ) else {
                 IOSurfaceUnlock(surface, [], nil)

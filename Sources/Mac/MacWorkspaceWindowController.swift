@@ -34,7 +34,11 @@ final class MacTabSession {
     var relativePath: String
 
     var inkDoc: InkDocument
+    var walBaselineDoc: InkDocument? = nil
+    var hasUncompactedWAL: Bool = false
     var virtualResult: MacVirtualPDFResult?
+    var cachedSlots: [PageSlot] = []
+    var cachedIsHobonichi: Bool = false
     var isInitialInkLoaded: Bool = false
     var pendingSaveAfterLoad: Bool = false
     var pendingSavedPageRestore: Int? = nil
@@ -384,6 +388,7 @@ final class MacWorkspaceWindowController: NSWindowController,
     private var activeTextEditor: MacInlineTextBoxView?
 
     private var saveWorkItem: DispatchWorkItem?
+    private var compactWorkItem: DispatchWorkItem?
     private let saveQueue = DispatchQueue(label: "com.pencilink.mac.save", qos: .utility)
     private var idleCheckTimer: DispatchSourceTimer?
     private var occlusionTrimTimer: DispatchSourceTimer?
@@ -440,6 +445,7 @@ final class MacWorkspaceWindowController: NSWindowController,
 
     deinit {
         saveWorkItem?.cancel()
+        compactWorkItem?.cancel()
         idleCheckTimer?.cancel()
         occlusionTrimTimer?.cancel()
         NotificationCenter.default.removeObserver(self)
@@ -1170,7 +1176,12 @@ final class MacWorkspaceWindowController: NSWindowController,
             UserDefaults.standard.set(session.savedPageIndex + 1, forKey: session.lastPageStorageKey)
         }
 
-        saveSessionNow(session, flushDriveImmediately: flushDriveImmediately)
+        saveSessionNow(session, flushDriveImmediately: flushDriveImmediately, forceFullCompaction: true)
+        if let res = session.virtualResult {
+            session.cachedSlots = res.slots
+            session.cachedIsHobonichi = res.isHobonichi
+            session.virtualResult = nil
+        }
         canvasView.hibernate()
     }
 
@@ -1209,6 +1220,56 @@ final class MacWorkspaceWindowController: NSWindowController,
             updatePageIndicatorAndBookmarkUI()
             startSmartDriveSync(for: session)
             window?.makeFirstResponder(canvasView)
+            return
+        }
+
+        if session.isInitialInkLoaded, let url = session.pdfURL {
+            // Wake hibernated background tab: PDFDocument was released to 0 MB RAM on hibernate, so rebuild lazily off MainActor.
+            let existingInk = session.inkDoc
+            let savedX = session.savedScrollX
+            let savedY = session.savedScrollY
+            let savedPage = session.savedPageIndex
+            DispatchQueue.global(qos: .userInitiated).async { [weak self, weak session] in
+                var docCopy = existingInk
+                guard let built = MacVirtualPDFBuilder.build(from: url, inkDoc: &docCopy) else { return }
+                DispatchQueue.main.async { [weak self, weak session] in
+                    guard let self, let session,
+                          self.tabs.contains(where: { $0 === session }) else { return }
+                    session.virtualResult = built
+                    session.cachedSlots = built.slots
+                    session.cachedIsHobonichi = built.isHobonichi
+                    guard self.activeTabID == session.id else { return }
+                    self.canvasView.twoUpMode = session.savedTwoUp
+                    self.canvasView.configure(
+                        pdfURL: url,
+                        document: built.document,
+                        slots: built.slots,
+                        isHobonichi: built.isHobonichi,
+                        initialScale: session.savedScaleFactor,
+                        initialAutoScales: session.savedAutoScales,
+                        docSnapshotProvider: { [weak session] in session?.inkDoc ?? InkDocument.empty(name: "") }
+                    )
+                    self.canvasView.restoreViewport(
+                        scrollX: savedX,
+                        scrollY: savedY,
+                        pageIndex: savedPage
+                    )
+                    self.sidebarVC.configure(
+                        document: built.document,
+                        bookmarks: self.currentBookmarkItems(for: session),
+                        noteSearchProvider: { [weak session] q in
+                            guard let s = session, let r = s.virtualResult else { return [] }
+                            return DocumentNoteSearch.search(query: q, doc: s.inkDoc, slots: r.slots, isHobonichi: r.isHobonichi)
+                        }
+                    )
+                    self.updateHobonichiRibbonState()
+                    self.updatePinnedPagesBar()
+                    self.sidebarVC.updateAnnotated(self.currentAnnotatedItems(for: session))
+                    self.updatePageIndicatorAndBookmarkUI()
+                    self.startSmartDriveSync(for: session)
+                    self.window?.makeFirstResponder(self.canvasView)
+                }
+            }
             return
         }
 
@@ -1448,6 +1509,7 @@ final class MacWorkspaceWindowController: NSWindowController,
             var docForBuild = hasContent ? loaded : baseDoc
             if docForBuild.name.isEmpty { docForBuild.name = rel }
             let built = MacVirtualPDFBuilder.build(from: pdfURL, inkDoc: &docForBuild)
+            let walBytes = InkWALStore.walFileSize(for: pdfURL)
 
             DispatchQueue.main.async { [weak self, weak session] in
                 guard let self, let session else { return }
@@ -1458,10 +1520,16 @@ final class MacWorkspaceWindowController: NSWindowController,
                 let hasLocalEdits = session.isDirty || !session.inkDoc.pages.isEmpty || !session.inkDoc.texts.isEmpty
                 if !hasLocalEdits {
                     session.inkDoc = docForBuild
+                    session.walBaselineDoc = docForBuild
+                    session.hasUncompactedWAL = (walBytes > 0)
                     if let built {
                         self.applyVirtualResult(built, to: session, preservePageIndex: nil)
                     }
                 } else {
+                    if session.walBaselineDoc == nil {
+                        session.walBaselineDoc = hasContent ? loaded : baseDoc
+                    }
+                    session.hasUncompactedWAL = session.hasUncompactedWAL || (walBytes > 0)
                     if session.virtualResult == nil, let built {
                         self.applyVirtualResult(built, to: session, preservePageIndex: nil)
                     }
@@ -4038,6 +4106,9 @@ final class MacWorkspaceWindowController: NSWindowController,
     func exportAnnotatedPDFAction() {
         guard let session = activeReaderSession, let res = session.virtualResult, let srcURL = session.pdfURL, !res.slots.isEmpty else { return }
         commitActiveTextBox()
+        if session.isDirty || session.hasUncompactedWAL {
+            saveSessionNow(session, flushDriveImmediately: false, forceFullCompaction: true, scheduleDriveSync: false)
+        }
         let savePanel = NSSavePanel()
         savePanel.allowedContentTypes = [.pdf]
         savePanel.nameFieldStringValue = "\(srcURL.deletingPathExtension().lastPathComponent) (Annotated).pdf"
@@ -4373,6 +4444,8 @@ final class MacWorkspaceWindowController: NSWindowController,
         closeSplitView()
         saveWorkItem?.cancel()
         saveWorkItem = nil
+        compactWorkItem?.cancel()
+        compactWorkItem = nil
         cancelIdleCheckTimer()
         if let active = activeReaderSession {
             active.savedPageIndex = canvasView.currentPageIndex
@@ -4382,31 +4455,97 @@ final class MacWorkspaceWindowController: NSWindowController,
         }
         for session in tabs where !session.isLibrary {
             syncManager.cancelScheduledSync(for: session.relativePath)
-            saveSessionNow(session, flushDriveImmediately: false, synchronous: true, scheduleDriveSync: false)
+            if session.isDirty || session.hasUncompactedWAL {
+                saveSessionNow(session, flushDriveImmediately: false, synchronous: true, scheduleDriveSync: false, forceFullCompaction: true)
+            }
         }
         // Drain any asynchronous save already in flight before Cmd+Q terminates.
         saveQueue.sync {}
         canvasView.hibernate()
     }
 
+    private func scheduleWALCompaction(for session: MacTabSession) {
+        compactWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self, weak session] in
+            guard let self, let session else { return }
+            self.compactWorkItem = nil
+            guard self.tabs.contains(where: { $0 === session }), session.hasUncompactedWAL else { return }
+            self.saveSessionNow(session, flushDriveImmediately: false, forceFullCompaction: true, scheduleDriveSync: false)
+        }
+        compactWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 45.0, execute: item)
+    }
+
     private func saveSessionNow(
         _ session: MacTabSession,
         flushDriveImmediately: Bool,
         synchronous: Bool = false,
-        scheduleDriveSync: Bool = true
+        scheduleDriveSync: Bool = true,
+        forceFullCompaction: Bool = false
     ) {
         saveWorkItem?.cancel()
         saveWorkItem = nil
-        guard session.isDirty, let targetURL = session.pdfURL else { return }
+        let needsWork = session.isDirty || (forceFullCompaction && session.hasUncompactedWAL) || (flushDriveImmediately && session.hasUncompactedWAL)
+        guard needsWork, let targetURL = session.pdfURL else { return }
         if !session.isInitialInkLoaded {
             session.pendingSaveAfterLoad = true
             return
         }
+        let wasDirty = session.isDirty
         session.isDirty = false
         var snapshot = session.inkDoc
         snapshot.name = session.relativePath
         let docToSave = snapshot
         let rel = session.relativePath
+
+        let shouldFullCompact = forceFullCompaction || flushDriveImmediately || synchronous
+        if !shouldFullCompact,
+           let base = session.walBaselineDoc,
+           let deltas = InkWALStore.computeDelta(from: base, to: docToSave) {
+            if deltas.isEmpty {
+                return
+            }
+            session.walBaselineDoc = docToSave
+            session.hasUncompactedWAL = true
+            saveQueue.async { [weak self, weak session] in
+                do {
+                    try InkWALStore.append(deltas, for: targetURL)
+                } catch {
+                    NSLog("[PencilInkMac] Failed to append WAL for %@: %@", rel, error.localizedDescription)
+                    Task { @MainActor [weak session] in
+                        session?.isDirty = true
+                        session?.walBaselineDoc = base
+                    }
+                    return
+                }
+                Task { @MainActor [weak self, weak session] in
+                    guard let self, let session else { return }
+                    self.scheduleWALCompaction(for: session)
+                    guard scheduleDriveSync,
+                          self.syncManager.config.isConnected,
+                          self.syncManager.config.autoSync,
+                          MacPreferences.shared.syncMode == .smart,
+                          self.activeTextEditor == nil else { return }
+                    self.syncManager.scheduleBookSync(
+                        pdfURL: targetURL,
+                        relativePath: rel,
+                        delaySeconds: 1.6,
+                        localDocProvider: { [weak session] in session?.inkDoc ?? docToSave },
+                        onMerged: { [weak self, weak session] merged in
+                            guard let self, let session else { return }
+                            self.applyLoadedOrRemoteInkDoc(merged, to: session)
+                        }
+                    )
+                    if self.activeTabID == session.id {
+                        self.scheduleNextIdleCheck(stage: 0)
+                    }
+                }
+            }
+            return
+        }
+
+        compactWorkItem?.cancel()
+        compactWorkItem = nil
         if synchronous {
             var writeError: Error?
             saveQueue.sync {
@@ -4418,17 +4557,23 @@ final class MacWorkspaceWindowController: NSWindowController,
             }
             if let error = writeError {
                 NSLog("[PencilInkMac] Failed to save %@ before terminate: %@", rel, error.localizedDescription)
-                session.isDirty = true
+                if wasDirty { session.isDirty = true }
+            } else {
+                session.walBaselineDoc = docToSave
+                session.hasUncompactedWAL = false
             }
             return
         }
+        session.walBaselineDoc = docToSave
+        session.hasUncompactedWAL = false
         saveQueue.async { [weak self, weak session] in
             do {
                 try docToSave.save(for: targetURL)
             } catch {
                 NSLog("[PencilInkMac] Failed to save %@: %@", rel, error.localizedDescription)
                 Task { @MainActor [weak session] in
-                    session?.isDirty = true
+                    if wasDirty { session?.isDirty = true }
+                    session?.hasUncompactedWAL = true
                 }
                 return
             }
@@ -4477,6 +4622,9 @@ final class MacWorkspaceWindowController: NSWindowController,
             onComplete?(false)
             return
         }
+        if session.isDirty || session.hasUncompactedWAL {
+            saveSessionNow(session, flushDriveImmediately: false, forceFullCompaction: true, scheduleDriveSync: false)
+        }
         let snap = session.inkDoc
         let rel = session.relativePath
         session.lastDriveCheckAt = Date()
@@ -4506,10 +4654,10 @@ final class MacWorkspaceWindowController: NSWindowController,
     }
 
     /// Foreground-only Adaptive Changes-API Pulse (~300 B when idle, 0 folder scans when unchanged!):
-    /// - Active collaboration (stages 0..4): every 6s -> iPad strokes appear on MacBook in <10 seconds!
-    /// - Calm (stages 5..8): every 15s
-    /// - Idle (stages 9..12): every 45s
-    /// - Deep idle (stage 13+): every 180s (pauses completely when window is occluded/minimized!)
+    /// - Active collaboration (stages 0..3): every 6s
+    /// - Calm (stages 4..6): every 15s
+    /// - Idle (stages 7..9): every 45s
+    /// - Standby cutoff (stage >= 10): cancels timer completely (0.00 wakeups/hr!) until a real event wakes sync.
     private func scheduleNextIdleCheck(stage: Int) {
         cancelIdleCheckTimer()
         guard syncManager.config.isConnected,
@@ -4517,12 +4665,12 @@ final class MacWorkspaceWindowController: NSWindowController,
               MacPreferences.shared.syncMode == .smart else { return }
         if let win = window, !win.occlusionState.contains(.visible) { return }
 
-        let baseDelay: Int
-        if stage < 5 { baseDelay = 6 }
-        else if stage < 9 { baseDelay = 15 }
-        else if stage < 13 { baseDelay = 45 }
-        else { baseDelay = 180 }
-        let delaySec = max(6, Int((Double(baseDelay) * PowerGovernor.shared.budget.syncIntervalMultiplier).rounded()))
+        guard let delaySec = SyncStandbyPolicy.nextDelaySeconds(
+            stage: stage,
+            multiplier: PowerGovernor.shared.budget.syncIntervalMultiplier
+        ) else {
+            return
+        }
         let leewaySec = max(1, min(10, delaySec / 3))
 
         let t = DispatchSource.makeTimerSource(queue: .main)
@@ -4558,7 +4706,7 @@ final class MacWorkspaceWindowController: NSWindowController,
                     }
                     self.scheduleNextIdleCheck(stage: 0)
                 case .noChanges, .failed:
-                    self.scheduleNextIdleCheck(stage: min(stage + 1, 14))
+                    self.scheduleNextIdleCheck(stage: stage + 1)
                 }
             }
         }
@@ -4573,10 +4721,11 @@ final class MacWorkspaceWindowController: NSWindowController,
         occlusionTrimTimer?.cancel()
         occlusionTrimTimer = nil
         canvasView.handleWindowVisibilityChanged(visible: false)
-        for session in tabs where !session.isLibrary && session.isDirty {
-            saveSessionNow(session, flushDriveImmediately: false)
+        for session in tabs where !session.isLibrary && (session.isDirty || session.hasUncompactedWAL) {
+            saveSessionNow(session, flushDriveImmediately: false, forceFullCompaction: true)
         }
         MacIOSurfacePool.shared.purgeAll()
+        StrokePathCache.shared.purge()
         syncManager.trimInMemoryCaches(keeping: activeReaderSession?.relativePath)
     }
 
@@ -4595,6 +4744,7 @@ final class MacWorkspaceWindowController: NSWindowController,
                 self.occlusionTrimTimer = nil
                 guard self.window?.occlusionState.contains(.visible) == false else { return }
                 MacIOSurfacePool.shared.purgeAll()
+                StrokePathCache.shared.purge()
                 self.syncManager.trimInMemoryCaches(keeping: self.activeReaderSession?.relativePath)
             }
             occlusionTrimTimer = t
@@ -4893,14 +5043,21 @@ final class MacWorkspaceWindowController: NSWindowController,
             configureSecondaryCanvas(secCanvas, url: url, result: ready, session: target)
         } else if let url = target.pdfURL {
             let targetID = target.id
+            let alreadyLoaded = target.isInitialInkLoaded
+            let existingInk = target.inkDoc
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                var doc = InkDocument.load(for: url)
+                var doc = alreadyLoaded ? existingInk : InkDocument.load(for: url)
                 guard let built = MacVirtualPDFBuilder.build(from: url, inkDoc: &doc) else { return }
                 DispatchQueue.main.async {
                     guard let self, self.secondarySession?.id == targetID, let sc = self.secondaryCanvasView else { return }
-                    target.inkDoc = doc
-                    target.isInitialInkLoaded = true
+                    if !alreadyLoaded {
+                        target.inkDoc = doc
+                        target.walBaselineDoc = doc
+                        target.isInitialInkLoaded = true
+                    }
                     target.virtualResult = built
+                    target.cachedSlots = built.slots
+                    target.cachedIsHobonichi = built.isHobonichi
                     self.configureSecondaryCanvas(sc, url: url, result: built, session: target)
                 }
             }

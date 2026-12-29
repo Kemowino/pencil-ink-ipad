@@ -90,11 +90,35 @@ final class MacIOSurfacePool {
         return CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
     }
 
+    /// Deterministic cache key identifying `colorSpace`, using a hashed ICC profile when `colorSpace.name` is `nil`
+    /// (such as calibrated built-in MacBook Pro Retina displays vs external monitors).
+    static func colorSpaceKey(for colorSpace: CGColorSpace) -> String {
+        if let name = colorSpace.name {
+            return name as String
+        }
+        if let icc = colorSpace.copyICCData() {
+            return "icc-" + WireCodec.md5Hex(icc as Data)
+        }
+        return "sRGB"
+    }
+
+    /// Tags an `IOSurface` with the display's native ColorSync name or raw ICC profile data so WindowServer
+    /// scans out directly with zero live color-conversion passes.
+    static func tagSurfaceColorSpace(_ surface: IOSurfaceRef, colorSpace: CGColorSpace) {
+        if let cfName = colorSpace.name {
+            IOSurfaceSetValue(surface, "IOSurfaceColorSpace" as CFString, cfName)
+        } else if let iccData = colorSpace.copyICCData() {
+            IOSurfaceSetValue(surface, "IOSurfaceColorSpace" as CFString, iccData)
+        } else {
+            IOSurfaceSetValue(surface, "IOSurfaceColorSpace" as CFString, CGColorSpace.displayP3)
+        }
+    }
+
     /// Acquires a reusable, 64-byte-aligned `32BGRA` `IOSurface` matching `(width, height, colorSpace)`
     /// using strict FIFO ordering + cool-down + `!IOSurfaceIsInUse` to guarantee zero tearing/ghosting.
     func acquire(tier: MacRenderTier, width: Int, height: Int, colorSpace: CGColorSpace) -> IOSurfaceRef? {
         guard width >= 8, height >= 8 else { return nil }
-        let csName = colorSpace.name.map { $0 as String } ?? "sRGB"
+        let csName = Self.colorSpaceKey(for: colorSpace)
         let key = SurfaceKey(width: width, height: height, colorSpaceName: csName)
         let now = CACurrentMediaTime()
 
@@ -150,9 +174,7 @@ final class MacIOSurfacePool {
         ]
 
         guard let surface = IOSurfaceCreate(props as CFDictionary) else { return nil }
-        if let cfName = colorSpace.name {
-            IOSurfaceSetValue(surface, "IOSurfaceColorSpace" as CFString, cfName)
-        }
+        Self.tagSurfaceColorSpace(surface, colorSpace: colorSpace)
 
         lock.lock()
         totalAllocations &+= 1

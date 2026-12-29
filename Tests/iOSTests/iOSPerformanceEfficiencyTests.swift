@@ -230,4 +230,18 @@ final class iOSPerformanceEfficiencyTests: XCTestCase {
         XCTAssertNil(mgr.activeTabID)
         XCTAssertNil(mgr.splitSecondaryTabID)
     }
+
+    func testNativeDisplayColorSpaceAndZeroDecodeSSDWarm() {
+        let cs = PageRasterCache.nativeDisplayColorSpace
+        XCTAssertEqual(cs.model, .rgb)
+        if let surf = PageRasterCache.shared.acquireSurface(width: 64, height: 64) {
+            let tagged = IOSurfaceCopyValue(surf, "IOSurfaceColorSpace" as CFString)
+            XCTAssertNotNil(tagged, "iOS IOSurface must be tagged with native display colorspace")
+            PageRasterCache.shared.recycleSurface(surf)
+        } else {
+            XCTFail("Expected iOS IOSurface allocation")
+        }
+        // Zero-decode warm on missing SSD key must safely no-op
+        PageRasterCache.shared.warmFromSSDIntoRAMIfPresent(key: "nonexistent-ssd-warm-key-\(UUID().uuidString)")
+    }
 }
