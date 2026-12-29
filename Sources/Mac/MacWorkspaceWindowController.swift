@@ -4107,7 +4107,7 @@ final class MacWorkspaceWindowController: NSWindowController,
         guard let session = activeReaderSession, let res = session.virtualResult, let srcURL = session.pdfURL, !res.slots.isEmpty else { return }
         commitActiveTextBox()
         if session.isDirty || session.hasUncompactedWAL {
-            saveSessionNow(session, flushDriveImmediately: false, forceFullCompaction: true, scheduleDriveSync: false)
+            saveSessionNow(session, flushDriveImmediately: false, scheduleDriveSync: false, forceFullCompaction: true)
         }
         let savePanel = NSSavePanel()
         savePanel.allowedContentTypes = [.pdf]
@@ -4470,7 +4470,7 @@ final class MacWorkspaceWindowController: NSWindowController,
             guard let self, let session else { return }
             self.compactWorkItem = nil
             guard self.tabs.contains(where: { $0 === session }), session.hasUncompactedWAL else { return }
-            self.saveSessionNow(session, flushDriveImmediately: false, forceFullCompaction: true, scheduleDriveSync: false)
+            self.saveSessionNow(session, flushDriveImmediately: false, scheduleDriveSync: false, forceFullCompaction: true)
         }
         compactWorkItem = item
         DispatchQueue.main.asyncAfter(deadline: .now() + 45.0, execute: item)
@@ -4623,7 +4623,7 @@ final class MacWorkspaceWindowController: NSWindowController,
             return
         }
         if session.isDirty || session.hasUncompactedWAL {
-            saveSessionNow(session, flushDriveImmediately: false, forceFullCompaction: true, scheduleDriveSync: false)
+            saveSessionNow(session, flushDriveImmediately: false, scheduleDriveSync: false, forceFullCompaction: true)
         }
         let snap = session.inkDoc
         let rel = session.relativePath
