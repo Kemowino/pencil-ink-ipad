@@ -261,4 +261,21 @@ final class MacPerformanceEfficiencyTests: XCTestCase {
         XCTAssertFalse(proxy.zeroCanvas(secCanvas, hasAnnotationsForPageKey: "1"))
         secCanvas.hibernate()
     }
+
+    @MainActor
+    func testMacStudioCraftChromeComponents() {
+        let ribbon = MacHobonichiRibbonBar(frame: NSRect(x: 0, y: 0, width: 960, height: 32))
+        ribbon.update(isOnIndex: true, isOnNotes: false, currentPageTitle: "Week 12", currentPageTag: "#study")
+        XCTAssertEqual(ribbon.frame.height, DesignTokens.AdaptiveMetrics.regular.ribbonBarHeight)
+
+        let options = MacToolOptionsBar(frame: NSRect(x: 0, y: 0, width: 960, height: 40))
+        options.update(for: .pen, hasActiveTextBox: false)
+        options.update(for: .studyTape, hasActiveTextBox: false)
+        options.update(for: .lasso, hasActiveTextBox: false)
+
+        let card = MacExcerptCardView(frame: NSRect(x: 0, y: 0, width: 290, height: 220))
+        XCTAssertEqual(card.layer?.cornerRadius, DesignTokens.radiusCard)
+        XCTAssertEqual(card.layer?.shadowOpacity ?? 0, 0)
+        XCTAssertEqual(ribbon.layer?.shadowOpacity ?? 0, 0)
+    }
 }

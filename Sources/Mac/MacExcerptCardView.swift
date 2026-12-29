@@ -32,9 +32,9 @@ final class MacExcerptCardView: NSView {
         translatesAutoresizingMaskIntoConstraints = false
         wantsLayer = true
         layer?.backgroundColor = DesignTokens.nsChromePrimary.cgColor
-        layer?.cornerRadius = 10
+        layer?.cornerRadius = DesignTokens.radiusCard
         layer?.borderWidth = 1.0
-        layer?.borderColor = DesignTokens.nsHairline.cgColor
+        layer?.borderColor = DesignTokens.nsElevatedBorder.cgColor
         isHidden = true
 
         headerBar.translatesAutoresizingMaskIntoConstraints = false
@@ -65,7 +65,7 @@ final class MacExcerptCardView: NSView {
         headerBar.addSubview(collapseButton)
 
         closeButton.translatesAutoresizingMaskIntoConstraints = false
-        closeButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Close")
+        closeButton.image = NSImage(systemSymbolName: DesignIcons.close, accessibilityDescription: "Close")
         closeButton.isBordered = false
         closeButton.contentTintColor = .secondaryLabelColor
         closeButton.target = self

@@ -25,7 +25,7 @@ struct CommandPaletteSheet: View {
         let items = results
         VStack(spacing: 0) {
             HStack(spacing: 10) {
-                Image(systemName: "magnifyingglass")
+                Image(systemName: DesignIcons.search)
                     .font(.system(size: 16, weight: .medium))
                     .foregroundColor(.secondary)
 
@@ -116,7 +116,7 @@ struct CommandPaletteSheet: View {
                                     }
                                     .padding(.horizontal, 16)
                                     .padding(.vertical, 10)
-                                    .background(isSelected ? DesignTokens.accent(colorScheme).opacity(0.14) : Color.clear)
+                                    .background(isSelected ? DesignTokens.accentSoft(colorScheme) : Color.clear)
                                     .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)

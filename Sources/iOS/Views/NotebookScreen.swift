@@ -84,11 +84,12 @@ struct NotebookScreen: View {
     private var hairlineColor: Color { DesignTokens.hairline(colorScheme) }
     private var floatingPillBg: Color { DesignTokens.elevatedPill(colorScheme).opacity(0.96) }
 
-    private let primaryBarHeight: CGFloat = 44
-    private var primaryIconFont: CGFloat { horizontalSizeClass == .compact ? 15.0 : 16.5 }
-    private var primaryIconFrame: CGFloat { horizontalSizeClass == .compact ? 30 : 36 }
-    private var docTitleFont: CGFloat { horizontalSizeClass == .compact ? 13.0 : 14.0 }
-    private var topToolBarHeight: CGFloat { settings.compactToolbar ? 42 : 48 }
+    private var isCompactWidth: Bool { horizontalSizeClass == .compact }
+    private let primaryBarHeight: CGFloat = DesignTokens.AdaptiveMetrics.regular.primaryBarHeight
+    private var primaryIconFont: CGFloat { isCompactWidth ? 15.0 : 16.0 }
+    private var primaryIconFrame: CGFloat { isCompactWidth ? 32 : 34 }
+    private var docTitleFont: CGFloat { isCompactWidth ? 13.0 : 14.0 }
+    private var topToolBarHeight: CGFloat { settings.compactToolbar ? 42 : 46 }
     private var sideRailWidth: CGFloat { settings.compactToolbar ? 48 : 54 }
     private let toolSlotFrame: CGFloat = 36
     private let toolIconCanvas: CGFloat = 22
@@ -415,7 +416,7 @@ struct NotebookScreen: View {
                     }
                 }
 
-                barIconButton(systemName: "square.grid.2x2") {
+                barIconButton(systemName: DesignIcons.pageOverview) {
                     controllerBox.vc?.commitActiveTextBox()
                     controllerBox.vc?.clearLassoSelection(commitFirst: true)
                     openOverviewInSearch = false
@@ -423,12 +424,14 @@ struct NotebookScreen: View {
                     showPageOverview = true
                 }
 
-                barIconButton(systemName: "magnifyingglass") {
-                    controllerBox.vc?.commitActiveTextBox()
-                    controllerBox.vc?.clearLassoSelection(commitFirst: true)
-                    openOverviewInSearch = true
-                    Haptics.light()
-                    showPageOverview = true
+                if !isCompactWidth {
+                    barIconButton(systemName: DesignIcons.search) {
+                        controllerBox.vc?.commitActiveTextBox()
+                        controllerBox.vc?.clearLassoSelection(commitFirst: true)
+                        openOverviewInSearch = true
+                        Haptics.light()
+                        showPageOverview = true
+                    }
                 }
 
                 BookmarkToolbarButton(
@@ -440,22 +443,24 @@ struct NotebookScreen: View {
                     Haptics.light()
                 }
 
-                Menu {
-                    Button {
-                        controllerBox.vc?.exportCurrentPagePNG()
+                if !isCompactWidth {
+                    Menu {
+                        Button {
+                            controllerBox.vc?.exportCurrentPagePNG()
+                        } label: {
+                            Label("Export This Page (Image)", systemImage: "photo")
+                        }
+                        Button {
+                            controllerBox.vc?.exportAnnotatedPDF()
+                        } label: {
+                            Label("Export All Pages (PDF)", systemImage: DesignIcons.documents)
+                        }
                     } label: {
-                        Label("Export This Page (Image)", systemImage: "photo")
+                        Image(systemName: "square.and.arrow.up")
+                            .font(.system(size: primaryIconFont, weight: .regular))
+                            .foregroundColor(.primary.opacity(0.84))
+                            .frame(width: primaryIconFrame, height: primaryIconFrame)
                     }
-                    Button {
-                        controllerBox.vc?.exportAnnotatedPDF()
-                    } label: {
-                        Label("Export All Pages (PDF)", systemImage: "doc.richtext")
-                    }
-                } label: {
-                    Image(systemName: "square.and.arrow.up")
-                        .font(.system(size: primaryIconFont, weight: .regular))
-                        .foregroundColor(.primary.opacity(0.84))
-                        .frame(width: primaryIconFrame, height: primaryIconFrame)
                 }
             }
 
@@ -511,29 +516,31 @@ struct NotebookScreen: View {
                     Haptics.light()
                 }
 
-                Menu {
-                    Section("Add Page After Current") {
-                        ForEach(PaperTemplate.allCases) { tpl in
-                            Button {
-                                controllerBox.vc?.insertBlankPage(after: toolState.currentPage - 1, template: tpl)
-                                Haptics.light()
-                            } label: {
-                                Label(tpl.title + " Page", systemImage: "doc.badge.plus")
+                if !isCompactWidth {
+                    Menu {
+                        Section("Add Page After Current") {
+                            ForEach(PaperTemplate.allCases) { tpl in
+                                Button {
+                                    controllerBox.vc?.insertBlankPage(after: toolState.currentPage - 1, template: tpl)
+                                    Haptics.light()
+                                } label: {
+                                    Label(tpl.title + " Page", systemImage: "doc.badge.plus")
+                                }
                             }
                         }
-                    }
-                    Divider()
-                    Button {
-                        controllerBox.vc?.duplicatePage(at: toolState.currentPage - 1)
-                        Haptics.light()
+                        Divider()
+                        Button {
+                            controllerBox.vc?.duplicatePage(at: toolState.currentPage - 1)
+                            Haptics.light()
+                        } label: {
+                            Label("Duplicate Current Page", systemImage: "doc.on.doc")
+                        }
                     } label: {
-                        Label("Duplicate Current Page", systemImage: "doc.on.doc")
+                        Image(systemName: "doc.badge.plus")
+                            .font(.system(size: primaryIconFont, weight: .regular))
+                            .foregroundColor(.primary.opacity(0.84))
+                            .frame(width: primaryIconFrame, height: primaryIconFrame)
                     }
-                } label: {
-                    Image(systemName: "doc.badge.plus")
-                        .font(.system(size: primaryIconFont, weight: .regular))
-                        .foregroundColor(.primary.opacity(0.84))
-                        .frame(width: primaryIconFrame, height: primaryIconFrame)
                 }
 
                 SyncStatusDotButton(syncManager: syncManager) {
@@ -622,7 +629,29 @@ struct NotebookScreen: View {
                         controllerBox.vc?.presentQuickLayersAlert()
                         Haptics.selection()
                     } label: {
-                        Label("Layers…", systemImage: "square.3.layers.3d")
+                        Label("Layers…", systemImage: DesignIcons.layers)
+                    }
+
+                    if isCompactWidth {
+                        Button {
+                            controllerBox.vc?.commitActiveTextBox()
+                            controllerBox.vc?.clearLassoSelection(commitFirst: true)
+                            openOverviewInSearch = true
+                            showPageOverview = true
+                        } label: {
+                            Label("Search Document", systemImage: DesignIcons.search)
+                        }
+                        Button {
+                            controllerBox.vc?.exportAnnotatedPDF()
+                        } label: {
+                            Label("Export All Pages (PDF)", systemImage: DesignIcons.documents)
+                        }
+                        Button {
+                            controllerBox.vc?.insertBlankPage(after: toolState.currentPage - 1, template: .lined)
+                            Haptics.light()
+                        } label: {
+                            Label("Add Ruled Page After", systemImage: "doc.badge.plus")
+                        }
                     }
 
                     Button {
@@ -2224,76 +2253,87 @@ private struct HobonichiRibbonBar: View {
     @ObservedObject var hud: NotebookHUDState
     let secondaryBarBg: Color
     let controllerBox: PDFNotebookRepresentable.ControllerBox
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        HStack(spacing: 7) {
-            ribbonChip("Index", active: hud.isOnHoboIndex, activeColor: Color(red: 0.78, green: 0.29, blue: 0.19)) {
-                controllerBox.vc?.jumpToHoboIndex()
-                Haptics.selection()
-            }
-            ribbonChip("This Week", active: false, activeColor: .accentColor) {
-                controllerBox.vc?.jumpToHoboCurrentWeek()
-                Haptics.selection()
-            }
-            ribbonChip(hud.isOnHoboNotes ? "⇄ Back" : "⇄ Notes", active: hud.isOnHoboNotes, activeColor: Color(red: 0.78, green: 0.62, blue: 0.18)) {
-                controllerBox.vc?.toggleHoboNotesRibbon()
-                Haptics.selection()
-            }
-            Button {
-                controllerBox.vc?.presentNamePageAlert()
-                Haptics.selection()
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "tag")
-                        .font(.system(size: 10, weight: .semibold))
-                    Text(hud.currentPageTitle.isEmpty ? (hud.currentPageTag.isEmpty ? "Name Page" : hud.currentPageTag) : hud.currentPageTitle)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 7) {
+                ribbonChip("Index", icon: DesignIcons.journals, active: hud.isOnHoboIndex, activeColor: Color(red: 0.78, green: 0.29, blue: 0.19)) {
+                    controllerBox.vc?.jumpToHoboIndex()
+                    Haptics.selection()
                 }
-                .font(.system(size: 11.5, weight: .semibold))
-                .foregroundColor((!hud.currentPageTitle.isEmpty || !hud.currentPageTag.isEmpty) ? .accentColor : .primary.opacity(0.84))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 4)
-                .frame(maxWidth: 165)
-                .background((!hud.currentPageTitle.isEmpty || !hud.currentPageTag.isEmpty) ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.07))
-                .clipShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            Menu {
-                Button { controllerBox.vc?.expandHoboWeeks(4) } label: {
-                    Label("Add +4 Weeks (1 Month)", systemImage: "calendar.badge.plus")
+                ribbonChip("This Week", icon: DesignIcons.recents, active: false, activeColor: DesignTokens.accent(colorScheme)) {
+                    controllerBox.vc?.jumpToHoboCurrentWeek()
+                    Haptics.selection()
                 }
-                Button { controllerBox.vc?.expandHoboWeeks(12) } label: {
-                    Label("Add +12 Weeks (3 Months)", systemImage: "calendar.badge.plus")
+                ribbonChip(hud.isOnHoboNotes ? "⇄ Back" : "⇄ Notes", icon: DesignIcons.swapPanes, active: hud.isOnHoboNotes, activeColor: DesignTokens.warmGold) {
+                    controllerBox.vc?.toggleHoboNotesRibbon()
+                    Haptics.selection()
                 }
-                Divider()
-                Button { controllerBox.vc?.addHoboBackNotesPage() } label: {
-                    Label("Add Back Notes Spread", systemImage: "note.text.badge.plus")
-                }
-            } label: {
-                Text("+ Expand")
+                Button {
+                    controllerBox.vc?.presentNamePageAlert()
+                    Haptics.selection()
+                } label: {
+                    let hasMeta = !hud.currentPageTitle.isEmpty || !hud.currentPageTag.isEmpty
+                    HStack(spacing: 4) {
+                        Image(systemName: "tag")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text(hud.currentPageTitle.isEmpty ? (hud.currentPageTag.isEmpty ? "Name Page" : hud.currentPageTag) : hud.currentPageTitle)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
                     .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundColor(Color(red: 0.78, green: 0.62, blue: 0.18))
+                    .foregroundColor(hasMeta ? DesignTokens.accent(colorScheme) : .primary.opacity(0.84))
                     .padding(.horizontal, 10)
                     .padding(.vertical, 4)
-                    .background(Color(red: 0.78, green: 0.62, blue: 0.18).opacity(0.14))
+                    .frame(maxWidth: 165)
+                    .background(hasMeta ? DesignTokens.accentSoft(colorScheme) : DesignTokens.controlFill(colorScheme))
                     .clipShape(Capsule())
+                    .overlay(Capsule().stroke(hasMeta ? Color.clear : DesignTokens.hairline(colorScheme), lineWidth: 0.6))
+                }
+                .buttonStyle(.plain)
+                Menu {
+                    Button { controllerBox.vc?.expandHoboWeeks(4) } label: {
+                        Label("Add +4 Weeks (1 Month)", systemImage: "calendar.badge.plus")
+                    }
+                    Button { controllerBox.vc?.expandHoboWeeks(12) } label: {
+                        Label("Add +12 Weeks (3 Months)", systemImage: "calendar.badge.plus")
+                    }
+                    Divider()
+                    Button { controllerBox.vc?.addHoboBackNotesPage() } label: {
+                        Label("Add Back Notes Spread", systemImage: "note.text.badge.plus")
+                    }
+                } label: {
+                    Text("+ Expand")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(DesignTokens.warmGold)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(DesignTokens.warmGold.opacity(0.14))
+                        .clipShape(Capsule())
+                }
             }
+            .padding(.horizontal, 12)
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 5)
         .background(secondaryBarBg)
     }
 
-    private func ribbonChip(_ title: String, active: Bool, activeColor: Color, action: @escaping () -> Void) -> some View {
+    private func ribbonChip(_ title: String, icon: String, active: Bool, activeColor: Color, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Text(title)
-                .font(.system(size: 11.5, weight: .semibold))
-                .foregroundColor(active ? .white : .primary.opacity(0.84))
-                .padding(.horizontal, 11)
-                .padding(.vertical, 4)
-                .background(active ? activeColor : Color.primary.opacity(0.07))
-                .clipShape(Capsule())
+            HStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.system(size: 10, weight: .semibold))
+                Text(title)
+            }
+            .font(.system(size: 11.5, weight: .semibold))
+            .foregroundColor(active ? .white : .primary.opacity(0.84))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background(active ? activeColor : DesignTokens.controlFill(colorScheme))
+            .clipShape(Capsule())
+            .overlay(Capsule().stroke(active ? Color.clear : DesignTokens.hairline(colorScheme), lineWidth: 0.6))
         }
         .buttonStyle(.plain)
     }

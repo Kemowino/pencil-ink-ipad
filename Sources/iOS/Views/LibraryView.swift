@@ -178,10 +178,15 @@ struct LibraryView: View {
 
     private var pageBackground: Color { DesignTokens.canvasBackdrop(colorScheme) }
 
+    private var isCompactLayout: Bool { horizontalSizeClass == .compact }
+
+    private var libraryMetrics: DesignTokens.AdaptiveMetrics {
+        isCompactLayout ? .compact : .regular
+    }
+
     private var gridColumns: [GridItem] {
-        let minW: CGFloat = (horizontalSizeClass == .compact) ? 140 : 158
-        let gap: CGFloat = (horizontalSizeClass == .compact) ? 18 : 26
-        return [GridItem(.adaptive(minimum: minW, maximum: 196), spacing: gap, alignment: .top)]
+        let m = libraryMetrics
+        return [GridItem(.adaptive(minimum: m.gridMinWidth, maximum: m.gridMaxWidth), spacing: m.gridSpacing, alignment: .top)]
     }
 
     var body: some View {
@@ -251,57 +256,71 @@ struct LibraryView: View {
                                     }
                                     .foregroundColor(.secondary)
                                     .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .background(Color.primary.opacity(0.05))
+                                    .padding(.vertical, 6)
+                                    .background(DesignTokens.controlFill(colorScheme))
                                     .clipShape(Capsule())
+                                    .overlay(
+                                        Capsule().stroke(DesignTokens.hairline(colorScheme), lineWidth: 0.75)
+                                    )
                                 }
 
                                 Button {
-                                    withAnimation(.easeOut(duration: 0.18)) {
+                                    withAnimation(.easeOut(duration: DesignTokens.motionQuick)) {
                                         displayMode = (displayMode == .grid) ? .list : .grid
                                     }
                                     Haptics.selection()
                                 } label: {
-                                    Image(systemName: displayMode == .grid ? "list.bullet" : "square.grid.2x2")
-                                        .font(.system(size: 15, weight: .medium))
+                                    Image(systemName: displayMode == .grid ? DesignIcons.listView : DesignIcons.gridView)
+                                        .font(.system(size: 14.5, weight: .medium))
                                         .foregroundColor(.secondary)
-                                        .frame(width: 30, height: 30)
-                                        .background(Color.primary.opacity(0.05))
+                                        .frame(width: libraryMetrics.minHitTarget, height: libraryMetrics.minHitTarget)
+                                        .background(DesignTokens.controlFill(colorScheme))
                                         .clipShape(Circle())
+                                        .overlay(
+                                            Circle().stroke(DesignTokens.hairline(colorScheme), lineWidth: 0.75)
+                                        )
                                 }
                                 .buttonStyle(.plain)
                             }
 
                             if activeSection == .documents && currentFolder.isEmpty && !isSearching {
-                                HStack(spacing: 7) {
-                                    ForEach(LibraryQuickFilter.allCases) { f in
-                                        let isSel = (quickFilter == f)
-                                        Button {
-                                            withAnimation(.easeOut(duration: DesignTokens.motionQuick)) {
-                                                quickFilter = f
-                                            }
-                                            Haptics.selection()
-                                        } label: {
-                                            HStack(spacing: 4) {
-                                                Image(systemName: f.icon)
-                                                    .font(.system(size: 10.5, weight: .semibold))
-                                                Text(f.rawValue)
-                                                    .font(.system(size: 12, weight: isSel ? .semibold : .medium))
-                                            }
-                                            .foregroundColor(isSel ? .white : .secondary)
-                                            .padding(.horizontal, 11)
-                                            .padding(.vertical, 5)
-                                            .background(
-                                                Capsule().fill(
-                                                    isSel
-                                                        ? DesignTokens.accent(colorScheme)
-                                                        : DesignTokens.controlFill(colorScheme)
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 7) {
+                                        ForEach(LibraryQuickFilter.allCases) { f in
+                                            let isSel = (quickFilter == f)
+                                            Button {
+                                                withAnimation(.easeOut(duration: DesignTokens.motionQuick)) {
+                                                    quickFilter = f
+                                                }
+                                                Haptics.selection()
+                                            } label: {
+                                                HStack(spacing: 4) {
+                                                    Image(systemName: f.icon)
+                                                        .font(.system(size: 10.5, weight: .semibold))
+                                                    Text(f.rawValue)
+                                                        .font(.system(size: libraryMetrics.pillLabelSize, weight: isSel ? .semibold : .medium))
+                                                }
+                                                .foregroundColor(isSel ? .white : .secondary)
+                                                .padding(.horizontal, 12)
+                                                .padding(.vertical, 6)
+                                                .background(
+                                                    Capsule().fill(
+                                                        isSel
+                                                            ? DesignTokens.accent(colorScheme)
+                                                            : DesignTokens.controlFill(colorScheme)
+                                                    )
                                                 )
-                                            )
+                                                .overlay(
+                                                    Capsule().stroke(
+                                                        isSel ? Color.clear : DesignTokens.hairline(colorScheme),
+                                                        lineWidth: 0.75
+                                                    )
+                                                )
+                                            }
+                                            .buttonStyle(.plain)
                                         }
-                                        .buttonStyle(.plain)
                                     }
-                                    Spacer()
+                                    .padding(.vertical, 1)
                                 }
                             }
 
@@ -338,7 +357,7 @@ struct LibraryView: View {
                                 }
                             }
                         }
-                        .padding(.horizontal, 24)
+                        .padding(.horizontal, libraryMetrics.horizontalPadding)
                         .padding(.top, 4)
                         .padding(.bottom, 10)
 
@@ -703,7 +722,7 @@ struct LibraryView: View {
                     )
                 }
             }
-            .padding(.horizontal, 24)
+            .padding(.horizontal, libraryMetrics.horizontalPadding)
             .padding(.top, 10)
             .padding(.bottom, 48)
         }
@@ -1062,29 +1081,29 @@ struct LibraryView: View {
                         .padding(.horizontal, 8)
                 }
                 .padding(.vertical, 22)
-                .padding(.horizontal, 24)
+                .padding(.horizontal, libraryMetrics.horizontalPadding)
                 .frame(maxWidth: 440)
                 .background(DesignTokens.cardSurface(colorScheme))
-                .clipShape(RoundedRectangle(cornerRadius: DesignTokens.radiusLarge, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: libraryMetrics.cardCornerRadius, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: DesignTokens.radiusLarge, style: .continuous)
-                        .stroke(DesignTokens.elevatedBorder(colorScheme), lineWidth: 0.9)
+                    RoundedRectangle(cornerRadius: libraryMetrics.cardCornerRadius, style: .continuous)
+                        .stroke(DesignTokens.elevatedBorder(colorScheme), lineWidth: 1.0)
                 )
 
                 if VaultManager.isRunningInLiveContainer {
                     VStack(alignment: .leading, spacing: 6) {
                         Label("LiveContainer Detected", systemImage: "shippingbox.fill")
                             .font(.caption.bold())
-                            .foregroundColor(.accentColor)
+                            .foregroundColor(DesignTokens.accent(colorScheme))
                         Text("• To pick an external Obsidian folder: long-press Pencil Ink in LiveContainer → Settings → enable \"Fix File Picker\" first.\n• Or tap Use LiveContainer App Folder below and paste your Device Key — all PDFs & annotations will sync automatically from Google Drive.")
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
                     .padding(12)
                     .frame(maxWidth: 420, alignment: .leading)
-                    .background(Color.accentColor.opacity(0.10))
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .padding(.horizontal, 24)
+                    .background(DesignTokens.accentSoft(colorScheme))
+                    .clipShape(RoundedRectangle(cornerRadius: libraryMetrics.cardCornerRadius, style: .continuous))
+                    .padding(.horizontal, libraryMetrics.horizontalPadding)
                 }
 
                 Button {
@@ -1093,7 +1112,7 @@ struct LibraryView: View {
                 } label: {
                     Text(vault.lastSavedVaultName.isEmpty ? "Choose Vault Folder" : "Reconnect \"\(vault.lastSavedVaultName)\"")
                         .font(.headline)
-                        .padding(.horizontal, 24)
+                        .padding(.horizontal, libraryMetrics.horizontalPadding)
                         .padding(.vertical, 10)
                 }
                 .buttonStyle(.borderedProminent)
@@ -1368,7 +1387,7 @@ private struct GoodnotesDocumentTile: View {
             VStack(spacing: 2) {
                 Menu {
                     Button { onOpen() } label: { Label("Open", systemImage: "book.open") }
-                    Button { onOpenInSplitView() } label: { Label("Open in Split View", systemImage: "rectangle.split.2x1") }
+                    Button { onOpenInSplitView() } label: { Label("Open in Split View", systemImage: DesignIcons.splitView) }
                     Button { onToggleFavorite() } label: {
                         Label(isFavorite ? "Remove Favorite" : "Add to Favorites", systemImage: isFavorite ? "star.slash" : "star")
                     }
@@ -1393,8 +1412,29 @@ private struct GoodnotesDocumentTile: View {
                 .buttonStyle(.plain)
 
                 Text(item.modifiedAt.formatted(date: .abbreviated, time: .omitted))
-                    .font(.system(size: 11.5))
+                    .font(.system(size: 11))
                     .foregroundColor(.secondary)
+                if item.hasInk || item.isHobonichi {
+                    HStack(spacing: 4) {
+                        if item.isHobonichi {
+                            Text("Journal")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundColor(DesignTokens.warmGold)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(Capsule().fill(DesignTokens.warmGold.opacity(0.14)))
+                        }
+                        if item.hasInk {
+                            Text("Annotated")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundColor(DesignTokens.accent(colorScheme))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(Capsule().fill(DesignTokens.accentSoft(colorScheme)))
+                        }
+                    }
+                    .padding(.top, 1)
+                }
             }
         }
         .onAppear {

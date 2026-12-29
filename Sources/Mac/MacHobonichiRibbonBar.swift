@@ -38,9 +38,9 @@ final class MacHobonichiRibbonBar: NSView {
         stack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(stack)
 
-        configureChip(indexBtn, title: "Index", symbol: "calendar", action: #selector(indexTapped))
-        configureChip(weekBtn, title: "This Week", symbol: "clock", action: #selector(weekTapped))
-        configureChip(notesBtn, title: "Notes", symbol: "arrow.left.arrow.right", action: #selector(notesTapped))
+        configureChip(indexBtn, title: "Index", symbol: DesignIcons.journals, action: #selector(indexTapped))
+        configureChip(weekBtn, title: "This Week", symbol: DesignIcons.recents, action: #selector(weekTapped))
+        configureChip(notesBtn, title: "Notes", symbol: DesignIcons.swapPanes, action: #selector(notesTapped))
         configureChip(nameBtn, title: "Name Page", symbol: "tag", action: #selector(nameTapped))
         nameBtn.lineBreakMode = .byTruncatingTail
         nameBtn.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -96,9 +96,11 @@ final class MacHobonichiRibbonBar: NSView {
         btn.bezelStyle = .rounded
         btn.isBordered = false
         btn.wantsLayer = true
-        btn.layer?.cornerRadius = 6
-        btn.layer?.backgroundColor = DesignTokens.nsSubtleFill.cgColor
-        btn.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        btn.layer?.cornerRadius = 11
+        btn.layer?.backgroundColor = DesignTokens.nsControlFill.cgColor
+        btn.layer?.borderWidth = 0.6
+        btn.layer?.borderColor = DesignTokens.nsHairline.cgColor
+        btn.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
         btn.contentTintColor = .labelColor
         btn.target = self
         btn.action = action
@@ -111,25 +113,36 @@ final class MacHobonichiRibbonBar: NSView {
         layer?.backgroundColor = DesignTokens.nsChromePrimary.cgColor
         bottomLine.layer?.backgroundColor = DesignTokens.nsHairline.cgColor
         for btn in [indexBtn, weekBtn, notesBtn, nameBtn, expandBtn] {
-            btn.layer?.backgroundColor = DesignTokens.nsSubtleFill.cgColor
+            btn.layer?.backgroundColor = DesignTokens.nsControlFill.cgColor
+            btn.layer?.borderColor = DesignTokens.nsHairline.cgColor
         }
     }
 
     func update(isOnIndex: Bool, isOnNotes: Bool, currentPageTitle: String, currentPageTag: String) {
-        indexBtn.contentTintColor = isOnIndex ? DesignTokens.nsAccent : .labelColor
+        indexBtn.contentTintColor = isOnIndex ? .white : .labelColor
+        indexBtn.layer?.backgroundColor = isOnIndex ? DesignTokens.nsAccent.cgColor : DesignTokens.nsControlFill.cgColor
+        indexBtn.layer?.borderColor = isOnIndex ? NSColor.clear.cgColor : DesignTokens.nsHairline.cgColor
         notesBtn.title = isOnNotes ? "Back" : "Notes"
+        notesBtn.contentTintColor = isOnNotes ? DesignTokens.nsWarmGold : .labelColor
+        notesBtn.layer?.backgroundColor = isOnNotes ? DesignTokens.nsWarmGold.withAlphaComponent(0.14).cgColor : DesignTokens.nsControlFill.cgColor
         let trimmedTitle = currentPageTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedTag = currentPageTag.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedTitle.isEmpty {
             let display = trimmedTag.isEmpty ? trimmedTitle : "\(trimmedTitle) · \(trimmedTag)"
             nameBtn.title = " \(display) "
             nameBtn.contentTintColor = DesignTokens.nsAccent
+            nameBtn.layer?.backgroundColor = DesignTokens.nsAccentSoft.cgColor
+            nameBtn.layer?.borderColor = NSColor.clear.cgColor
         } else if !trimmedTag.isEmpty {
             nameBtn.title = " \(trimmedTag) "
             nameBtn.contentTintColor = DesignTokens.nsAccent
+            nameBtn.layer?.backgroundColor = DesignTokens.nsAccentSoft.cgColor
+            nameBtn.layer?.borderColor = NSColor.clear.cgColor
         } else {
             nameBtn.title = " Name Page "
             nameBtn.contentTintColor = .secondaryLabelColor
+            nameBtn.layer?.backgroundColor = DesignTokens.nsControlFill.cgColor
+            nameBtn.layer?.borderColor = DesignTokens.nsHairline.cgColor
         }
     }
 

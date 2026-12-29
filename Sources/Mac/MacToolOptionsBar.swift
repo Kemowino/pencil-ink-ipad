@@ -518,7 +518,7 @@ final class MacToolOptionsBar: NSView {
             rightStudyStack.addArrangedSubview(b)
         }
         rightStudyStack.addArrangedSubview(makeVDivider())
-        layersBtn.image = NSImage(systemSymbolName: "square.3.layers.3d", accessibilityDescription: "Layers")
+        layersBtn.image = NSImage(systemSymbolName: DesignIcons.layers, accessibilityDescription: "Layers")
         layersBtn.title = "Layers"
         layersBtn.imagePosition = .imageLeading
         layersBtn.bezelStyle = .rounded

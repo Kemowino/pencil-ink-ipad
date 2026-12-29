@@ -965,4 +965,29 @@ final class SharedPerformanceEfficiencyTests: XCTestCase {
         XCTAssertTrue(acts.contains(where: { $0.target == .swapSplitPanes }))
         XCTAssertTrue(acts.contains(where: { $0.target == .closeSplitView }))
     }
+
+    func testStudioCraftV6AdaptiveMetricsAndIcons() {
+        let widths: [CGFloat] = [320, 375, 430, 820, 1180, 1440]
+        for w in widths {
+            let m = DesignTokens.AdaptiveMetrics.forWidth(w)
+            XCTAssertGreaterThanOrEqual(m.gridColumnCount, 2, "Width \(w) should show at least 2 grid columns")
+            XCTAssertGreaterThan(m.cardWidth, 80.0, "Width \(w) cardWidth must stay positive")
+            let totalGridW = CGFloat(m.gridColumnCount) * m.cardWidth
+                + CGFloat(max(0, m.gridColumnCount - 1)) * m.gridSpacing
+                + m.horizontalPadding * 2
+            XCTAssertLessThanOrEqual(totalGridW, w + 0.5, "Grid width at \(w) must not overflow outer padding")
+            XCTAssertGreaterThanOrEqual(m.minHitTarget, 32.0, "Hit target must stay >= 32pt at width \(w)")
+            XCTAssertEqual(m.isCompact, w < 600)
+        }
+        XCTAssertEqual(DesignTokens.AdaptiveMetrics.forWidth(375).horizontalPadding, 14)
+        XCTAssertEqual(DesignTokens.AdaptiveMetrics.forWidth(1180).horizontalPadding, 24)
+        XCTAssertEqual(DesignTokens.AdaptiveMetrics.forWidth(375).minHitTarget, 36)
+        XCTAssertEqual(DesignTokens.AdaptiveMetrics.forWidth(1440).minHitTarget, 32)
+        XCTAssertEqual(DesignTokens.radiusCard, 12)
+        XCTAssertEqual(DesignTokens.radiusPill, 999)
+        XCTAssertFalse(DesignIcons.allSymbols.isEmpty)
+        for sym in DesignIcons.allSymbols {
+            XCTAssertFalse(sym.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+    }
 }
