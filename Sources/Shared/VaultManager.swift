@@ -491,8 +491,11 @@ final class VaultManager: ObservableObject {
 
                     let vals = try? itemURL.resourceValues(forKeys: [.isDirectoryKey, .contentModificationDateKey])
                     if vals?.isDirectory == true {
-                        // Skip `.ink.d` internal folders and iOS Share Sheet's ephemeral `Inbox` folder
-                        if itemURL.lastPathComponent.hasSuffix(".ink.d") || relPath == "Inbox" || itemURL.lastPathComponent == ".PencilInk-Trash" {
+                        // Skip `.ink.d` / `.ink.assets` internal folders and iOS Share Sheet's ephemeral `Inbox` folder
+                        if itemURL.lastPathComponent.hasSuffix(".ink.d")
+                            || itemURL.lastPathComponent.hasSuffix(".ink.assets")
+                            || relPath == "Inbox"
+                            || itemURL.lastPathComponent == ".PencilInk-Trash" {
                             enumerator.skipDescendants()
                             continue
                         }
@@ -849,11 +852,23 @@ final class VaultManager: ObservableObject {
         let oldSidecar = InkDocument.sidecarURL(for: sourceURL)
         let newSidecar = InkDocument.sidecarURL(for: dest)
         let newRel = relativePath(for: dest)
-        if FileManager.default.fileExists(atPath: oldSidecar.path) {
-            try? FileManager.default.moveItem(at: oldSidecar, to: newSidecar)
+        let oldWAL = InkWALStore.walURL(for: sourceURL)
+        let newWAL = InkWALStore.walURL(for: dest)
+        if FileManager.default.fileExists(atPath: oldWAL.path) {
+            try? FileManager.default.moveItem(at: oldWAL, to: newWAL)
+        }
+        if FileManager.default.fileExists(atPath: oldSidecar.path) || FileManager.default.fileExists(atPath: newWAL.path) {
+            if FileManager.default.fileExists(atPath: oldSidecar.path) {
+                try? FileManager.default.moveItem(at: oldSidecar, to: newSidecar)
+            }
             var doc = InkDocument.load(for: dest)
             doc.name = newRel
             try? doc.save(for: dest)
+        }
+        let oldAssets = InkAssetStore.assetsDirURL(for: sourceURL)
+        let newAssets = InkAssetStore.assetsDirURL(for: dest)
+        if FileManager.default.fileExists(atPath: oldAssets.path) {
+            try? FileManager.default.moveItem(at: oldAssets, to: newAssets)
         }
 
         // Preserve remembered reading page across the rename
@@ -908,11 +923,23 @@ final class VaultManager: ObservableObject {
         let oldSidecar = InkDocument.sidecarURL(for: item.url)
         let newSidecar = InkDocument.sidecarURL(for: dest)
         let newRel = relativePath(for: dest)
-        if fm.fileExists(atPath: oldSidecar.path) {
-            try? fm.moveItem(at: oldSidecar, to: newSidecar)
+        let oldWAL = InkWALStore.walURL(for: item.url)
+        let newWAL = InkWALStore.walURL(for: dest)
+        if fm.fileExists(atPath: oldWAL.path) {
+            try? fm.moveItem(at: oldWAL, to: newWAL)
+        }
+        if fm.fileExists(atPath: oldSidecar.path) || fm.fileExists(atPath: newWAL.path) {
+            if fm.fileExists(atPath: oldSidecar.path) {
+                try? fm.moveItem(at: oldSidecar, to: newSidecar)
+            }
             var doc = InkDocument.load(for: dest)
             doc.name = newRel
             try? doc.save(for: dest)
+        }
+        let oldAssets = InkAssetStore.assetsDirURL(for: item.url)
+        let newAssets = InkAssetStore.assetsDirURL(for: dest)
+        if fm.fileExists(atPath: oldAssets.path) {
+            try? fm.moveItem(at: oldAssets, to: newAssets)
         }
 
         let oldRel = item.relativePath
@@ -930,10 +957,16 @@ final class VaultManager: ObservableObject {
         let dest = uniqueFileURL(in: parent, baseName: "\(item.name) (copy)", ext: "pdf")
         try FileManager.default.copyItem(at: item.url, to: dest)
         let oldSidecar = InkDocument.sidecarURL(for: item.url)
-        if FileManager.default.fileExists(atPath: oldSidecar.path) {
+        let oldWAL = InkWALStore.walURL(for: item.url)
+        if FileManager.default.fileExists(atPath: oldSidecar.path) || FileManager.default.fileExists(atPath: oldWAL.path) {
             var doc = InkDocument.load(for: item.url)
             doc.name = relativePath(for: dest)
             try? doc.save(for: dest)
+        }
+        let oldAssets = InkAssetStore.assetsDirURL(for: item.url)
+        let newAssets = InkAssetStore.assetsDirURL(for: dest)
+        if FileManager.default.fileExists(atPath: oldAssets.path) {
+            try? FileManager.default.copyItem(at: oldAssets, to: newAssets)
         }
         let newRel = relativePath(for: dest)
         if let col = coverColors[item.relativePath] { coverColors[newRel] = col }
@@ -948,6 +981,14 @@ final class VaultManager: ObservableObject {
         let sidecar = InkDocument.sidecarURL(for: item.url)
         if FileManager.default.fileExists(atPath: sidecar.path) {
             try? FileManager.default.removeItem(at: sidecar)
+        }
+        let wal = InkWALStore.walURL(for: item.url)
+        if FileManager.default.fileExists(atPath: wal.path) {
+            try? FileManager.default.removeItem(at: wal)
+        }
+        let assets = InkAssetStore.assetsDirURL(for: item.url)
+        if FileManager.default.fileExists(atPath: assets.path) {
+            try? FileManager.default.removeItem(at: assets)
         }
         coverColors.removeValue(forKey: item.relativePath)
         journalPaths.remove(item.relativePath)
@@ -991,6 +1032,16 @@ final class VaultManager: ObservableObject {
             let newSidecar = InkDocument.sidecarURL(for: dst)
             if FileManager.default.fileExists(atPath: oldSidecar.path) {
                 try? FileManager.default.moveItem(at: oldSidecar, to: newSidecar)
+            }
+            let oldWAL = InkWALStore.walURL(for: src)
+            let newWAL = InkWALStore.walURL(for: dst)
+            if FileManager.default.fileExists(atPath: oldWAL.path) {
+                try? FileManager.default.moveItem(at: oldWAL, to: newWAL)
+            }
+            let oldAssets = InkAssetStore.assetsDirURL(for: src)
+            let newAssets = InkAssetStore.assetsDirURL(for: dst)
+            if FileManager.default.fileExists(atPath: oldAssets.path) {
+                try? FileManager.default.moveItem(at: oldAssets, to: newAssets)
             }
             if let col = coverColors.removeValue(forKey: cleanOld) { coverColors[cleanNew] = col }
             if journalPaths.remove(cleanOld) != nil { journalPaths.insert(cleanNew) }
@@ -1040,6 +1091,16 @@ final class VaultManager: ObservableObject {
         let sidecar = InkDocument.sidecarURL(for: fileURL)
         if FileManager.default.fileExists(atPath: sidecar.path) {
             try? FileManager.default.removeItem(at: sidecar)
+            removedAny = true
+        }
+        let wal = InkWALStore.walURL(for: fileURL)
+        if FileManager.default.fileExists(atPath: wal.path) {
+            try? FileManager.default.removeItem(at: wal)
+            removedAny = true
+        }
+        let assets = InkAssetStore.assetsDirURL(for: fileURL)
+        if FileManager.default.fileExists(atPath: assets.path) {
+            try? FileManager.default.removeItem(at: assets)
             removedAny = true
         }
         if removedAny {

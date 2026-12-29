@@ -1,24 +1,46 @@
-name: Build & Test Pencil Ink v5.2.2 (iPadOS IPA + Native Intel macOS App)
+name: Build & Test Pencil Ink Native (iPadOS/iOS IPA + Intel macOS)
 
 on:
   push:
     branches: [ main, master ]
   pull_request:
-    branches: [ main, master ]
+    branches: [ main, master, release/v6.0.0 ]
   workflow_dispatch:
 
 permissions:
   contents: write
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/master' }}
+
 jobs:
   build-release:
-    runs-on: macos-latest
+    runs-on: macos-26-intel
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Install XcodeGen
-        run: brew install xcodegen
+        run: |
+          TMP_XG=$(mktemp -d)
+          if curl -fsSL "https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip" -o "$TMP_XG/xcodegen.zip" \
+            && unzip -q "$TMP_XG/xcodegen.zip" -d "$TMP_XG" \
+            && [ -f "$TMP_XG/xcodegen/bin/xcodegen" ] \
+            && [ -d "$TMP_XG/xcodegen/share/xcodegen" ]; then
+            sudo mkdir -p /usr/local/bin /usr/local/share
+            sudo cp "$TMP_XG/xcodegen/bin/xcodegen" /usr/local/bin/xcodegen
+            sudo chmod +x /usr/local/bin/xcodegen
+            sudo rm -rf /usr/local/share/xcodegen
+            sudo cp -R "$TMP_XG/xcodegen/share/xcodegen" /usr/local/share/xcodegen
+            /usr/local/bin/xcodegen --version
+          else
+            echo "Prebuilt XcodeGen download failed; falling back to Homebrew."
+            brew install xcodegen
+            xcodegen --version
+          fi
+          rm -rf "$TMP_XG"
 
       - name: Generate Xcode project
         run: |
@@ -79,6 +101,77 @@ jobs:
             CODE_SIGN_IDENTITY="-" \
             test
 
+      - name: Run Automated iPadOS/iOS Tests on iPad Simulator (PencilInkNativeTests)
+        run: |
+          SIM_ID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, re, sys
+          data = json.load(sys.stdin)
+          candidates = []
+          for runtime, devs in data.get("devices", {}).items():
+              if "iOS" not in runtime:
+                  continue
+              ver = tuple(int(x) for x in re.findall(r"\d+", runtime))
+              for d in devs:
+                  if d.get("isAvailable") and d.get("name", "").startswith("iPad"):
+                      candidates.append((ver, d.get("name", ""), d["udid"], runtime))
+          if not candidates:
+              sys.exit(1)
+          candidates.sort(reverse=True)
+          ver, name, udid, runtime = candidates[0]
+          print(f"Selected simulator: {name} ({runtime}) [{udid}]", file=sys.stderr)
+          print(udid)
+          ')
+          echo "Using iPad Simulator ID: $SIM_ID"
+          xcodebuild \
+            -project PencilInkNative.xcodeproj \
+            -scheme PencilInkNative \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=$SIM_ID" \
+            -derivedDataPath build-ios-test \
+            -parallel-testing-enabled NO \
+            ONLY_ACTIVE_ARCH=YES \
+            CODE_SIGNING_ALLOWED=YES \
+            CODE_SIGNING_REQUIRED=NO \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            CODE_SIGN_IDENTITY="-" \
+            test
+
+      - name: Run Automated iPhone Tests on iPhone Simulator (PencilInkNativeTests)
+        run: |
+          xcrun simctl shutdown all || true
+          PHONE_ID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, re, sys
+          data = json.load(sys.stdin)
+          candidates = []
+          for runtime, devs in data.get("devices", {}).items():
+              if "iOS" not in runtime:
+                  continue
+              ver = tuple(int(x) for x in re.findall(r"\d+", runtime))
+              for d in devs:
+                  if d.get("isAvailable") and d.get("name", "").startswith("iPhone"):
+                      candidates.append((ver, d.get("name", ""), d["udid"], runtime))
+          if not candidates:
+              sys.exit(1)
+          candidates.sort(reverse=True)
+          ver, name, udid, runtime = candidates[0]
+          print(f"Selected simulator: {name} ({runtime}) [{udid}]", file=sys.stderr)
+          print(udid)
+          ')
+          echo "Using iPhone Simulator ID: $PHONE_ID"
+          xcodebuild \
+            -project PencilInkNative.xcodeproj \
+            -scheme PencilInkNative \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=$PHONE_ID" \
+            -derivedDataPath build-ios-test \
+            -parallel-testing-enabled NO \
+            ONLY_ACTIVE_ARCH=YES \
+            CODE_SIGNING_ALLOWED=YES \
+            CODE_SIGNING_REQUIRED=NO \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            CODE_SIGN_IDENTITY="-" \
+            test-without-building
+
       - name: Ad-hoc Sign & Package Native Intel macOS .app
         run: |
           APP_PATH="build-mac/Build/Products/Release/PencilInkNative.app"
@@ -88,6 +181,20 @@ jobs:
           ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" PencilInkNative-macOS.zip
           ls -lh PencilInkNative-macOS.zip
 
+      - name: Package Clean Source Snapshot Archive
+        run: |
+          VER=$(grep -m1 'CFBundleShortVersionString:' project.yml | sed -E 's/.*"([^"]+)".*/\1/')
+          SRC_ZIP="PencilInkNative-v${VER:-5.2.3}-source.zip"
+          rm -f "$SRC_ZIP"
+          PATHS=(Sources Tests project.yml GEMINI.md .github/workflows)
+          if git cat-file -e HEAD:README.md 2>/dev/null; then
+            PATHS+=(README.md)
+          fi
+          git archive --format=zip --output="$SRC_ZIP" HEAD -- "${PATHS[@]}"
+          echo "SOURCE_ZIP=$SRC_ZIP" >> "$GITHUB_ENV"
+          ls -lh "$SRC_ZIP"
+          unzip -l "$SRC_ZIP" | tail -n 5
+
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -95,20 +202,21 @@ jobs:
           path: |
             PencilInkNative.ipa
             PencilInkNative-macOS.zip
+            ${{ env.SOURCE_ZIP }}
           retention-days: 30
 
-      - name: Publish iOS/iPadOS IPA & Native Intel macOS App to GitHub Releases
+      - name: Publish iOS/iPadOS IPA, Intel macOS App & Source Snapshot to GitHub Releases
         if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           VER=$(grep -m1 'CFBundleShortVersionString:' project.yml | sed -E 's/.*"([^"]+)".*/\1/')
-          TAG="v${VER:-5.2.2}"
+          TAG="v${VER:-5.2.3}"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" PencilInkNative.ipa PencilInkNative-macOS.zip --clobber
+            gh release upload "$TAG" PencilInkNative.ipa PencilInkNative-macOS.zip "$SOURCE_ZIP" --clobber
           else
-            gh release create "$TAG" PencilInkNative.ipa PencilInkNative-macOS.zip \
+            gh release create "$TAG" PencilInkNative.ipa PencilInkNative-macOS.zip "$SOURCE_ZIP" \
               --title "Pencil Ink Native $TAG" \
-              --notes "Pencil Ink Native $TAG — Persisted Drive Vault Index & Targeted Delta Sync (sub-second launch sync), Auto-Hiding Toolbars in Scroll/Hand Mode (iPadOS & macOS), Zero-Stutter O(1) Chunked Ink Engine & Corner-Preserving One-Euro Smoothing, Sub-Frame 60Hz HID Coalescing & Background E-Core Prefetch, Full 5-Tool macOS Toolbar (Read/Pen/Highlight/Eraser/Text + Undo/Redo), Natural Trackpad/Touch Navigation Gestures, and Unified iPad-Style macOS Home Screen." \
+              --notes "Pencil Ink Native $TAG — Whole-app Line-Snapped Typing, Cmd+K Command Palette, single-key shortcuts, Spacebar+Drag panning & keyboard-drivable Library; Journaling & Hobonichi Overhaul (named pages & #tags, instant title/tag/note search, clickable Index & mini-calendars, activity dots, clickable - [ ] checklists, Mac Hobonichi Ribbon, Quick Daily Capture); Active-Study Superpowers & Mac Parity (Study Tape, Annotation Layers, Pasted & Cropped Images, Page-to-Page Deep Links + Jump-Back, Peek & Pin Excerpt Cards, Extended Right Margin +40%, Annotated-Only Filter, Quick Presets, Pinned Reference Pages, Mac Lasso/Smart Shapes/Page Overview, and Lazy In-App Split View); Unified Studio Craft v6 UX/UI across iPhone, iPad, and macOS (pure native opaque surfaces, 0 blurs/shadows); Standby-Level Efficiency Engine (zero-wakeup standby reading sync, ICC/Display P3 zero-copy scanout, crash-safe .ink.wal delta saving, Mac zero-RAM tab hibernation, detachable RunLoop observer, per-stroke CGPath caching, and zero-decode 1-page SSD warmth)." \
               --latest
           fi

@@ -3,7 +3,8 @@ import SwiftUI
 private enum OverviewTab: Int, CaseIterable {
     case thumbnails = 0
     case bookmarks = 1
-    case outlines = 2
+    case annotated = 2
+    case outlines = 3
 }
 
 struct PageOverviewSheet: View {
@@ -20,6 +21,7 @@ struct PageOverviewSheet: View {
     @State private var pendingThumbItems: [String: OverviewThumbToken] = [:]
     @State private var outlineEntries: [PDFOutlineEntry] = []
     @State private var searchQuery: String = ""
+    @State private var noteHits: [NoteSearchHit] = []
     @State private var searchHits: [PDFSearchHit] = []
     @State private var isSearchingText: Bool = false
     @State private var searchDebounceWork: DispatchWorkItem? = nil
@@ -30,10 +32,15 @@ struct PageOverviewSheet: View {
     }
 
     private var displayedSlots: [PageSlot] {
-        if activeTab == .bookmarks {
+        switch activeTab {
+        case .bookmarks:
             return slots.filter { toolState.bookmarkedKeys.contains($0.key) }
+        case .annotated:
+            let keys = controllerBox.vc?.annotatedPageKeys() ?? []
+            return slots.filter { keys.contains($0.key) }
+        case .thumbnails, .outlines:
+            return slots
         }
-        return slots
     }
 
     private var trimmedSearch: String {
@@ -54,8 +61,9 @@ struct PageOverviewSheet: View {
             VStack(spacing: 0) {
                 // Goodnotes 3-Tab Header: Thumbnails | Bookmarks | Outlines
                 Picker("View", selection: $activeTab) {
-                    Text("Thumbnails").tag(OverviewTab.thumbnails)
+                    Text("All").tag(OverviewTab.thumbnails)
                     Text("Bookmarks (\(toolState.bookmarkedKeys.count))").tag(OverviewTab.bookmarks)
+                    Text("Annotated").tag(OverviewTab.annotated)
                     Text("Outlines").tag(OverviewTab.outlines)
                 }
                 .pickerStyle(.segmented)
@@ -91,9 +99,11 @@ struct PageOverviewSheet: View {
                         Image(systemName: "bookmark")
                             .font(.system(size: 40, weight: .light))
                             .foregroundColor(.secondary)
-                        Text("No Bookmarked Pages")
+                        Text(activeTab == .annotated ? "No Annotated Pages" : "No Bookmarked Pages")
                             .font(.headline)
-                        Text("Tap the ribbon on the corner of any page thumbnail to bookmark it.")
+                        Text(activeTab == .annotated
+                             ? "Draw, type notes, bookmark, pin, or place Study Tape to collect study pages here."
+                             : "Tap the ribbon on the corner of any page thumbnail to bookmark it.")
                             .font(.subheadline)
                             .foregroundColor(.secondary)
                             .multilineTextAlignment(.center)
@@ -126,7 +136,7 @@ struct PageOverviewSheet: View {
             .searchable(
                 text: $searchQuery,
                 placement: .navigationBarDrawer(displayMode: .always),
-                prompt: "Search PDF text or enter page #"
+                prompt: "Search titles, #tags, notes, PDF or page #"
             )
             .onChange(of: searchQuery) { newQuery in
                 runSearch(for: newQuery)
@@ -274,10 +284,31 @@ struct PageOverviewSheet: View {
                     Label("Duplicate", systemImage: "doc.on.doc")
                 }
                 Button {
+                    controllerBox.vc?.presentNamePageAlert(forSlotIndex: slot.index)
+                    Haptics.light()
+                } label: {
+                    Label("Name / Tag Page", systemImage: "tag")
+                }
+                Button {
                     controllerBox.vc?.toggleBookmark(for: slot.key)
                     Haptics.light()
                 } label: {
                     Label(isMarked ? "Remove Bookmark" : "Add Bookmark", systemImage: isMarked ? "bookmark.slash" : "bookmark")
+                }
+                Button {
+                    controllerBox.vc?.togglePin(forSlotIndex: slot.index)
+                    Haptics.light()
+                } label: {
+                    let pinned = controllerBox.vc?.isPinned(forKey: slot.key) == true
+                    Label(pinned ? "Unpin Reference Page" : "Pin Reference Page", systemImage: pinned ? "pin.slash" : "pin")
+                }
+                Button {
+                    controllerBox.vc?.toggleExtendedMargin(forSlotIndex: slot.index)
+                    thumbnails.removeValue(forKey: slot.key)
+                    Haptics.light()
+                } label: {
+                    let ext = controllerBox.vc?.hasExtendedMargin(forKey: slot.key) == true
+                    Label(ext ? "Reset Right Margin" : "Extend Right Margin (+40%)", systemImage: "sidebar.right")
                 }
                 Divider()
                 Button(role: .destructive) {
@@ -288,13 +319,24 @@ struct PageOverviewSheet: View {
                 }
                 .disabled(slots.count <= 1)
             } label: {
-                HStack(spacing: 3) {
-                    Text("\(slot.index + 1)")
-                        .font(.system(size: 13, weight: isCurrent ? .bold : .medium, design: .rounded))
-                        .foregroundColor(isCurrent ? .accentColor : .primary)
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundColor(.secondary)
+                let meta: (title: String, tag: String) = controllerBox.vc?.pageTitleAndTag(for: slot) ?? (title: "", tag: "")
+                VStack(spacing: 2) {
+                    HStack(spacing: 3) {
+                        Text("\(slot.index + 1)")
+                            .font(.system(size: 13, weight: isCurrent ? .bold : .medium, design: .rounded))
+                            .foregroundColor(isCurrent ? .accentColor : .primary)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundColor(.secondary)
+                    }
+                    if !meta.title.isEmpty || !meta.tag.isEmpty {
+                        Text(meta.title.isEmpty ? meta.tag : meta.title)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundColor(meta.title.isEmpty ? .secondary : .accentColor)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .frame(maxWidth: 148)
+                    }
                 }
             }
             .buttonStyle(.plain)
@@ -322,6 +364,44 @@ struct PageOverviewSheet: View {
                         Label("Jump to Page \(pageNum)", systemImage: "arrow.right.circle.fill")
                             .fontWeight(.semibold)
                             .foregroundColor(.accentColor)
+                    }
+                }
+            }
+
+            if !noteHits.isEmpty {
+                Section("Titles, #Tags & Notes (\(noteHits.count))") {
+                    ForEach(noteHits) { hit in
+                        Button {
+                            controllerBox.vc?.jumpToPage(hit.pageNumber, animated: true)
+                            dismiss()
+                        } label: {
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text(hit.badge)
+                                        .font(.system(size: 9.5, weight: .bold))
+                                        .foregroundColor(.accentColor)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1.5)
+                                        .background(Color.accentColor.opacity(0.14))
+                                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                                    Text(hit.title)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundColor(.primary)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Text("p. \(hit.pageNumber)")
+                                        .font(.caption.monospacedDigit().weight(.semibold))
+                                        .foregroundColor(.secondary)
+                                }
+                                if !hit.snippet.isEmpty {
+                                    Text(hit.snippet)
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                        .lineLimit(2)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
                     }
                 }
             }
@@ -428,6 +508,13 @@ struct PageOverviewSheet: View {
         searchDebounceWork?.cancel()
         searchDebounceWork = nil
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else {
+            noteHits = []
+            searchHits = []
+            isSearchingText = false
+            return
+        }
+        noteHits = controllerBox.vc?.searchNotesAndTags(q) ?? []
         guard q.count >= 2 else {
             searchHits = []
             isSearchingText = false

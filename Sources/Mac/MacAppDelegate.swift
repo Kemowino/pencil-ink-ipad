@@ -195,6 +195,16 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidatio
         workspaceController?.performDocumentRedo()
     }
 
+    @objc private func menuPaste() {
+        if let fr = NSApp.keyWindow?.firstResponder, (fr is NSTextView || fr is NSTextField) {
+            NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: nil)
+            return
+        }
+        if workspaceController?.pasteFromClipboardAction() != true {
+            NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: nil)
+        }
+    }
+
     @objc private func menuExportAnnotatedPDF() {
         workspaceController?.exportAnnotatedPDFAction()
     }
@@ -214,11 +224,15 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidatio
             return workspaceController?.canRedoDocument ?? false
         case #selector(menuHighlightSelection):
             return workspaceController?.hasTextSelection ?? false
+        case #selector(menuNewRuledNotebook), #selector(menuNewFolder):
+            return !hasReader
         case #selector(menuExportAnnotatedPDF), #selector(menuToggleSidebar),
-             #selector(menuModeRead), #selector(menuModePen), #selector(menuModeHighlight), #selector(menuModeEraser), #selector(menuModeTextBox),
-             #selector(menuToggleBookmark), #selector(menuZoomIn), #selector(menuZoomOut),
-             #selector(menuZoomFit), #selector(menuToggleTwoUp):
+             #selector(menuModeRead), #selector(menuModePen), #selector(menuModeHighlight), #selector(menuModeEraser), #selector(menuModeTextBox), #selector(menuModeLasso),
+             #selector(menuToggleBookmark), #selector(menuNamePage), #selector(menuPageOverview), #selector(menuZoomIn), #selector(menuZoomOut),
+             #selector(menuZoomFit), #selector(menuToggleTwoUp), #selector(menuToggleSplitView):
             return hasReader
+        case #selector(menuSwapSplitPanes):
+            return workspaceController?.isSplitViewOpenForTesting ?? false
         case #selector(menuToggleHighQualityImages):
             menuItem.state = MacPreferences.shared.highQualityImages ? .on : .off
             return true
@@ -247,6 +261,9 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidatio
     }
 
     @objc private func menuToggleSidebar() { workspaceController?.toggleSidebarAction() }
+    @objc private func menuCommandPalette() { workspaceController?.showCommandPaletteAction() }
+    @objc private func menuNewRuledNotebook() { workspaceController?.createNewRuledNotebookFromMenu() }
+    @objc private func menuNewFolder() { workspaceController?.createNewFolderFromMenu() }
     @objc private func menuFind() { workspaceController?.focusSearchAction() }
     @objc private func menuHighlightSelection() { workspaceController?.highlightSelectionAction() }
     @objc private func menuModeRead() { workspaceController?.setToolMode(.read) }
@@ -254,13 +271,23 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidatio
     @objc private func menuModeHighlight() { workspaceController?.setToolMode(.highlighter) }
     @objc private func menuModeEraser() { workspaceController?.setToolMode(.eraser) }
     @objc private func menuModeTextBox() { workspaceController?.setToolMode(.textBox) }
-    @objc private func menuLibraryBack() { workspaceController?.navigateLibraryBack() }
+    @objc private func menuModeLasso() { workspaceController?.setToolMode(.lasso) }
+    @objc private func menuPageOverview() { workspaceController?.presentPageOverviewSheet() }
+    @objc private func menuLibraryBack() {
+        if workspaceController?.jumpBackIfPossible() == true { return }
+        workspaceController?.navigateLibraryBack()
+    }
     @objc private func menuLibraryForward() { workspaceController?.navigateLibraryForward() }
     @objc private func menuToggleBookmark() { workspaceController?.toggleBookmarkAction() }
+    @objc private func menuNamePage() { workspaceController?.nameCurrentPageAction() }
+    @objc private func menuJumpToday() { workspaceController?.jumpToTodayJournalAction() }
+    @objc private func menuQuickCapture() { workspaceController?.quickCaptureAction() }
     @objc private func menuZoomIn() { workspaceController?.zoomInAction() }
     @objc private func menuZoomOut() { workspaceController?.zoomOutAction() }
     @objc private func menuZoomFit() { workspaceController?.zoomToFitAction() }
     @objc private func menuToggleTwoUp() { workspaceController?.toggleTwoUpAction() }
+    @objc private func menuToggleSplitView() { workspaceController?.toggleSplitViewAction() }
+    @objc private func menuSwapSplitPanes() { workspaceController?.swapSplitPanesAction() }
     @objc private func menuToggleHighQualityImages() { MacPreferences.shared.highQualityImages.toggle() }
     @objc private func menuToggleAutoHideChrome() { MacPreferences.shared.autoHideChromeInReadMode.toggle() }
     @objc private func menuPaperOriginal() { MacPreferences.shared.paperMode = .original }
@@ -295,12 +322,17 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidatio
         // File Menu
         let fileItem = NSMenuItem()
         let fileMenu = NSMenu(title: "File")
+        fileMenu.addItem(withTitle: "New Ruled Notebook…", action: #selector(menuNewRuledNotebook), keyEquivalent: "n")
+        let newFolderItem = NSMenuItem(title: "New Folder…", action: #selector(menuNewFolder), keyEquivalent: "N")
+        newFolderItem.keyEquivalentModifierMask = [.command, .shift]
+        fileMenu.addItem(newFolderItem)
+        fileMenu.addItem(.separator())
         fileMenu.addItem(withTitle: "New Tab (Search Library)", action: #selector(newTabLibraryAction), keyEquivalent: "t")
         fileMenu.addItem(withTitle: "Library Tab", action: #selector(showLibraryTabAction), keyEquivalent: "l")
         fileMenu.addItem(withTitle: "Choose Vault Folder…", action: #selector(chooseVaultAction), keyEquivalent: "O")
         fileMenu.addItem(withTitle: "Open PDF…", action: #selector(openPDFPanelAction), keyEquivalent: "o")
         let expItem = NSMenuItem(title: "Export Annotated PDF…", action: #selector(menuExportAnnotatedPDF), keyEquivalent: "E")
-        expItem.keyEquivalentModifierMask = [.command, .shift]
+        expItem.keyEquivalentModifierMask = [.command, .option, .shift]
         fileMenu.addItem(expItem)
         fileMenu.addItem(.separator())
         fileMenu.addItem(withTitle: "Close Tab / Window", action: #selector(closeTabOrWindowAction), keyEquivalent: "w")
@@ -317,9 +349,10 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidatio
         editMenu.addItem(.separator())
         editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
         editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
-        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Paste", action: #selector(menuPaste), keyEquivalent: "v")
         editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "Command Palette…", action: #selector(menuCommandPalette), keyEquivalent: "k")
         editMenu.addItem(withTitle: "Find…", action: #selector(menuFind), keyEquivalent: "f")
         editItem.submenu = editMenu
         mainMenu.addItem(editItem)
@@ -342,11 +375,27 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidatio
         let tItem = NSMenuItem(title: "Text Box Mode", action: #selector(menuModeTextBox), keyEquivalent: "t")
         tItem.keyEquivalentModifierMask = [.command, .option]
         toolsMenu.addItem(tItem)
+        let lItem = NSMenuItem(title: "Lasso Tool", action: #selector(menuModeLasso), keyEquivalent: "l")
+        lItem.keyEquivalentModifierMask = [.command, .option]
+        toolsMenu.addItem(lItem)
+        toolsMenu.addItem(.separator())
+        let ovItem = NSMenuItem(title: "Page Overview & Management…", action: #selector(menuPageOverview), keyEquivalent: "G")
+        ovItem.keyEquivalentModifierMask = [.command, .shift]
+        toolsMenu.addItem(ovItem)
         toolsMenu.addItem(.separator())
         let hlSel = NSMenuItem(title: "Highlight Selected Text", action: #selector(menuHighlightSelection), keyEquivalent: "H")
         hlSel.keyEquivalentModifierMask = [.command, .shift]
         toolsMenu.addItem(hlSel)
         toolsMenu.addItem(withTitle: "Toggle Page Bookmark", action: #selector(menuToggleBookmark), keyEquivalent: "d")
+        let namePageItem = NSMenuItem(title: "Name / Tag Page…", action: #selector(menuNamePage), keyEquivalent: "E")
+        namePageItem.keyEquivalentModifierMask = [.command, .shift]
+        toolsMenu.addItem(namePageItem)
+        let todayItem = NSMenuItem(title: "Jump to Today / This Week", action: #selector(menuJumpToday), keyEquivalent: "T")
+        todayItem.keyEquivalentModifierMask = [.command, .shift]
+        toolsMenu.addItem(todayItem)
+        let capItem = NSMenuItem(title: "Quick Daily Capture…", action: #selector(menuQuickCapture), keyEquivalent: "J")
+        capItem.keyEquivalentModifierMask = [.command, .shift]
+        toolsMenu.addItem(capItem)
         toolsMenu.addItem(.separator())
         let diagItem = NSMenuItem(title: "Performance & Battery Self-Test…", action: #selector(showDiagnosticsWindow), keyEquivalent: "b")
         diagItem.keyEquivalentModifierMask = [.command, .option]
@@ -367,6 +416,12 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidatio
         let twoUpItem = NSMenuItem(title: "Toggle Two-Page Spread", action: #selector(menuToggleTwoUp), keyEquivalent: "2")
         twoUpItem.keyEquivalentModifierMask = [.command, .shift]
         viewMenu.addItem(twoUpItem)
+        let splitItem = NSMenuItem(title: "Toggle Split View", action: #selector(menuToggleSplitView), keyEquivalent: "\\")
+        splitItem.keyEquivalentModifierMask = [.command]
+        viewMenu.addItem(splitItem)
+        let swapSplitItem = NSMenuItem(title: "Swap Split Panes", action: #selector(menuSwapSplitPanes), keyEquivalent: "\\")
+        swapSplitItem.keyEquivalentModifierMask = [.command, .option]
+        viewMenu.addItem(swapSplitItem)
         viewMenu.addItem(.separator())
         let pOrig = NSMenuItem(title: "Original Paper", action: #selector(menuPaperOriginal), keyEquivalent: "1")
         pOrig.keyEquivalentModifierMask = [.command, .option]

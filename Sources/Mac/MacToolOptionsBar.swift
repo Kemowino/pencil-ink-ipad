@@ -121,12 +121,28 @@ final class MacToolOptionsBar: NSView {
     var onDuplicateTextBox: (() -> Void)?
     var onDeleteTextBox: (() -> Void)?
     var onCommitTextBox: (() -> Void)?
+    var onApplyPreset: ((QuickToolPreset) -> Void)?
+    var onSavePreset: ((Int) -> Void)?
+    var onOpenLayers: (() -> Void)?
+    var onRevealAllTape: (() -> Void)?
+    var onCoverAllTape: (() -> Void)?
+    var onLassoRecolor: ((String) -> Void)?
+    var onLassoCopy: (() -> Void)?
+    var onLassoPaste: (() -> Void)?
+    var onLassoDelete: (() -> Void)?
+    var onLassoClear: (() -> Void)?
 
     private let bottomDivider = NSBox()
     private let penStack = NSStackView()
     private let hlStack = NSStackView()
     private let eraserStack = NSStackView()
     private let textStack = NSStackView()
+    private let tapeStack = NSStackView()
+    private let lassoStack = NSStackView()
+    private let rightStudyStack = NSStackView()
+    private var presetButtons: [NSButton] = []
+    private let layersBtn = NSButton()
+    private var tapeSwatchButtons: [MacColorSwatchButton] = []
 
     // Pen controls
     private var penSwatchButtons: [MacColorSwatchButton] = []
@@ -412,22 +428,133 @@ final class MacToolOptionsBar: NSView {
             bottomDivider.leadingAnchor.constraint(equalTo: leadingAnchor),
             bottomDivider.trailingAnchor.constraint(equalTo: trailingAnchor),
             bottomDivider.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
 
+        // Study Tape Controls
+        tapeStack.orientation = .horizontal
+        tapeStack.spacing = 8
+        tapeStack.alignment = .centerY
+        tapeStack.translatesAutoresizingMaskIntoConstraints = false
+        tapeStack.isHidden = true
+        let tapeLbl = NSTextField(labelWithString: "Study Tape:")
+        tapeLbl.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        tapeLbl.textColor = .secondaryLabelColor
+        tapeStack.addArrangedSubview(tapeLbl)
+        let tapeHexes = MacPreferences.shared.tapeColors
+        for (i, hex) in tapeHexes.enumerated() {
+            let sw = MacColorSwatchButton(hex: hex, target: self, action: #selector(tapeSwatchClicked(_:)))
+            sw.tag = i
+            tapeSwatchButtons.append(sw)
+            tapeStack.addArrangedSubview(sw)
+        }
+        tapeStack.addArrangedSubview(makeVDivider())
+        let revAllBtn = NSButton(title: "Reveal All", target: self, action: #selector(revealAllTapeClicked))
+        revAllBtn.bezelStyle = .rounded
+        revAllBtn.controlSize = .small
+        let covAllBtn = NSButton(title: "Cover All", target: self, action: #selector(coverAllTapeClicked))
+        covAllBtn.bezelStyle = .rounded
+        covAllBtn.controlSize = .small
+        tapeStack.addArrangedSubview(revAllBtn)
+        tapeStack.addArrangedSubview(covAllBtn)
+        addSubview(tapeStack)
+
+        // Lasso Selection Controls
+        lassoStack.orientation = .horizontal
+        lassoStack.spacing = 6
+        lassoStack.alignment = .centerY
+        lassoStack.translatesAutoresizingMaskIntoConstraints = false
+        lassoStack.isHidden = true
+        let lassoLbl = NSTextField(labelWithString: "Lasso:")
+        lassoLbl.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        lassoLbl.textColor = .secondaryLabelColor
+        lassoStack.addArrangedSubview(lassoLbl)
+        for hex in ["#1c1c1e", "#c93838", "#1d5fa7", "#2e7d32"] {
+            let sw = MacColorSwatchButton(hex: hex, target: self, action: #selector(lassoRecolorClicked(_:)))
+            lassoStack.addArrangedSubview(sw)
+        }
+        lassoStack.addArrangedSubview(makeVDivider())
+        let lCopy = NSButton(title: "Copy", target: self, action: #selector(lassoCopyClicked))
+        lCopy.bezelStyle = .rounded; lCopy.controlSize = .small
+        let lPaste = NSButton(title: "Paste", target: self, action: #selector(lassoPasteClicked))
+        lPaste.bezelStyle = .rounded; lPaste.controlSize = .small
+        let lDel = NSButton(title: "Delete", target: self, action: #selector(lassoDeleteClicked))
+        lDel.bezelStyle = .rounded; lDel.controlSize = .small; lDel.contentTintColor = .systemRed
+        let lClr = NSButton(title: "Clear", target: self, action: #selector(lassoClearClicked))
+        lClr.bezelStyle = .rounded; lClr.controlSize = .small
+        lassoStack.addArrangedSubview(lCopy)
+        lassoStack.addArrangedSubview(lPaste)
+        lassoStack.addArrangedSubview(lDel)
+        lassoStack.addArrangedSubview(lClr)
+        addSubview(lassoStack)
+
+        // Right-aligned Quick Presets (1..4, right-click saves current tool) + Layers Button
+        rightStudyStack.orientation = .horizontal
+        rightStudyStack.spacing = 5
+        rightStudyStack.alignment = .centerY
+        rightStudyStack.translatesAutoresizingMaskIntoConstraints = false
+        for i in 0..<4 {
+            let b = NSButton(title: "\(i + 1)", target: self, action: #selector(presetBtnClicked(_:)))
+            b.tag = i
+            b.bezelStyle = .rounded
+            b.isBordered = false
+            b.wantsLayer = true
+            b.layer?.cornerRadius = 5
+            b.layer?.borderWidth = 1.0
+            b.layer?.borderColor = DesignTokens.nsHairline.cgColor
+            b.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .bold)
+            b.toolTip = "Click to apply preset · Right-click to save current tool"
+            let menu = NSMenu()
+            let saveItem = NSMenuItem(title: "Save Current Tool to Slot \(i + 1)", action: #selector(savePresetMenuClicked(_:)), keyEquivalent: "")
+            saveItem.tag = i
+            saveItem.target = self
+            menu.addItem(saveItem)
+            b.menu = menu
+            b.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                b.widthAnchor.constraint(equalToConstant: 24),
+                b.heightAnchor.constraint(equalToConstant: 20)
+            ])
+            presetButtons.append(b)
+            rightStudyStack.addArrangedSubview(b)
+        }
+        rightStudyStack.addArrangedSubview(makeVDivider())
+        layersBtn.image = NSImage(systemSymbolName: DesignIcons.layers, accessibilityDescription: "Layers")
+        layersBtn.title = "Layers"
+        layersBtn.imagePosition = .imageLeading
+        layersBtn.bezelStyle = .rounded
+        layersBtn.controlSize = .small
+        layersBtn.target = self
+        layersBtn.action = #selector(layersClicked)
+        rightStudyStack.addArrangedSubview(layersBtn)
+        addSubview(rightStudyStack)
+
+        NSLayoutConstraint.activate([
             penStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
-            penStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
+            penStack.trailingAnchor.constraint(lessThanOrEqualTo: rightStudyStack.leadingAnchor, constant: -10),
             penStack.centerYAnchor.constraint(equalTo: centerYAnchor),
 
             eraserStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
-            eraserStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
+            eraserStack.trailingAnchor.constraint(lessThanOrEqualTo: rightStudyStack.leadingAnchor, constant: -10),
             eraserStack.centerYAnchor.constraint(equalTo: centerYAnchor),
 
             hlStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
-            hlStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
+            hlStack.trailingAnchor.constraint(lessThanOrEqualTo: rightStudyStack.leadingAnchor, constant: -10),
             hlStack.centerYAnchor.constraint(equalTo: centerYAnchor),
 
             textStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
-            textStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
+            textStack.trailingAnchor.constraint(equalTo: rightStudyStack.leadingAnchor, constant: -10),
             textStack.centerYAnchor.constraint(equalTo: centerYAnchor),
+
+            tapeStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+            tapeStack.trailingAnchor.constraint(lessThanOrEqualTo: rightStudyStack.leadingAnchor, constant: -10),
+            tapeStack.centerYAnchor.constraint(equalTo: centerYAnchor),
+
+            lassoStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+            lassoStack.trailingAnchor.constraint(lessThanOrEqualTo: rightStudyStack.leadingAnchor, constant: -10),
+            lassoStack.centerYAnchor.constraint(equalTo: centerYAnchor),
+
+            rightStudyStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+            rightStudyStack.centerYAnchor.constraint(equalTo: centerYAnchor)
         ])
 
         setActiveTextBoxControlsVisible(false)
@@ -438,6 +565,8 @@ final class MacToolOptionsBar: NSView {
         penStack.isHidden = showText || (mode != .pen)
         hlStack.isHidden = showText || (mode != .highlighter)
         eraserStack.isHidden = showText || (mode != .eraser)
+        tapeStack.isHidden = showText || (mode != .studyTape)
+        lassoStack.isHidden = showText || (mode != .lasso)
         textStack.isHidden = !showText
         setActiveTextBoxControlsVisible(hasActiveTextBox)
         syncFromPreferences()
@@ -487,7 +616,44 @@ final class MacToolOptionsBar: NSView {
         boldBtn.state = p.textBold ? .on : .off
         let bgIdx = bgPresets.firstIndex(where: { $0.hex.caseInsensitiveCompare(p.textBgHex) == .orderedSame }) ?? 0
         bgPopup.selectItem(at: bgIdx)
+
+        for (i, btn) in tapeSwatchButtons.enumerated() {
+            btn.isSwatchSelected = (i == p.tapeColorIndex)
+        }
+        for (i, btn) in presetButtons.enumerated() where i < p.quickPresets.count {
+            let pr = p.quickPresets[i]
+            let col = NSColor.cached(hex: pr.colorHex)
+            btn.layer?.backgroundColor = col.withAlphaComponent(0.22).cgColor
+            btn.layer?.borderColor = col.withAlphaComponent(0.75).cgColor
+            btn.contentTintColor = col
+            btn.toolTip = "\(pr.name) — Click to apply · Right-click to save current tool"
+        }
     }
+
+    @objc private func tapeSwatchClicked(_ sender: MacColorSwatchButton) {
+        MacPreferences.shared.tapeColorIndex = sender.tag
+        syncFromPreferences()
+    }
+
+    @objc private func revealAllTapeClicked() { onRevealAllTape?() }
+    @objc private func coverAllTapeClicked() { onCoverAllTape?() }
+
+    @objc private func presetBtnClicked(_ sender: NSButton) {
+        let presets = MacPreferences.shared.quickPresets
+        guard sender.tag >= 0, sender.tag < presets.count else { return }
+        onApplyPreset?(presets[sender.tag])
+    }
+
+    @objc private func savePresetMenuClicked(_ sender: NSMenuItem) {
+        onSavePreset?(sender.tag)
+    }
+
+    @objc private func layersClicked() { onOpenLayers?() }
+    @objc private func lassoRecolorClicked(_ sender: MacColorSwatchButton) { onLassoRecolor?(sender.hexColor) }
+    @objc private func lassoCopyClicked() { onLassoCopy?() }
+    @objc private func lassoPasteClicked() { onLassoPaste?() }
+    @objc private func lassoDeleteClicked() { onLassoDelete?() }
+    @objc private func lassoClearClicked() { onLassoClear?() }
 
     @objc private func penSwatchClicked(_ sender: MacColorSwatchButton) {
         MacPreferences.shared.penColorIndex = sender.tag

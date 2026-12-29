@@ -419,7 +419,7 @@ final class MacProgressivePDFRenderer {
             height: entry.pixelH,
             colorSpace: colorSpace
         ) else { return nil }
-        let csName = colorSpace.name.map { $0 as String } ?? "sRGB"
+        let csName = MacIOSurfacePool.colorSpaceKey(for: colorSpace)
 
         let dstBPR = IOSurfaceGetBytesPerRow(surface)
         guard dstBPR == entry.bytesPerRow,
@@ -558,6 +558,49 @@ final class MacProgressivePDFRenderer {
             data.copyBytes(to: dst, from: offset..<(offset + 4))
         }
         return UInt32(littleEndian: val)
+    }
+
+    /// Zero-decode predictive 1-page warmth: loads ONLY an already-persisted `.plz4` entry for Page N+1
+    /// from Tier-2 SSD into Tier-1 RAM LZ4 cache (`0%` PDF decode CPU).
+    func warmNextPageFromSSDIfAvailable(
+        slot: PageSlot,
+        isHobonichi: Bool,
+        pixelW: Int,
+        pixelH: Int,
+        highQuality: Bool,
+        paperMode: MacPaperMode = .original
+    ) {
+        guard !isHobonichi, PowerGovernor.shared.budget.allowOffscreenPrefetch else { return }
+        let key = CacheKey(slotKey: slot.key, tier: .retina, pixelW: pixelW, pixelH: pixelH, highQuality: highQuality, paperMode: paperMode)
+        lock.lock()
+        let alreadyWarm = (retinaCache[key] != nil) || (lz4Cache[key] != nil) || inFlight.contains(key)
+        let reqGen = generation
+        let fp = docFingerprint
+        lock.unlock()
+        guard !alreadyWarm, !fp.isEmpty else { return }
+
+        let fname = key.diskFilename(docFingerprint: fp)
+        diskQueue.async { [weak self] in
+            guard let self else { return }
+            self.diskIndexLock.lock()
+            let confirmedOnSSD = self.diskIndexLoaded && self.knownDiskFiles.contains(fname)
+            self.diskIndexLock.unlock()
+            guard confirmedOnSSD else { return }
+            guard let diskEntry = self.readEntryFromDisk(filename: fname, tier: .retina, expectedW: pixelW, expectedH: pixelH) else {
+                return
+            }
+            self.lock.lock()
+            if self.generation == reqGen && self.lz4Cache[key] == nil {
+                self.lz4Cache[key] = diskEntry
+                if let idx = self.lz4LRU.firstIndex(of: key) { self.lz4LRU.remove(at: idx) }
+                self.lz4LRU.append(key)
+                while self.lz4LRU.count > self.maxLZ4Entries {
+                    let ev = self.lz4LRU.removeFirst()
+                    self.lz4Cache.removeValue(forKey: ev)
+                }
+            }
+            self.lock.unlock()
+        }
     }
 
     // MARK: - Single-Serial `.background` Render Pipeline
@@ -746,7 +789,7 @@ final class MacProgressivePDFRenderer {
             return nil
         }
 
-        let csName = colorSpace.name.map { $0 as String } ?? "sRGB"
+        let csName = MacIOSurfacePool.colorSpaceKey(for: colorSpace)
         guard IOSurfaceLock(surface, [], nil) == KERN_SUCCESS else {
             MacIOSurfacePool.shared.recycle(surface, tier: tier, colorSpaceName: csName)
             return nil
@@ -806,12 +849,25 @@ final class MacProgressivePDFRenderer {
                 sharedCGDoc = Self.openCGPDFDocument(url: url, mappedData: curMapped)
             }
             if let cgPage = sharedCGDoc?.page(at: pdfN) {
-                Self.drawPDFPageEdgeToEdge(cgPage, in: ctx, pixelW: pixelW, pixelH: pixelH)
+                if slot.hasExtendedMargin {
+                    let origPixelW = max(1, Int((slot.originalWidth * sx).rounded()))
+                    Self.drawPDFPageEdgeToEdge(cgPage, in: ctx, pixelW: origPixelW, pixelH: pixelH)
+                    ctx.saveGState()
+                    ctx.translateBy(x: 0, y: CGFloat(pixelH))
+                    ctx.scaleBy(x: sx, y: -sy)
+                    StudyToolsEngine.drawExtendedMargin(slot: slot, in: ctx)
+                    ctx.restoreGState()
+                } else {
+                    Self.drawPDFPageEdgeToEdge(cgPage, in: ctx, pixelW: pixelW, pixelH: pixelH)
+                }
             }
         } else {
             ctx.translateBy(x: 0, y: CGFloat(pixelH))
             ctx.scaleBy(x: sx, y: -sy)
-            slot.template.draw(in: ctx, size: slot.size)
+            slot.template.draw(in: ctx, size: CGSize(width: slot.originalWidth, height: slot.size.height))
+            if slot.hasExtendedMargin {
+                StudyToolsEngine.drawExtendedMargin(slot: slot, in: ctx)
+            }
         }
 
         if !isHoboSpread && paperMode == .sepia {
@@ -881,7 +937,7 @@ final class MacProgressivePDFRenderer {
                 guard let surface = MacIOSurfacePool.shared.acquire(tier: .retina, width: pw, height: ph, colorSpace: colorSpace) else {
                     return nil
                 }
-                let csName = colorSpace.name.map { $0 as String } ?? "sRGB"
+                let csName = MacIOSurfacePool.colorSpaceKey(for: colorSpace)
                 guard IOSurfaceLock(surface, [], nil) == KERN_SUCCESS else {
                     MacIOSurfacePool.shared.recycle(surface, tier: .retina, colorSpaceName: csName)
                     return nil
@@ -931,20 +987,31 @@ final class MacProgressivePDFRenderer {
                         self.sharedCGDoc = Self.openCGPDFDocument(url: url, mappedData: curMapped)
                     }
                     if let cgPage = self.sharedCGDoc?.page(at: pdfN) {
-                        let fullW = slot.size.width * sx
+                        let pdfFullW = (slot.hasExtendedMargin ? slot.originalWidth : slot.size.width) * sx
                         let fullH = slot.size.height * sy
                         let offsetX = -cropRectInPagePts.minX * sx
                         let offsetY = -(slot.size.height - cropRectInPagePts.maxY) * sy
                         ctx.saveGState()
                         ctx.translateBy(x: offsetX, y: offsetY)
-                        Self.drawPDFPageEdgeToEdge(cgPage, in: ctx, pixelW: max(1, Int(fullW.rounded())), pixelH: max(1, Int(fullH.rounded())))
+                        Self.drawPDFPageEdgeToEdge(cgPage, in: ctx, pixelW: max(1, Int(pdfFullW.rounded())), pixelH: max(1, Int(fullH.rounded())))
                         ctx.restoreGState()
+                        if slot.hasExtendedMargin {
+                            ctx.saveGState()
+                            ctx.translateBy(x: 0, y: CGFloat(ph))
+                            ctx.scaleBy(x: sx, y: -sy)
+                            ctx.translateBy(x: -cropRectInPagePts.minX, y: -cropRectInPagePts.minY)
+                            StudyToolsEngine.drawExtendedMargin(slot: slot, in: ctx)
+                            ctx.restoreGState()
+                        }
                     }
                 } else {
                     ctx.translateBy(x: 0, y: CGFloat(ph))
                     ctx.scaleBy(x: sx, y: -sy)
                     ctx.translateBy(x: -cropRectInPagePts.minX, y: -cropRectInPagePts.minY)
-                    slot.template.draw(in: ctx, size: slot.size)
+                    slot.template.draw(in: ctx, size: CGSize(width: slot.originalWidth, height: slot.size.height))
+                    if slot.hasExtendedMargin {
+                        StudyToolsEngine.drawExtendedMargin(slot: slot, in: ctx)
+                    }
                 }
 
                 if !isHoboSpread && paperMode == .sepia {

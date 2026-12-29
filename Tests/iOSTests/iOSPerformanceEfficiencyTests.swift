@@ -61,7 +61,12 @@ final class iOSPerformanceEfficiencyTests: XCTestCase {
         }
         PageRasterCache.shared.store(surface: surf, zoomScale: 1.0, key: key)
         PageRasterCache.shared.recycleSurface(surf)
-        Thread.sleep(forTimeInterval: 0.25) // let async background disk write flush
+        PageRasterCache.shared.waitForPendingDiskWritesForTesting()
+        XCTAssertGreaterThan(
+            PageRasterCache.shared.diskCacheBytesSync(),
+            0,
+            "Expected PageRasterCache Tier-2 SSD cache directory to contain written .plz4 file"
+        )
 
         let metrics: [XCTMetric] = [XCTClockMetric(), XCTCPUMetric(), XCTMemoryMetric()]
         let opts = XCTMeasureOptions()
@@ -76,6 +81,7 @@ final class iOSPerformanceEfficiencyTests: XCTestCase {
 
         // Verify Tier-2 SSD zero-copy slice hit after RAM eviction
         PageRasterCache.shared.removeAllRAM()
+        PageRasterCache.shared.waitForPendingDiskWritesForTesting()
         let diskHit = PageRasterCache.shared.lookupAndInflate(key: key)
         XCTAssertNotNil(diskHit, "Expected Tier-2 SSD LZ4 cache hit")
         if let s = diskHit?.surface { PageRasterCache.shared.recycleSurface(s) }
@@ -159,5 +165,126 @@ final class iOSPerformanceEfficiencyTests: XCTestCase {
         let m = IOSDiagnosticsCollector.computeInterval(from: s1, to: s2, frameDurationsMs: [8.3, 8.4, 8.3, 8.5])
         XCTAssertGreaterThan(m.fps, 60.0)
         XCTAssertEqual(m.hitches, 0)
+    }
+
+    @MainActor
+    func testTabManagerSplitViewLifecycle() {
+        let mgr = TabManager()
+        let tmp = FileManager.default.temporaryDirectory
+        let urlA = tmp.appendingPathComponent("split-test-a-\(UUID().uuidString).pdf")
+        let urlB = tmp.appendingPathComponent("split-test-b-\(UUID().uuidString).pdf")
+        let urlC = tmp.appendingPathComponent("split-test-c-\(UUID().uuidString).pdf")
+
+        mgr.openDocument(url: urlA, relativePath: "A.pdf", title: "A")
+        let idA = mgr.activeTabID!
+        XCTAssertFalse(mgr.isSplitViewOpen)
+
+        // Never allow splitSecondaryTabID == activeTabID
+        mgr.openInSplitView(tabID: idA)
+        XCTAssertNil(mgr.splitSecondaryTabID)
+
+        // Open B in Split View alongside A
+        mgr.openDocumentInSplitView(url: urlB, relativePath: "B.pdf", title: "B")
+        let idB = mgr.splitSecondaryTabID!
+        XCTAssertNotEqual(idA, idB)
+        XCTAssertTrue(mgr.isSplitViewOpen)
+
+        // Ratio clamp + reset
+        mgr.setSplitRatio(0.90)
+        XCTAssertEqual(mgr.splitRatio, 0.72, accuracy: 0.001)
+        mgr.resetSplitRatio()
+        XCTAssertEqual(mgr.splitRatio, 0.50, accuracy: 0.001)
+
+        // Swap panes
+        mgr.swapSplitPanes()
+        XCTAssertEqual(mgr.activeTabID, idB)
+        XCTAssertEqual(mgr.splitSecondaryTabID, idA)
+
+        // Going to Library keeps both tabs intact while hiding activeTabID
+        mgr.showLibrary()
+        XCTAssertNil(mgr.activeTabID)
+        XCTAssertEqual(mgr.tabs.count, 2)
+
+        // Returning to primary restores split cleanly
+        mgr.selectTab(idB)
+        XCTAssertTrue(mgr.isSplitViewOpen)
+
+        // Selecting the secondary tab swaps cleanly
+        mgr.selectTab(idA)
+        XCTAssertEqual(mgr.activeTabID, idA)
+        XCTAssertEqual(mgr.splitSecondaryTabID, idB)
+
+        // Closing secondary keeps primary active and exits split cleanly
+        mgr.closeTab(idB)
+        XCTAssertFalse(mgr.isSplitViewOpen)
+        XCTAssertEqual(mgr.activeTabID, idA)
+
+        // Re-open C in split, then closing primary promotes C cleanly
+        mgr.openDocumentInSplitView(url: urlC, relativePath: "C.pdf", title: "C")
+        let idC = mgr.splitSecondaryTabID!
+        mgr.closeTab(idA)
+        XCTAssertFalse(mgr.isSplitViewOpen)
+        XCTAssertEqual(mgr.activeTabID, idC)
+
+        mgr.closeAllTabs()
+        XCTAssertNil(mgr.activeTabID)
+        XCTAssertNil(mgr.splitSecondaryTabID)
+    }
+
+    func testNativeDisplayColorSpaceAndZeroDecodeSSDWarm() {
+        let cs = PageRasterCache.nativeDisplayColorSpace
+        XCTAssertEqual(cs.model, .rgb)
+        if let surf = PageRasterCache.shared.acquireSurface(width: 64, height: 64) {
+            let tagged = IOSurfaceCopyValue(surf, "IOSurfaceColorSpace" as CFString)
+            XCTAssertNotNil(tagged, "iOS IOSurface must be tagged with native display colorspace")
+            PageRasterCache.shared.recycleSurface(surf)
+        } else {
+            XCTFail("Expected iOS IOSurface allocation")
+        }
+        // Zero-decode warm on missing SSD key must safely no-op
+        PageRasterCache.shared.warmFromSSDIntoRAMIfPresent(key: "nonexistent-ssd-warm-key-\(UUID().uuidString)")
+    }
+
+    @MainActor
+    func testIOSTabSplitThrashAndLeakSoak() {
+        let mgr = TabManager()
+        let tmp = FileManager.default.temporaryDirectory
+        for i in 0..<20 {
+            let a = tmp.appendingPathComponent("soak-a-\(i)-\(UUID().uuidString).pdf")
+            let b = tmp.appendingPathComponent("soak-b-\(i)-\(UUID().uuidString).pdf")
+            mgr.openDocument(url: a, relativePath: "A\(i).pdf", title: "A\(i)")
+            mgr.openDocumentInSplitView(url: b, relativePath: "B\(i).pdf", title: "B\(i)")
+            XCTAssertTrue(mgr.isSplitViewOpen)
+            mgr.swapSplitPanes()
+            mgr.setSplitRatio(i % 2 == 0 ? 0.25 : 0.85)
+            XCTAssertGreaterThanOrEqual(mgr.splitRatio, 0.28)
+            XCTAssertLessThanOrEqual(mgr.splitRatio, 0.72)
+            mgr.closeSplitView()
+            XCTAssertFalse(mgr.isSplitViewOpen)
+            mgr.closeAllTabs()
+        }
+        XCTAssertEqual(mgr.tabs.count, 0)
+        XCTAssertNil(mgr.activeTabID)
+        XCTAssertNil(mgr.splitSecondaryTabID)
+
+        // Surface pool acquire/store/evict/purge cycle leaves 0 pooled surfaces after purge
+        PageRasterCache.shared.purgeSurfacePool()
+        for i in 0..<12 {
+            if let surf = PageRasterCache.shared.acquireSurface(width: 128, height: 128) {
+                PageRasterCache.shared.store(surface: surf, zoomScale: 1.0, key: "soak-iOS-\(i)")
+                PageRasterCache.shared.recycleSurface(surf)
+            }
+        }
+        PageRasterCache.shared.removeAllRAM()
+        XCTAssertEqual(PageRasterCache.shared.snapshotTelemetry().pooledSurfaceCount, 0)
+
+        // Weak-reference deallocation check for VaultManager helper & TabManager
+        weak var weakMgr: TabManager?
+        autoreleasepool {
+            let tempMgr = TabManager()
+            weakMgr = tempMgr
+            tempMgr.closeAllTabs()
+        }
+        XCTAssertNil(weakMgr, "TabManager must not retain itself after closeAllTabs")
     }
 }

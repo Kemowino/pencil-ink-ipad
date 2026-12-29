@@ -8,6 +8,13 @@ private final class MacCommittedInkView: NSView {
     let pageSize: CGSize
     var strokes: [InkStroke] = []
     var textBoxes: [InkTextBox] = []
+    var tapes: [StudyTapeItem] = []
+    var images: [InkImageItem] = []
+    var links: [PageDeepLink] = []
+    var pdfURL: URL? = nil
+    var selectedImageID: String? = nil
+    var isCroppingImage: Bool = false
+    var hiddenStrokeIDs: Set<String> = []
     var hiddenTextBoxID: String? = nil
 
     override var isFlipped: Bool { true }
@@ -32,7 +39,7 @@ private final class MacCommittedInkView: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     override func draw(_ dirtyRect: NSRect) {
-        guard !strokes.isEmpty || !textBoxes.isEmpty else { return }
+        guard !strokes.isEmpty || !textBoxes.isEmpty || !tapes.isEmpty || !images.isEmpty || !links.isEmpty else { return }
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         guard pageSize.width > 1, pageSize.height > 1, bounds.width > 1, bounds.height > 1 else { return }
 
@@ -50,11 +57,30 @@ private final class MacCommittedInkView: NSView {
         ctx.saveGState()
         ctx.scaleBy(x: sx, y: sy)
 
+        if !images.isEmpty, let url = pdfURL {
+            InkAssetStore.shared.drawImages(
+                images,
+                pdfURL: url,
+                in: ctx,
+                clipRect: pageClip,
+                selectedID: selectedImageID,
+                isCropping: isCroppingImage
+            )
+        }
         if !strokes.isEmpty {
-            MacPageOverlayView.drawStrokes(strokes, in: ctx, clipRect: pageClip)
+            let drawList = hiddenStrokeIDs.isEmpty ? strokes : strokes.filter { !hiddenStrokeIDs.contains($0.id) }
+            if !drawList.isEmpty {
+                MacPageOverlayView.drawStrokes(drawList, in: ctx, clipRect: pageClip)
+            }
         }
         if !textBoxes.isEmpty {
             MacPageOverlayView.drawTextBoxes(textBoxes, in: ctx, clipRect: pageClip, hiddenID: hiddenTextBoxID)
+        }
+        if !tapes.isEmpty {
+            StudyToolsEngine.drawTapes(tapes, in: ctx, clipRect: pageClip)
+        }
+        if !links.isEmpty {
+            StudyToolsEngine.drawDeepLinks(links, in: ctx, clipRect: pageClip)
         }
 
         ctx.restoreGState()
@@ -70,6 +96,8 @@ final class MacPageOverlayView: NSView {
 
     private var committedView: MacCommittedInkView?
     private var liveShapeLayer: CAShapeLayer?
+    private var liveLassoLayer: CAShapeLayer?
+    private var liveLassoStrokeLayer: CAShapeLayer?
     weak var activeTextEditor: MacInlineTextBoxView? = nil
     private var lastLayoutSize: CGSize = .zero
     private var zoomRedrawTimer: DispatchSourceTimer?
@@ -84,12 +112,6 @@ final class MacPageOverlayView: NSView {
         "bounds": NSNull(),
         "position": NSNull()
     ]
-
-    private nonisolated static func makeWrappingParagraphStyle() -> NSParagraphStyle {
-        let p = NSMutableParagraphStyle()
-        p.lineBreakMode = .byWordWrapping
-        return p.copy() as! NSParagraphStyle
-    }
 
     override var isFlipped: Bool { true }
     override var isOpaque: Bool { false }
@@ -219,12 +241,30 @@ final class MacPageOverlayView: NSView {
         return cv
     }
 
-    func setContent(strokes: [InkStroke], textBoxes: [InkTextBox], hiddenTextBoxID: String? = nil, dirtyPageRect: CGRect? = nil) {
-        let nowEmpty = strokes.isEmpty && textBoxes.isEmpty
+    func setContent(
+        strokes: [InkStroke],
+        textBoxes: [InkTextBox],
+        tapes: [StudyTapeItem] = [],
+        images: [InkImageItem] = [],
+        links: [PageDeepLink] = [],
+        pdfURL: URL? = nil,
+        selectedImageID: String? = nil,
+        isCroppingImage: Bool = false,
+        hiddenStrokeIDs: Set<String> = [],
+        hiddenTextBoxID: String? = nil,
+        dirtyPageRect: CGRect? = nil
+    ) {
+        let nowEmpty = strokes.isEmpty && textBoxes.isEmpty && tapes.isEmpty && images.isEmpty && links.isEmpty
         if nowEmpty {
             if let cv = committedView {
                 cv.strokes = []
                 cv.textBoxes = []
+                cv.tapes = []
+                cv.images = []
+                cv.links = []
+                cv.selectedImageID = nil
+                cv.isCroppingImage = false
+                cv.hiddenStrokeIDs = []
                 cv.hiddenTextBoxID = nil
                 cv.isHidden = true
             }
@@ -235,13 +275,26 @@ final class MacPageOverlayView: NSView {
         let cv = ensureCommittedView()
         let unchanged = !cv.isHidden
             && cv.hiddenTextBoxID == hiddenTextBoxID
+            && cv.selectedImageID == selectedImageID
+            && cv.isCroppingImage == isCroppingImage
+            && cv.hiddenStrokeIDs == hiddenStrokeIDs
             && cv.strokes == strokes
             && cv.textBoxes == textBoxes
+            && cv.tapes == tapes
+            && cv.images == images
+            && cv.links == links
         if unchanged { return }
 
         let wasHidden = cv.isHidden
         cv.strokes = strokes
         cv.textBoxes = textBoxes
+        cv.tapes = tapes
+        cv.images = images
+        cv.links = links
+        if let u = pdfURL { cv.pdfURL = u }
+        cv.selectedImageID = selectedImageID
+        cv.isCroppingImage = isCroppingImage
+        cv.hiddenStrokeIDs = hiddenStrokeIDs
         cv.hiddenTextBoxID = hiddenTextBoxID
         setVisibleInkCounted(true)
         if wasHidden {
@@ -349,6 +402,134 @@ final class MacPageOverlayView: NSView {
         CATransaction.commit()
     }
 
+    func updateLiveTapeRect(_ pageRect: CGRect?, colorHex: String) {
+        guard let r = pageRect, r.width > 2, r.height > 2 else {
+            clearLiveHighlight()
+            return
+        }
+        let lsl = ensureLiveShapeLayer()
+        let sx = bounds.width / max(1.0, slot.size.width)
+        let sy = bounds.height / max(1.0, slot.size.height)
+        let viewRect = CGRect(x: r.minX * sx, y: r.minY * sy, width: r.width * sx, height: r.height * sy)
+        let col = NSColor.cached(hex: colorHex)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        lsl.frame = bounds
+        lsl.isHidden = false
+        lsl.fillColor = col.withAlphaComponent(0.75).cgColor
+        lsl.strokeColor = NSColor.black.withAlphaComponent(0.35).cgColor
+        lsl.lineWidth = 1.0
+        lsl.opacity = 1.0
+        lsl.path = CGPath(roundedRect: viewRect, cornerWidth: 3.5, cornerHeight: 3.5, transform: nil)
+        CATransaction.commit()
+    }
+
+    func updateLiveLasso(selection: LassoSelection?, zoomScale: CGFloat) {
+        guard let sel = selection else {
+            clearLiveLasso()
+            return
+        }
+        let sx = bounds.width / max(1.0, slot.size.width)
+        let sy = bounds.height / max(1.0, slot.size.height)
+
+        let ll: CAShapeLayer
+        if let existing = liveLassoLayer {
+            ll = existing
+        } else {
+            let l = CAShapeLayer()
+            l.actions = Self.noLayerActions
+            l.fillColor = NSColor.systemBlue.withAlphaComponent(0.08).cgColor
+            l.strokeColor = NSColor.systemBlue.cgColor
+            l.lineWidth = 1.4
+            l.lineDashPattern = [5, 3]
+            layer?.addSublayer(l)
+            liveLassoLayer = l
+            ll = l
+        }
+
+        let sl: CAShapeLayer
+        if let existing = liveLassoStrokeLayer {
+            sl = existing
+        } else {
+            let l = CAShapeLayer()
+            l.actions = Self.noLayerActions
+            l.fillColor = nil
+            l.strokeColor = NSColor.systemBlue.withAlphaComponent(0.75).cgColor
+            l.lineWidth = 1.2
+            l.lineCap = .round
+            l.lineJoin = .round
+            layer?.addSublayer(l)
+            liveLassoStrokeLayer = l
+            sl = l
+        }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        ll.frame = bounds
+        sl.frame = bounds
+        ll.isHidden = false
+
+        let path = CGMutablePath()
+        if sel.mode == .drawing, sel.poly.count >= 2 {
+            path.move(to: CGPoint(x: sel.poly[0].x * sx, y: sel.poly[0].y * sy))
+            for pt in sel.poly.dropFirst() {
+                path.addLine(to: CGPoint(x: pt.x * sx, y: pt.y * sy))
+            }
+            path.closeSubpath()
+            sl.isHidden = true
+            sl.path = nil
+        } else if !sel.strokes.isEmpty {
+            let g = sel.handles(zoomScale: zoomScale)
+            let boxRect = CGRect(x: g.bx0 * sx, y: g.by0 * sy, width: (g.bx1 - g.bx0) * sx, height: (g.by1 - g.by0) * sy)
+            path.addRect(boxRect)
+            for c in g.corners {
+                path.addRect(CGRect(x: c.x * sx - 4, y: c.y * sy - 4, width: 8, height: 8))
+            }
+            path.move(to: CGPoint(x: g.cx * sx, y: g.by0 * sy))
+            path.addLine(to: CGPoint(x: g.cx * sx, y: g.rotY * sy))
+            path.addEllipse(in: CGRect(x: g.cx * sx - 4.5, y: g.rotY * sy - 4.5, width: 9, height: 9))
+
+            // GPU preview of transformed strokes
+            let sPath = CGMutablePath()
+            let cosR = cos(sel.rotation)
+            let sinR = sin(sel.rotation)
+            for s in sel.strokes {
+                let n = s.pointCount
+                guard n > 0 else { continue }
+                for i in 0..<n {
+                    var px = (CGFloat(s.pts[i * 3]) - sel.pivot.x) * sel.scale
+                    var py = (CGFloat(s.pts[i * 3 + 1]) - sel.pivot.y) * sel.scale
+                    if sel.rotation != 0 {
+                        let rx = px * cosR - py * sinR
+                        let ry = px * sinR + py * cosR
+                        px = rx; py = ry
+                    }
+                    let vx = (sel.pivot.x + px + sel.tx) * sx
+                    let vy = (sel.pivot.y + py + sel.ty) * sy
+                    if i == 0 { sPath.move(to: CGPoint(x: vx, y: vy)) }
+                    else { sPath.addLine(to: CGPoint(x: vx, y: vy)) }
+                }
+            }
+            sl.isHidden = false
+            sl.path = sPath
+        } else {
+            ll.isHidden = true
+            sl.isHidden = true
+        }
+        ll.path = path
+        CATransaction.commit()
+    }
+
+    func clearLiveLasso() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        liveLassoLayer?.path = nil
+        liveLassoLayer?.isHidden = true
+        liveLassoStrokeLayer?.path = nil
+        liveLassoStrokeLayer?.isHidden = true
+        CATransaction.commit()
+    }
+
     func clearLiveHighlight() {
         guard let lsl = liveShapeLayer, !lsl.isHidden else { return }
         CATransaction.begin()
@@ -411,7 +592,6 @@ final class MacPageOverlayView: NSView {
             ctx.restoreGState()
         }
 
-        let para = makeWrappingParagraphStyle()
         for box in boxes {
             if box.id == hiddenID { continue }
             let trimmed = box.text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -431,17 +611,9 @@ final class MacPageOverlayView: NSView {
 
             let textColor = NSColor.cached(hex: box.color)
             let font = box.resolvedFont()
-            let attrs: [NSAttributedString.Key: Any] = [
-                .font: font,
-                .foregroundColor: textColor,
-                .paragraphStyle: para
-            ]
-            let drawRect = rect.insetBy(dx: 6, dy: 4)
-            (box.text as NSString).draw(
-                with: drawRect,
-                options: [.usesLineFragmentOrigin, .usesFontLeading],
-                attributes: attrs
-            )
+            let para = box.resolvedParagraphStyle()
+            let drawRect = rect.insetBy(dx: TemplateLineGrid.padX, dy: TemplateLineGrid.padY)
+            ChecklistNoteHelper.drawTextBox(box, in: ctx, font: font, textColor: textColor, para: para, drawRect: drawRect)
         }
     }
 }

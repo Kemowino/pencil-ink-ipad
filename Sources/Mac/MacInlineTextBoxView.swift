@@ -1,19 +1,57 @@
 import AppKit
 import QuartzCore
 
-/// Pure AppKit `NSTextView` subclass that cleanly handles `Esc` and `Cmd+Return` to commit.
+/// Pure AppKit `NSTextView` subclass handling `Esc` / `Cmd+Return` commit,
+/// `Cmd+B` bold toggle, and `Tab` / `Shift+Tab` 4-space indentation cleanly.
 private final class MacCommitTextView: NSTextView {
     var onCommitShortcut: (() -> Void)?
+    var onToggleBoldShortcut: (() -> Void)?
 
     override func keyDown(with event: NSEvent) {
+        let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
         // Escape (keyCode 53) or Cmd+Return (keyCode 36 / 76 with .command) commits the text box!
         if event.keyCode == 53 {
             onCommitShortcut?()
             return
         }
-        if (event.keyCode == 36 || event.keyCode == 76) && event.modifierFlags.contains(.command) {
+        if (event.keyCode == 36 || event.keyCode == 76) && mods.contains(.command) {
             onCommitShortcut?()
             return
+        }
+        if mods == .command && event.charactersIgnoringModifiers?.lowercased() == "b" {
+            onToggleBoldShortcut?()
+            return
+        }
+        if mods == [.command, .shift] && event.charactersIgnoringModifiers?.lowercased() == "l" {
+            let res = ChecklistNoteHelper.toggleChecklistPrefix(text: string, selectedRange: selectedRange())
+            let fullRange = NSRange(location: 0, length: (string as NSString).length)
+            insertText(res.newText, replacementRange: fullRange)
+            setSelectedRange(res.newSelectedRange)
+            return
+        }
+        if event.keyCode == 48 && !mods.contains(.command) && !mods.contains(.control) {
+            if mods.contains(.shift) {
+                let sel = selectedRange()
+                let ns = string as NSString
+                let lineRange = ns.lineRange(for: sel)
+                let lineStr = ns.substring(with: lineRange)
+                var removeCount = 0
+                for ch in lineStr {
+                    if ch == " " && removeCount < 4 { removeCount += 1 } else { break }
+                }
+                if removeCount > 0 {
+                    let removeRange = NSRange(location: lineRange.location, length: removeCount)
+                    insertText("", replacementRange: removeRange)
+                    let maxLoc = (string as NSString).length
+                    let newLoc = min(maxLoc, max(lineRange.location, sel.location - removeCount))
+                    let newLen = max(0, min(sel.length, maxLoc - newLoc))
+                    setSelectedRange(NSRange(location: newLoc, length: newLen))
+                }
+                return
+            } else {
+                insertText("    ", replacementRange: selectedRange())
+                return
+            }
         }
         super.keyDown(with: event)
     }
@@ -63,12 +101,14 @@ private final class MacTextBoxResizeHandle: NSView {
 /// Scales cleanly with `PDFView` zoom so live typing matches committed `.ink.json` text 1:1.
 final class MacInlineTextBoxView: NSView, NSTextViewDelegate {
     let pageKey: String
+    let isHobonichi: Bool
     weak var hostOverlay: MacPageOverlayView?
     var box: InkTextBox
     let originalBox: InkTextBox?
 
     var onChanged: ((InkTextBox) -> Void)?
     var onCommitRequested: (() -> Void)?
+    var onBoldToggled: ((Bool) -> Void)?
 
     private let dragBar = MacTextBoxDragBar()
     private let gripPill = NSView()
@@ -93,8 +133,9 @@ final class MacInlineTextBoxView: NSView, NSTextViewDelegate {
 
     override var isFlipped: Bool { true }
 
-    init(pageKey: String, hostOverlay: MacPageOverlayView, box: InkTextBox, originalBox: InkTextBox?) {
+    init(pageKey: String, hostOverlay: MacPageOverlayView, box: InkTextBox, originalBox: InkTextBox?, isHobonichi: Bool = false) {
         self.pageKey = pageKey
+        self.isHobonichi = isHobonichi
         self.hostOverlay = hostOverlay
         self.box = box
         self.originalBox = originalBox
@@ -139,7 +180,14 @@ final class MacInlineTextBoxView: NSView, NSTextViewDelegate {
             // Window Y is bottom-up while flipped page Y is top-down
             let dy = -(winPt.y - self.dragStartWindowPt.y) / sc
             let nx = max(4, min(ov.slot.size.width - CGFloat(self.box.w) - 4, self.dragStartBoxOrigin.x + dx))
-            let ny = max(4, min(ov.slot.size.height - 24, self.dragStartBoxOrigin.y + dy))
+            let rawNY = max(4, min(ov.slot.size.height - 24, self.dragStartBoxOrigin.y + dy))
+            let ny = TemplateLineGrid.snappedDragY(
+                rawY: rawNY,
+                referenceX: nx,
+                slot: ov.slot,
+                isHobonichi: self.isHobonichi,
+                lineHeight: self.box.lineHeight
+            )
             self.box.x = (Double(nx) * 100).rounded() / 100
             self.box.y = (Double(ny) * 100).rounded() / 100
             self.box.t = Int64(Date().timeIntervalSince1970 * 1000)
@@ -165,6 +213,15 @@ final class MacInlineTextBoxView: NSView, NSTextViewDelegate {
         textView.string = box.text
         textView.onCommitShortcut = { [weak self] in
             self?.onCommitRequested?()
+        }
+        textView.onToggleBoldShortcut = { [weak self] in
+            guard let self else { return }
+            let nextBold = !(self.box.bold == true)
+            self.box.bold = nextBold
+            self.box.t = Int64(Date().timeIntervalSince1970 * 1000)
+            self.applyStylingAndLayout()
+            self.onBoldToggled?(nextBold)
+            self.onChanged?(self.box)
         }
         addSubview(textView)
 
@@ -201,7 +258,8 @@ final class MacInlineTextBoxView: NSView, NSTextViewDelegate {
     func applyStylingAndLayout() {
         let sc = currentOverlayScale()
         let scaledSize = max(8, CGFloat(box.fontSize) * sc)
-        let styleKey = "\(Int((scaledSize * 10).rounded()))|\(box.fontName ?? "sans")|\(box.bold == true ? 1 : 0)|\(box.color)|\(box.bgColor ?? "")"
+        let lhBucket = Int(((box.lineHeight ?? 0) * 10).rounded())
+        let styleKey = "\(Int((scaledSize * 10).rounded()))|\(box.fontName ?? "sans")|\(box.bold == true ? 1 : 0)|\(box.color)|\(box.bgColor ?? "")|\(lhBucket)"
         if styleKey != lastStyleKey {
             lastStyleKey = styleKey
             let isBold = (box.bold == true)
@@ -215,13 +273,35 @@ final class MacInlineTextBoxView: NSView, NSTextViewDelegate {
             default:
                 font = NSFont.systemFont(ofSize: scaledSize, weight: isBold ? .bold : .regular)
             }
+            let textColor = NSColor.cached(hex: box.color)
+            let para = box.resolvedParagraphStyle(scale: sc)
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: font,
+                .foregroundColor: textColor,
+                .paragraphStyle: para
+            ]
             textView.font = font
-            textView.textColor = NSColor.cached(hex: box.color)
+            textView.textColor = textColor
+            textView.defaultParagraphStyle = para
+            textView.typingAttributes = attrs
+            if let ts = textView.textStorage, ts.length > 0 {
+                let sel = textView.selectedRange()
+                ts.beginEditing()
+                ts.addAttributes(attrs, range: NSRange(location: 0, length: ts.length))
+                ts.endEditing()
+                textView.setSelectedRange(sel)
+            }
             textView.insertionPointColor = NSColor.systemBlue
-            textView.textContainerInset = NSSize(width: 6 * sc, height: 4 * sc)
-            if let bgHex = box.bgColor, !bgHex.isEmpty {
+            textView.textContainerInset = NSSize(width: TemplateLineGrid.padX * sc, height: TemplateLineGrid.padY * sc)
+            let isLineSnappedClear = (box.lineHeight ?? 0) > 0 && (box.bgColor == nil || box.bgColor!.isEmpty)
+            if isLineSnappedClear {
+                textView.drawsBackground = false
+                textView.backgroundColor = .clear
+            } else if let bgHex = box.bgColor, !bgHex.isEmpty {
+                textView.drawsBackground = true
                 textView.backgroundColor = NSColor.cached(hex: bgHex).withAlphaComponent(0.90)
             } else {
+                textView.drawsBackground = true
                 textView.backgroundColor = NSColor.white.withAlphaComponent(0.92)
             }
         }
@@ -272,6 +352,12 @@ final class MacInlineTextBoxView: NSView, NSTextViewDelegate {
     }
 
     func textDidChange(_ notification: Notification) {
+        if (box.lineHeight ?? 0) > 0, let ts = textView.textStorage, ts.length > 0 {
+            let para = box.resolvedParagraphStyle(scale: currentOverlayScale())
+            ts.beginEditing()
+            ts.addAttribute(.paragraphStyle, value: para, range: NSRange(location: 0, length: ts.length))
+            ts.endEditing()
+        }
         box.text = textView.string
         box.t = Int64(Date().timeIntervalSince1970 * 1000)
         repositionForOverlayBounds()

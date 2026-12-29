@@ -15,20 +15,40 @@ struct BookSyncSnapshot: Codable, Sendable {
     var bookmarks: [String: PageMark] = [:]
     var removed: [String: PageMark] = [:]
     var texts: [String: [InkTextBox]] = [:]
+    var tapes: [String: [StudyTapeItem]] = [:]
+    var layers: [AnnotationLayer] = []
+    var extendedMargins: [String: ExtendedMarginSpec] = [:]
+    var pinnedPages: [String: PageMark] = [:]
+    var images: [String: [InkImageItem]] = [:]
+    var links: [String: [PageDeepLink]] = [:]
 
-    enum CodingKeys: String, CodingKey { case strokes, blanks, bookmarks, removed, texts }
+    enum CodingKeys: String, CodingKey {
+        case strokes, blanks, bookmarks, removed, texts, tapes, layers, extendedMargins, pinnedPages, images, links
+    }
     init(
         strokes: [String: String] = [:],
         blanks: [String: BlankPage] = [:],
         bookmarks: [String: PageMark] = [:],
         removed: [String: PageMark] = [:],
-        texts: [String: [InkTextBox]] = [:]
+        texts: [String: [InkTextBox]] = [:],
+        tapes: [String: [StudyTapeItem]] = [:],
+        layers: [AnnotationLayer] = [],
+        extendedMargins: [String: ExtendedMarginSpec] = [:],
+        pinnedPages: [String: PageMark] = [:],
+        images: [String: [InkImageItem]] = [:],
+        links: [String: [PageDeepLink]] = [:]
     ) {
         self.strokes = strokes
         self.blanks = blanks
         self.bookmarks = bookmarks
         self.removed = removed
         self.texts = texts
+        self.tapes = tapes
+        self.layers = layers
+        self.extendedMargins = extendedMargins
+        self.pinnedPages = pinnedPages
+        self.images = images
+        self.links = links
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -37,6 +57,12 @@ struct BookSyncSnapshot: Codable, Sendable {
         bookmarks = (try? c.decode([String: PageMark].self, forKey: .bookmarks)) ?? [:]
         removed = (try? c.decode([String: PageMark].self, forKey: .removed)) ?? [:]
         texts = (try? c.decode([String: [InkTextBox]].self, forKey: .texts)) ?? [:]
+        tapes = (try? c.decode([String: [StudyTapeItem]].self, forKey: .tapes)) ?? [:]
+        layers = (try? c.decode([AnnotationLayer].self, forKey: .layers)) ?? []
+        extendedMargins = (try? c.decode([String: ExtendedMarginSpec].self, forKey: .extendedMargins)) ?? [:]
+        pinnedPages = (try? c.decode([String: PageMark].self, forKey: .pinnedPages)) ?? [:]
+        images = (try? c.decode([String: [InkImageItem]].self, forKey: .images)) ?? [:]
+        links = (try? c.decode([String: [PageDeepLink]].self, forKey: .links)) ?? [:]
     }
 }
 
@@ -48,6 +74,12 @@ struct RemoteLogEntry: Codable, Sendable {
     var bookmarks: [String: PageMark]?
     var removed: [String: PageMark]?
     var texts: [String: [InkTextBox]]?
+    var tapes: [String: [StudyTapeItem]]?
+    var layers: [AnnotationLayer]?
+    var extendedMargins: [String: ExtendedMarginSpec]?
+    var pinnedPages: [String: PageMark]?
+    var images: [String: [InkImageItem]]?
+    var links: [String: [PageDeepLink]]?
 }
 
 struct BookLogState: Codable, Sendable {
@@ -58,6 +90,12 @@ struct BookLogState: Codable, Sendable {
     var ownBookmarks: [String: PageMark] = [:]
     var ownRemoved: [String: PageMark] = [:]
     var ownTexts: [String: [InkTextBox]] = [:]
+    var ownTapes: [String: [StudyTapeItem]] = [:]
+    var ownLayers: [AnnotationLayer] = []
+    var ownExtendedMargins: [String: ExtendedMarginSpec] = [:]
+    var ownPinnedPages: [String: PageMark] = [:]
+    var ownImages: [String: [InkImageItem]] = [:]
+    var ownLinks: [String: [PageDeepLink]] = [:]
     var erased: [String: Int64] = [:]
     var dirty: [String] = []
     var ids: [String: String] = [:]
@@ -66,7 +104,9 @@ struct BookLogState: Codable, Sendable {
     var base: BookSyncSnapshot? = nil
 
     enum CodingKeys: String, CodingKey {
-        case label, folderId, own, ownBlanks, ownBookmarks, ownRemoved, ownTexts, erased, dirty, ids, seenMd5, lastUploadedMd5, base
+        case label, folderId, own, ownBlanks, ownBookmarks, ownRemoved, ownTexts
+        case ownTapes, ownLayers, ownExtendedMargins, ownPinnedPages, ownImages, ownLinks
+        case erased, dirty, ids, seenMd5, lastUploadedMd5, base
     }
 
     init(label: String) {
@@ -82,6 +122,12 @@ struct BookLogState: Codable, Sendable {
         ownBookmarks = (try? c.decode([String: PageMark].self, forKey: .ownBookmarks)) ?? [:]
         ownRemoved = (try? c.decode([String: PageMark].self, forKey: .ownRemoved)) ?? [:]
         ownTexts = (try? c.decode([String: [InkTextBox]].self, forKey: .ownTexts)) ?? [:]
+        ownTapes = (try? c.decode([String: [StudyTapeItem]].self, forKey: .ownTapes)) ?? [:]
+        ownLayers = (try? c.decode([AnnotationLayer].self, forKey: .ownLayers)) ?? []
+        ownExtendedMargins = (try? c.decode([String: ExtendedMarginSpec].self, forKey: .ownExtendedMargins)) ?? [:]
+        ownPinnedPages = (try? c.decode([String: PageMark].self, forKey: .ownPinnedPages)) ?? [:]
+        ownImages = (try? c.decode([String: [InkImageItem]].self, forKey: .ownImages)) ?? [:]
+        ownLinks = (try? c.decode([String: [PageDeepLink]].self, forKey: .ownLinks)) ?? [:]
         erased = (try? c.decode([String: Int64].self, forKey: .erased)) ?? [:]
         dirty = (try? c.decode([String].self, forKey: .dirty)) ?? []
         ids = (try? c.decode([String: String].self, forKey: .ids)) ?? [:]
@@ -97,6 +143,7 @@ struct BookLogState: Codable, Sendable {
     static func marksFile(label: String) -> String { "log_\(label)_marks.json" }
     static func eraseFile(label: String) -> String { "log_\(label)_erase.json" }
     static func textsFile(label: String) -> String { "txt_\(label).json" }
+    static func studyFile(label: String) -> String { "study.\(label).json.gz" }
     static func keyOfFile(_ name: String) -> String {
         guard let r = name.range(of: "_p") else { return "1" }
         var tail = String(name[r.upperBound...])
@@ -2421,6 +2468,9 @@ final class DriveSyncManager: ObservableObject {
                     if !st.ownBlanks.isEmpty { st.markDirty(BookLogState.blanksFile(label: st.label)) }
                     if !st.ownBookmarks.isEmpty || !st.ownRemoved.isEmpty { st.markDirty(BookLogState.marksFile(label: st.label)) }
                     if !st.ownTexts.isEmpty { st.markDirty(BookLogState.textsFile(label: st.label)) }
+                    if !st.ownTapes.isEmpty || !st.ownLayers.isEmpty || !st.ownExtendedMargins.isEmpty || !st.ownPinnedPages.isEmpty || !st.ownImages.isEmpty || !st.ownLinks.isEmpty {
+                        st.markDirty(BookLogState.studyFile(label: st.label))
+                    }
                 }
                 folderID = first.id
                 extraFolderIDs = chosenFolders.dropFirst().map { $0.id }
@@ -2457,13 +2507,21 @@ final class DriveSyncManager: ObservableObject {
 
         var duplicateIDs: [String] = []
         let ownTextsFileName = BookLogState.textsFile(label: st.label)
-        for f in listing where f.name.hasPrefix("log_\(st.label)_") || f.name == ownTextsFileName {
-            let inPrimary = (f.parents?.contains(folderID) ?? true)
-            if inPrimary {
-                if st.ids[f.name] == nil {
-                    st.ids[f.name] = f.id
-                } else if st.ids[f.name] != f.id {
-                    duplicateIDs.append(f.id)
+        let ownStudyFileName = BookLogState.studyFile(label: st.label)
+        var remoteAssetMetas: [String: DriveFileMeta] = [:]
+        for f in listing {
+            if f.name.hasPrefix("img.") {
+                remoteAssetMetas[f.name] = f
+                continue
+            }
+            if f.name.hasPrefix("log_\(st.label)_") || f.name == ownTextsFileName || f.name == ownStudyFileName {
+                let inPrimary = (f.parents?.contains(folderID) ?? true)
+                if inPrimary {
+                    if st.ids[f.name] == nil {
+                        st.ids[f.name] = f.id
+                    } else if st.ids[f.name] != f.id {
+                        duplicateIDs.append(f.id)
+                    }
                 }
             }
         }
@@ -2473,7 +2531,8 @@ final class DriveSyncManager: ObservableObject {
         for f in listing {
             let isRemoteLog = f.name.hasPrefix("log_") && !f.name.hasPrefix("log_\(st.label)_")
             let isRemoteTxt = f.name.hasPrefix("txt_") && f.name.hasSuffix(".json") && f.name != ownTextsFileName
-            if !isRemoteLog && !isRemoteTxt { continue }
+            let isRemoteStudy = f.name.hasPrefix("study.") && f.name.hasSuffix(".json.gz") && f.name != ownStudyFileName
+            if !isRemoteLog && !isRemoteTxt && !isRemoteStudy { continue }
             remoteGroups[f.name, default: []].append(f)
         }
 
@@ -2533,7 +2592,7 @@ final class DriveSyncManager: ObservableObject {
 
         st = computed.state
 
-        // FAST PATH B: True No-Op Check — 0 remote changes, 0 uploads, 0 duplicates -> 0 disk writes!
+        // FAST PATH B: True No-Op Check — 0 remote changes, 0 uploads, 0 duplicates -> check lazy image assets only if non-empty
         if downloadedCount == 0
             && !removedAnyRemote
             && computed.preparedUploads.isEmpty
@@ -2541,10 +2600,28 @@ final class DriveSyncManager: ObservableObject {
             && !computed.didPruneTombstones
             && !isJoining
             && duplicateIDs.isEmpty {
-            logStates[inkRelPath] = st
-            logSeen[inkRelPath] = seen
-            touchBookLogLRU(inkRelPath)
-            return (localDoc, false, false)
+            var missingAssetWork = false
+            if localDoc.images.values.contains(where: { !$0.isEmpty }) {
+                for list in localDoc.images.values {
+                    for img in list {
+                        let dName = InkAssetStore.driveAssetName(for: img)
+                        let localExists = FileManager.default.fileExists(
+                            atPath: InkAssetStore.shared.assetFileURL(id: img.id, ext: img.formatExtension, for: pdfURL).path
+                        )
+                        if (localExists && remoteAssetMetas[dName] == nil) || (!localExists && remoteAssetMetas[dName] != nil) {
+                            missingAssetWork = true
+                            break
+                        }
+                    }
+                    if missingAssetWork { break }
+                }
+            }
+            if !missingAssetWork {
+                logStates[inkRelPath] = st
+                logSeen[inkRelPath] = seen
+                touchBookLogLRU(inkRelPath)
+                return (localDoc, false, false)
+            }
         }
 
         // 4. Upload ONLY genuinely changed dirty shards (capped at 4 concurrent HTTP/2 streams)
@@ -2579,6 +2656,35 @@ final class DriveSyncManager: ObservableObject {
         }
 
         let mergedDoc = computed.merged
+
+        // 5. Lazy `img.<id>.(jpg|png)` asset sync (ZERO extra network calls when doc has no images!)
+        var assetUploadedCount = 0
+        var assetDownloadedCount = 0
+        if mergedDoc.images.values.contains(where: { !$0.isEmpty }) {
+            var seenAssetKeys = Set<String>()
+            for list in mergedDoc.images.values {
+                for img in list {
+                    let dName = InkAssetStore.driveAssetName(for: img)
+                    guard seenAssetKeys.insert(dName).inserted else { continue }
+                    let localURL = InkAssetStore.shared.assetFileURL(id: img.id, ext: img.formatExtension, for: pdfURL)
+                    let localExists = FileManager.default.fileExists(atPath: localURL.path)
+                    if localExists && remoteAssetMetas[dName] == nil {
+                        if let raw = InkAssetStore.shared.loadRawData(id: img.id, ext: img.formatExtension, for: pdfURL) {
+                            if let meta = try? await client.uploadMultipart(fileID: nil, name: dName, parentID: folderID, payload: raw) {
+                                remoteAssetMetas[dName] = meta
+                                assetUploadedCount += 1
+                            }
+                        }
+                    } else if !localExists, let remoteMeta = remoteAssetMetas[dName] {
+                        if let data = try? await client.download(fileID: remoteMeta.id) {
+                            try? InkAssetStore.shared.saveRawData(data, id: img.id, ext: img.formatExtension, for: pdfURL)
+                            assetDownloadedCount += 1
+                        }
+                    }
+                }
+            }
+        }
+
         st.base = await Task.detached(priority: .utility) {
             Self.snapshotStatic(of: mergedDoc)
         }.value
@@ -2590,16 +2696,18 @@ final class DriveSyncManager: ObservableObject {
 
         let ownCount = st.ids.count
         let remoteCount = remoteGroups.count
-        let didTransfer = (downloadedCount > 0 || actualUploadedCount > 0)
+        let didTransfer = (downloadedCount > 0 || actualUploadedCount > 0 || assetUploadedCount > 0 || assetDownloadedCount > 0)
         lastDiagnostic = "\(resolvedPath) · \(remoteCount) remote · \(ownCount) own"
             + (downloadedCount > 0 ? " (↓\(downloadedCount))" : "")
             + (actualUploadedCount > 0 ? " (↑\(actualUploadedCount))" : "")
+            + (assetDownloadedCount > 0 ? " (img↓\(assetDownloadedCount))" : "")
+            + (assetUploadedCount > 0 ? " (img↑\(assetUploadedCount))" : "")
             + (parseFailures > 0 ? " · ⚠️ \(parseFailures) decode err" : "")
 
         if computed.changedLocally {
             await Task.detached(priority: .utility) { try? mergedDoc.save(for: pdfURL) }.value
         }
-        return (mergedDoc, computed.changedLocally, didTransfer)
+        return (mergedDoc, computed.changedLocally || assetDownloadedCount > 0, didTransfer)
     }
 
     // MARK: - Bounded 4-Way HTTP/2 Shard Transfer Helpers
@@ -2715,6 +2823,28 @@ final class DriveSyncManager: ObservableObject {
                     st.markDirty(BookLogState.textsFile(label: st.label))
                 }
             }
+            for key in Array(st.ownTapes.keys) {
+                if let ts = st.ownTapes[key], ts.contains(where: { rv.deleted[$0.id] != nil }) {
+                    st.ownTapes[key] = ts.filter { rv.deleted[$0.id] == nil }
+                    st.markDirty(BookLogState.studyFile(label: st.label))
+                }
+            }
+            if st.ownLayers.contains(where: { rv.deleted[$0.id] != nil }) {
+                st.ownLayers.removeAll { rv.deleted[$0.id] != nil }
+                st.markDirty(BookLogState.studyFile(label: st.label))
+            }
+            for key in Array(st.ownImages.keys) {
+                if let ims = st.ownImages[key], ims.contains(where: { rv.deleted[$0.id] != nil }) {
+                    st.ownImages[key] = ims.filter { rv.deleted[$0.id] == nil }
+                    st.markDirty(BookLogState.studyFile(label: st.label))
+                }
+            }
+            for key in Array(st.ownLinks.keys) {
+                if let lns = st.ownLinks[key], lns.contains(where: { rv.deleted[$0.id] != nil }) {
+                    st.ownLinks[key] = lns.filter { rv.deleted[$0.id] == nil }
+                    st.markDirty(BookLogState.studyFile(label: st.label))
+                }
+            }
         }
 
         // 90-Day Tombstone Garbage Collection: prevents `_erase.json` & `.ink.json` from ever ballooning!
@@ -2726,11 +2856,25 @@ final class DriveSyncManager: ObservableObject {
             for list in st.own.values { for s in list { activeRemoteOrOwnIDs.insert(s.id) } }
             for bid in st.ownBlanks.keys { activeRemoteOrOwnIDs.insert(bid) }
             for list in st.ownTexts.values { for tb in list { activeRemoteOrOwnIDs.insert(tb.id) } }
+            for list in st.ownTapes.values { for tp in list { activeRemoteOrOwnIDs.insert(tp.id) } }
+            for ly in st.ownLayers { activeRemoteOrOwnIDs.insert(ly.id) }
+            for list in st.ownImages.values { for im in list { activeRemoteOrOwnIDs.insert(im.id) } }
+            for list in st.ownLinks.values { for ln in list { activeRemoteOrOwnIDs.insert(ln.id) } }
             for entry in seen.values {
                 if let ss = entry.strokes { for s in ss { activeRemoteOrOwnIDs.insert(s.id) } }
                 if let bs = entry.blanks { for b in bs { activeRemoteOrOwnIDs.insert(b.id) } }
                 if let tMap = entry.texts {
                     for list in tMap.values { for tb in list { activeRemoteOrOwnIDs.insert(tb.id) } }
+                }
+                if let tpMap = entry.tapes {
+                    for list in tpMap.values { for tp in list { activeRemoteOrOwnIDs.insert(tp.id) } }
+                }
+                if let lys = entry.layers { for ly in lys { activeRemoteOrOwnIDs.insert(ly.id) } }
+                if let imMap = entry.images {
+                    for list in imMap.values { for im in list { activeRemoteOrOwnIDs.insert(im.id) } }
+                }
+                if let lnMap = entry.links {
+                    for list in lnMap.values { for ln in list { activeRemoteOrOwnIDs.insert(ln.id) } }
                 }
             }
             let beforeCount = st.erased.count
@@ -2759,6 +2903,17 @@ final class DriveSyncManager: ObservableObject {
                     payload = try encoder.encode(WireCodec.MarksLogPayload(v: 1, bookmarks: st.ownBookmarks, removed: st.ownRemoved))
                 } else if name.hasPrefix("txt_") && name.hasSuffix(".json") {
                     payload = try encoder.encode(WireCodec.TextBoxesLogPayload(v: 1, texts: st.ownTexts))
+                } else if name.hasPrefix("study.") && name.hasSuffix(".json.gz") {
+                    let raw = try encoder.encode(WireCodec.StudyExtrasLogPayload(
+                        v: 1,
+                        tapes: st.ownTapes,
+                        layers: st.ownLayers,
+                        extendedMargins: st.ownExtendedMargins,
+                        pinnedPages: st.ownPinnedPages,
+                        images: st.ownImages,
+                        links: st.ownLinks
+                    ))
+                    payload = try WireCodec.gzipCompress(raw)
                 } else {
                     let pageKey = BookLogState.keyOfFile(name)
                     payload = try WireCodec.encodePageShard(key: pageKey, strokes: st.own[pageKey] ?? [])
@@ -2792,7 +2947,13 @@ final class DriveSyncManager: ObservableObject {
             blanks: doc.blanks,
             bookmarks: doc.bookmarks,
             removed: doc.removed,
-            texts: doc.texts
+            texts: doc.texts,
+            tapes: doc.tapes,
+            layers: doc.layers,
+            extendedMargins: doc.extendedMargins,
+            pinnedPages: doc.pinnedPages,
+            images: doc.images,
+            links: doc.links
         )
     }
 
@@ -2850,6 +3011,60 @@ final class DriveSyncManager: ObservableObject {
                 st.markDirty(BookLogState.textsFile(label: st.label))
             }
         }
+        // Study extras (emits ZERO shard uploads on books that don't use these features)
+        for (pageKey, list) in local.tapes {
+            let remoteById = Dictionary(uniqueKeysWithValues: (view.tapes[pageKey] ?? []).map { ($0.id, $0) })
+            for tp in list {
+                if view.deleted[tp.id] != nil || st.erased[tp.id] != nil { continue }
+                if let rtp = remoteById[tp.id], rtp.t >= tp.t { continue }
+                var cur = st.ownTapes[pageKey] ?? []
+                cur.removeAll { $0.id == tp.id }
+                cur.append(tp)
+                st.ownTapes[pageKey] = cur
+                st.markDirty(BookLogState.studyFile(label: st.label))
+            }
+        }
+        for ly in local.layers {
+            if view.deleted[ly.id] != nil || st.erased[ly.id] != nil { continue }
+            if let rly = view.layers.first(where: { $0.id == ly.id }), rly.t >= ly.t { continue }
+            st.ownLayers.removeAll { $0.id == ly.id }
+            st.ownLayers.append(ly)
+            st.markDirty(BookLogState.studyFile(label: st.label))
+        }
+        for (k, spec) in local.extendedMargins {
+            if let have = view.extendedMargins[k], spec.t <= have.t { continue }
+            st.ownExtendedMargins[k] = spec
+            st.markDirty(BookLogState.studyFile(label: st.label))
+        }
+        for (k, m) in local.pinnedPages {
+            if let have = view.pinnedPages[k], m.t <= have.t { continue }
+            st.ownPinnedPages[k] = m
+            st.markDirty(BookLogState.studyFile(label: st.label))
+        }
+        for (pageKey, list) in local.images {
+            let remoteById = Dictionary(uniqueKeysWithValues: (view.images[pageKey] ?? []).map { ($0.id, $0) })
+            for im in list {
+                if view.deleted[im.id] != nil || st.erased[im.id] != nil { continue }
+                if let rim = remoteById[im.id], rim.t >= im.t { continue }
+                var cur = st.ownImages[pageKey] ?? []
+                cur.removeAll { $0.id == im.id }
+                cur.append(im)
+                st.ownImages[pageKey] = cur
+                st.markDirty(BookLogState.studyFile(label: st.label))
+            }
+        }
+        for (pageKey, list) in local.links {
+            let remoteById = Dictionary(uniqueKeysWithValues: (view.links[pageKey] ?? []).map { ($0.id, $0) })
+            for ln in list {
+                if view.deleted[ln.id] != nil || st.erased[ln.id] != nil { continue }
+                if let rln = remoteById[ln.id], rln.t >= ln.t { continue }
+                var cur = st.ownLinks[pageKey] ?? []
+                cur.removeAll { $0.id == ln.id }
+                cur.append(ln)
+                st.ownLinks[pageKey] = cur
+                st.markDirty(BookLogState.studyFile(label: st.label))
+            }
+        }
     }
 
     private nonisolated static func recordLocalChangesStatic(st: inout BookLogState, local: InkDocument, nowMs: Int64, remoteView: InkDocument?) {
@@ -2899,7 +3114,7 @@ final class DriveSyncManager: ObservableObject {
         }
         for (k, m) in local.bookmarks {
             let was = base.bookmarks[k]
-            if was == nil || was!.on != m.on || was!.t != m.t || (was!.title ?? "") != (m.title ?? "") {
+            if was == nil || was!.on != m.on || was!.t != m.t || (was!.title ?? "") != (m.title ?? "") || (was!.tag ?? "") != (m.tag ?? "") {
                 if let rm = remoteView?.bookmarks[k], rm.t >= m.t && rm.on == m.on {
                     base.bookmarks[k] = m
                     continue
@@ -2960,6 +3175,157 @@ final class DriveSyncManager: ObservableObject {
             }
         }
         base.texts = local.texts
+
+        // Study extras LWW + tombstone diff
+        var localTapeById: [String: (pageKey: String, tape: StudyTapeItem)] = [:]
+        for (pk, list) in local.tapes {
+            for tp in list { localTapeById[tp.id] = (pk, tp) }
+        }
+        var baseTapeById: [String: (pageKey: String, tape: StudyTapeItem)] = [:]
+        for (pk, list) in base.tapes {
+            for tp in list { baseTapeById[tp.id] = (pk, tp) }
+        }
+        var remoteTapeById: [String: StudyTapeItem] = [:]
+        if let rv = remoteView {
+            for list in rv.tapes.values { for tp in list { remoteTapeById[tp.id] = tp } }
+        }
+        for (id, item) in localTapeById {
+            let was = baseTapeById[id]?.tape
+            if was == nil || was != item.tape {
+                if let rtp = remoteTapeById[id], rtp.t >= item.tape.t && rtp == item.tape { continue }
+                if remoteView?.deleted[id] != nil { continue }
+                var cur = st.ownTapes[item.pageKey] ?? []
+                cur.removeAll { $0.id == id }
+                cur.append(item.tape)
+                st.ownTapes[item.pageKey] = cur
+                st.markDirty(BookLogState.studyFile(label: st.label))
+            }
+        }
+        for (id, _) in baseTapeById where localTapeById[id] == nil {
+            st.eraseOwn(id: id, nowMs: nowMs)
+            for pk in Array(st.ownTapes.keys) {
+                if var list = st.ownTapes[pk], list.contains(where: { $0.id == id }) {
+                    list.removeAll { $0.id == id }
+                    st.ownTapes[pk] = list
+                    st.markDirty(BookLogState.studyFile(label: st.label))
+                }
+            }
+        }
+        base.tapes = local.tapes
+
+        let baseLayerById = Dictionary(uniqueKeysWithValues: base.layers.map { ($0.id, $0) })
+        let localLayerById = Dictionary(uniqueKeysWithValues: local.layers.map { ($0.id, $0) })
+        let remoteLayerById = Dictionary(uniqueKeysWithValues: (remoteView?.layers ?? []).map { ($0.id, $0) })
+        for ly in local.layers {
+            if let was = baseLayerById[ly.id], was == ly { continue }
+            if let rly = remoteLayerById[ly.id], rly.t >= ly.t && rly == ly { continue }
+            if remoteView?.deleted[ly.id] != nil { continue }
+            st.ownLayers.removeAll { $0.id == ly.id }
+            st.ownLayers.append(ly)
+            st.markDirty(BookLogState.studyFile(label: st.label))
+        }
+        for (id, _) in baseLayerById where localLayerById[id] == nil {
+            st.eraseOwn(id: id, nowMs: nowMs)
+            st.ownLayers.removeAll { $0.id == id }
+            st.markDirty(BookLogState.studyFile(label: st.label))
+        }
+        base.layers = local.layers
+
+        for (k, spec) in local.extendedMargins {
+            let was = base.extendedMargins[k]
+            if was == nil || was != spec {
+                if let rSpec = remoteView?.extendedMargins[k], rSpec.t >= spec.t && rSpec == spec {
+                    base.extendedMargins[k] = spec
+                    continue
+                }
+                st.ownExtendedMargins[k] = spec
+                base.extendedMargins[k] = spec
+                st.markDirty(BookLogState.studyFile(label: st.label))
+            }
+        }
+        for (k, m) in local.pinnedPages {
+            let was = base.pinnedPages[k]
+            if was == nil || was!.on != m.on || was!.t != m.t || (was!.title ?? "") != (m.title ?? "") || (was!.tag ?? "") != (m.tag ?? "") {
+                if let rm = remoteView?.pinnedPages[k], rm.t >= m.t && rm.on == m.on {
+                    base.pinnedPages[k] = m
+                    continue
+                }
+                st.ownPinnedPages[k] = m
+                base.pinnedPages[k] = m
+                st.markDirty(BookLogState.studyFile(label: st.label))
+            }
+        }
+        var localImageById: [String: (pageKey: String, image: InkImageItem)] = [:]
+        for (pk, list) in local.images {
+            for im in list { localImageById[im.id] = (pk, im) }
+        }
+        var baseImageById: [String: (pageKey: String, image: InkImageItem)] = [:]
+        for (pk, list) in base.images {
+            for im in list { baseImageById[im.id] = (pk, im) }
+        }
+        var remoteImageById: [String: InkImageItem] = [:]
+        if let rv = remoteView {
+            for list in rv.images.values { for im in list { remoteImageById[im.id] = im } }
+        }
+        for (id, item) in localImageById {
+            let was = baseImageById[id]?.image
+            if was == nil || was != item.image {
+                if let rim = remoteImageById[id], rim.t >= item.image.t && rim == item.image { continue }
+                if remoteView?.deleted[id] != nil { continue }
+                var cur = st.ownImages[item.pageKey] ?? []
+                cur.removeAll { $0.id == id }
+                cur.append(item.image)
+                st.ownImages[item.pageKey] = cur
+                st.markDirty(BookLogState.studyFile(label: st.label))
+            }
+        }
+        for (id, _) in baseImageById where localImageById[id] == nil {
+            st.eraseOwn(id: id, nowMs: nowMs)
+            for pk in Array(st.ownImages.keys) {
+                if var list = st.ownImages[pk], list.contains(where: { $0.id == id }) {
+                    list.removeAll { $0.id == id }
+                    st.ownImages[pk] = list
+                    st.markDirty(BookLogState.studyFile(label: st.label))
+                }
+            }
+        }
+        base.images = local.images
+
+        var localLinkById: [String: (pageKey: String, link: PageDeepLink)] = [:]
+        for (pk, list) in local.links {
+            for ln in list { localLinkById[ln.id] = (pk, ln) }
+        }
+        var baseLinkById: [String: (pageKey: String, link: PageDeepLink)] = [:]
+        for (pk, list) in base.links {
+            for ln in list { baseLinkById[ln.id] = (pk, ln) }
+        }
+        var remoteLinkById: [String: PageDeepLink] = [:]
+        if let rv = remoteView {
+            for list in rv.links.values { for ln in list { remoteLinkById[ln.id] = ln } }
+        }
+        for (id, item) in localLinkById {
+            let was = baseLinkById[id]?.link
+            if was == nil || was != item.link {
+                if let rln = remoteLinkById[id], rln.t >= item.link.t && rln == item.link { continue }
+                if remoteView?.deleted[id] != nil { continue }
+                var cur = st.ownLinks[item.pageKey] ?? []
+                cur.removeAll { $0.id == id }
+                cur.append(item.link)
+                st.ownLinks[item.pageKey] = cur
+                st.markDirty(BookLogState.studyFile(label: st.label))
+            }
+        }
+        for (id, _) in baseLinkById where localLinkById[id] == nil {
+            st.eraseOwn(id: id, nowMs: nowMs)
+            for pk in Array(st.ownLinks.keys) {
+                if var list = st.ownLinks[pk], list.contains(where: { $0.id == id }) {
+                    list.removeAll { $0.id == id }
+                    st.ownLinks[pk] = list
+                    st.markDirty(BookLogState.studyFile(label: st.label))
+                }
+            }
+        }
+        base.links = local.links
         st.base = base
     }
 
@@ -3047,6 +3413,84 @@ final class DriveSyncManager: ObservableObject {
             mergedTexts[pk]?.sort { $0.t != $1.t ? $0.t < $1.t : $0.id < $1.id }
         }
 
+        var tapesById: [String: (pageKey: String, tape: StudyTapeItem)] = [:]
+        func mergeTape(_ pageKey: String, _ tp: StudyTapeItem) {
+            guard erased[tp.id] == nil else { return }
+            if let cur = tapesById[tp.id], cur.tape.t >= tp.t { return }
+            tapesById[tp.id] = (pageKey, tp)
+        }
+        var layersById: [String: AnnotationLayer] = [:]
+        func mergeLayer(_ ly: AnnotationLayer) {
+            guard erased[ly.id] == nil else { return }
+            if let cur = layersById[ly.id], cur.t >= ly.t { return }
+            layersById[ly.id] = ly
+        }
+        var extendedMargins: [String: ExtendedMarginSpec] = [:]
+        func mergeMargin(_ k: String, _ spec: ExtendedMarginSpec) {
+            if let cur = extendedMargins[k], cur.t >= spec.t { return }
+            extendedMargins[k] = spec
+        }
+        var pinnedPages: [String: PageMark] = [:]
+        var imagesById: [String: (pageKey: String, image: InkImageItem)] = [:]
+        func mergeImage(_ pageKey: String, _ im: InkImageItem) {
+            guard erased[im.id] == nil else { return }
+            if let cur = imagesById[im.id], cur.image.t >= im.t { return }
+            imagesById[im.id] = (pageKey, im)
+        }
+        var linksById: [String: (pageKey: String, link: PageDeepLink)] = [:]
+        func mergeLink(_ pageKey: String, _ ln: PageDeepLink) {
+            guard erased[ln.id] == nil else { return }
+            if let cur = linksById[ln.id], cur.link.t >= ln.t { return }
+            linksById[ln.id] = (pageKey, ln)
+        }
+
+        for (pk, list) in st.ownTapes { for tp in list { mergeTape(pk, tp) } }
+        for ly in st.ownLayers { mergeLayer(ly) }
+        for (k, spec) in st.ownExtendedMargins { mergeMargin(k, spec) }
+        for (k, m) in st.ownPinnedPages { mergeMark(&pinnedPages, k, m) }
+        for (pk, list) in st.ownImages { for im in list { mergeImage(pk, im) } }
+        for (pk, list) in st.ownLinks { for ln in list { mergeLink(pk, ln) } }
+
+        for entry in seen.values {
+            if let tpMap = entry.tapes {
+                for (pk, list) in tpMap { for tp in list { mergeTape(pk, tp) } }
+            }
+            if let lys = entry.layers { for ly in lys { mergeLayer(ly) } }
+            if let ems = entry.extendedMargins { for (k, spec) in ems { mergeMargin(k, spec) } }
+            if let pps = entry.pinnedPages { for (k, m) in pps { mergeMark(&pinnedPages, k, m) } }
+            if let imMap = entry.images {
+                for (pk, list) in imMap { for im in list { mergeImage(pk, im) } }
+            }
+            if let lnMap = entry.links {
+                for (pk, list) in lnMap { for ln in list { mergeLink(pk, ln) } }
+            }
+        }
+        var mergedTapes: [String: [StudyTapeItem]] = [:]
+        for (_, item) in tapesById {
+            if item.pageKey.hasPrefix("b:") && blanks[String(item.pageKey.dropFirst(2))] == nil { continue }
+            mergedTapes[item.pageKey, default: []].append(item.tape)
+        }
+        for pk in mergedTapes.keys {
+            mergedTapes[pk]?.sort { $0.t != $1.t ? $0.t < $1.t : $0.id < $1.id }
+        }
+        var mergedImages: [String: [InkImageItem]] = [:]
+        for (_, item) in imagesById {
+            if item.pageKey.hasPrefix("b:") && blanks[String(item.pageKey.dropFirst(2))] == nil { continue }
+            mergedImages[item.pageKey, default: []].append(item.image)
+        }
+        for pk in mergedImages.keys {
+            mergedImages[pk]?.sort { $0.t != $1.t ? $0.t < $1.t : $0.id < $1.id }
+        }
+        var mergedLinks: [String: [PageDeepLink]] = [:]
+        for (_, item) in linksById {
+            if item.pageKey.hasPrefix("b:") && blanks[String(item.pageKey.dropFirst(2))] == nil { continue }
+            mergedLinks[item.pageKey, default: []].append(item.link)
+        }
+        for pk in mergedLinks.keys {
+            mergedLinks[pk]?.sort { $0.t != $1.t ? $0.t < $1.t : $0.id < $1.id }
+        }
+        let mergedLayers = layersById.values.sorted { $0.order != $1.order ? $0.order < $1.order : $0.id < $1.id }
+
         var doc = InkDocument.empty(name: name)
         doc.pages = pages
         doc.blanks = blanks
@@ -3054,6 +3498,12 @@ final class DriveSyncManager: ObservableObject {
         doc.removed = removed
         doc.deleted = erased
         doc.texts = mergedTexts
+        doc.tapes = mergedTapes
+        doc.layers = mergedLayers
+        doc.extendedMargins = extendedMargins
+        doc.pinnedPages = pinnedPages
+        doc.images = mergedImages
+        doc.links = mergedLinks
         doc.layoutBlanks()
         return doc
     }
@@ -3078,6 +3528,18 @@ final class DriveSyncManager: ObservableObject {
             let raw = WireCodec.isGzip(bytes) ? ((try? WireCodec.gzipDecompress(bytes)) ?? bytes) : bytes
             guard let p = try? JSONDecoder().decode(WireCodec.TextBoxesLogPayload.self, from: raw) else { return nil }
             return RemoteLogEntry(texts: p.texts)
+        }
+        if name.hasPrefix("study.") && name.hasSuffix(".json.gz") {
+            let raw = WireCodec.isGzip(bytes) ? ((try? WireCodec.gzipDecompress(bytes)) ?? bytes) : bytes
+            guard let p = try? JSONDecoder().decode(WireCodec.StudyExtrasLogPayload.self, from: raw) else { return nil }
+            return RemoteLogEntry(
+                tapes: p.tapes,
+                layers: p.layers,
+                extendedMargins: p.extendedMargins,
+                pinnedPages: p.pinnedPages,
+                images: p.images,
+                links: p.links
+            )
         }
         guard let shard = WireCodec.decodePageShard(bytes) else { return nil }
         return RemoteLogEntry(key: shard.key, strokes: shard.strokes)
@@ -3124,11 +3586,79 @@ final class DriveSyncManager: ObservableObject {
             }
             out.texts = merged
         }
+        if let btp = b.tapes {
+            var merged = out.tapes ?? [:]
+            for (pk, list) in btp {
+                var cur = merged[pk] ?? []
+                for tp in list {
+                    if let idx = cur.firstIndex(where: { $0.id == tp.id }) {
+                        if tp.t > cur[idx].t { cur[idx] = tp }
+                    } else {
+                        cur.append(tp)
+                    }
+                }
+                merged[pk] = cur
+            }
+            out.tapes = merged
+        }
+        if let bly = b.layers {
+            var cur = out.layers ?? []
+            for ly in bly {
+                if let idx = cur.firstIndex(where: { $0.id == ly.id }) {
+                    if ly.t > cur[idx].t { cur[idx] = ly }
+                } else {
+                    cur.append(ly)
+                }
+            }
+            out.layers = cur
+        }
+        if let bem = b.extendedMargins {
+            var em = out.extendedMargins ?? [:]
+            for (k, spec) in bem where em[k] == nil || spec.t > em[k]!.t { em[k] = spec }
+            out.extendedMargins = em
+        }
+        if let bpp = b.pinnedPages {
+            var pp = out.pinnedPages ?? [:]
+            for (k, m) in bpp where pp[k] == nil || m.t > pp[k]!.t { pp[k] = m }
+            out.pinnedPages = pp
+        }
+        if let bim = b.images {
+            var merged = out.images ?? [:]
+            for (pk, list) in bim {
+                var cur = merged[pk] ?? []
+                for im in list {
+                    if let idx = cur.firstIndex(where: { $0.id == im.id }) {
+                        if im.t > cur[idx].t { cur[idx] = im }
+                    } else {
+                        cur.append(im)
+                    }
+                }
+                merged[pk] = cur
+            }
+            out.images = merged
+        }
+        if let bln = b.links {
+            var merged = out.links ?? [:]
+            for (pk, list) in bln {
+                var cur = merged[pk] ?? []
+                for ln in list {
+                    if let idx = cur.firstIndex(where: { $0.id == ln.id }) {
+                        if ln.t > cur[idx].t { cur[idx] = ln }
+                    } else {
+                        cur.append(ln)
+                    }
+                }
+                merged[pk] = cur
+            }
+            out.links = merged
+        }
         return out
     }
 
     private nonisolated static func sameContentStatic(_ a: InkDocument, _ b: InkDocument) -> Bool {
         if a.blanks != b.blanks || a.bookmarks != b.bookmarks || a.removed != b.removed || a.texts != b.texts { return false }
+        if a.tapes != b.tapes || a.layers != b.layers || a.extendedMargins != b.extendedMargins || a.pinnedPages != b.pinnedPages { return false }
+        if a.images != b.images || a.links != b.links { return false }
         if a.pages.count != b.pages.count { return false }
         for (k, listA) in a.pages {
             guard let listB = b.pages[k], listA.count == listB.count else { return false }

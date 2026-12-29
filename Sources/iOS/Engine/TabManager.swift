@@ -29,6 +29,10 @@ final class TabManager: ObservableObject {
     @Published var tabs: [OpenDocumentTab] = []
     /// `nil` means the Library bookshelf is currently visible; otherwise the active tab's ID.
     @Published var activeTabID: String? = nil
+    /// Secondary tab ID shown side-by-side in Split View on regular-width iPad layouts.
+    @Published var splitSecondaryTabID: String? = nil
+    /// Split ratio for the primary (left) pane, clamped to `0.28...0.72`.
+    @Published var splitRatio: CGFloat = CGFloat(SplitViewMath.defaultRatio)
 
     private let maxTabs = 8
     private let savedTabsKey = "pencilink.native.opentabs.v1"
@@ -38,6 +42,106 @@ final class TabManager: ObservableObject {
     var activeTab: OpenDocumentTab? {
         guard let aid = activeTabID else { return nil }
         return tabs.first(where: { $0.id == aid })
+    }
+
+    var splitSecondaryTab: OpenDocumentTab? {
+        guard let sid = splitSecondaryTabID, sid != activeTabID else { return nil }
+        return tabs.first(where: { $0.id == sid })
+    }
+
+    var isSplitViewOpen: Bool {
+        activeTabID != nil && splitSecondaryTab != nil
+    }
+
+    func openInSplitView(tabID: String) {
+        guard let target = tabs.first(where: { $0.id == tabID }) else { return }
+        if activeTabID == nil {
+            selectTab(target.id)
+            return
+        }
+        guard target.id != activeTabID else { return }
+        if let prevSec = splitSecondaryTabID, prevSec != target.id,
+           let oldTab = tabs.first(where: { $0.id == prevSec }) {
+            oldTab.controllerBox.vc?.setTabActive(false)
+        }
+        splitSecondaryTabID = target.id
+        target.controllerBox.vc?.setTabActive(true)
+        Haptics.selection()
+    }
+
+    func openDocumentInSplitView(
+        url: URL,
+        relativePath: String,
+        title: String? = nil,
+        isHobonichi: Bool = false,
+        isStandaloneScoped: Bool = false,
+        vault: VaultManager? = nil
+    ) {
+        let stdID = url.standardizedFileURL.resolvingSymlinksInPath().path
+        if activeTabID == nil {
+            openDocument(
+                url: url,
+                relativePath: relativePath,
+                title: title,
+                isHobonichi: isHobonichi,
+                isStandaloneScoped: isStandaloneScoped,
+                vault: vault
+            )
+            return
+        }
+        if stdID == activeTabID { return }
+        vault?.recordRecentlyOpened(relativePath)
+        if let existing = tabs.first(where: { $0.id == stdID }) {
+            openInSplitView(tabID: existing.id)
+            return
+        }
+        if tabs.count >= maxTabs,
+           let victim = tabs.first(where: { $0.id != activeTabID && $0.id != splitSecondaryTabID }) {
+            closeTab(victim.id, switchAfter: false)
+        }
+        let displayTitle = (title?.isEmpty == false)
+            ? title!
+            : url.deletingPathExtension().lastPathComponent
+        let initialToolState = NotebookToolState()
+        initialToolState.tool = AppSettings.shared.startInHandMode ? .hand : .pen
+        let tab = OpenDocumentTab(
+            id: stdID,
+            url: url,
+            relativePath: relativePath,
+            title: displayTitle,
+            isHobonichi: isHobonichi,
+            isStandaloneScoped: isStandaloneScoped,
+            controllerBox: PDFNotebookRepresentable.ControllerBox(),
+            toolState: initialToolState
+        )
+        tabs.append(tab)
+        openInSplitView(tabID: tab.id)
+        persistOpenTabs()
+    }
+
+    func swapSplitPanes() {
+        guard let aid = activeTabID, let sid = splitSecondaryTabID, aid != sid else { return }
+        activeTabID = sid
+        splitSecondaryTabID = aid
+        Haptics.selection()
+        persistOpenTabs()
+    }
+
+    func setSplitRatio(_ raw: CGFloat) {
+        splitRatio = SplitViewMath.clampCGFloatRatio(raw)
+    }
+
+    func resetSplitRatio() {
+        splitRatio = CGFloat(SplitViewMath.defaultRatio)
+    }
+
+    func closeSplitView() {
+        guard let sid = splitSecondaryTabID else { return }
+        if sid != activeTabID, let sec = tabs.first(where: { $0.id == sid }) {
+            sec.controllerBox.vc?.setTabActive(false)
+        }
+        splitSecondaryTabID = nil
+        Haptics.light()
     }
 
     func openDocument(
@@ -59,7 +163,7 @@ final class TabManager: ObservableObject {
 
         // Enforce tab cap cleanly by saving and closing the oldest inactive tab
         if tabs.count >= maxTabs,
-           let victim = tabs.first(where: { $0.id != activeTabID }) {
+           let victim = tabs.first(where: { $0.id != activeTabID && $0.id != splitSecondaryTabID }) {
             closeTab(victim.id, switchAfter: false)
         }
 
@@ -91,8 +195,26 @@ final class TabManager: ObservableObject {
         let prevID = activeTabID
         if prevID == id { return }
 
-        if let prevID, let prevTab = tabs.first(where: { $0.id == prevID }) {
+        // Selecting the currently open secondary split pane swaps panes cleanly!
+        if let id, id == splitSecondaryTabID, let prevID {
+            activeTabID = id
+            splitSecondaryTabID = prevID
+            Haptics.selection()
+            persistOpenTabs()
+            return
+        }
+
+        if let prevID, prevID != splitSecondaryTabID, let prevTab = tabs.first(where: { $0.id == prevID }) {
             prevTab.controllerBox.vc?.setTabActive(false)
+        }
+        if id == nil {
+            // Going to Library: hibernate BOTH primary and secondary split tabs to free 100% RAM!
+            if let prevID, let prevTab = tabs.first(where: { $0.id == prevID }) {
+                prevTab.controllerBox.vc?.setTabActive(false)
+            }
+            if let secID = splitSecondaryTabID, let secTab = tabs.first(where: { $0.id == secID }) {
+                secTab.controllerBox.vc?.setTabActive(false)
+            }
         }
 
         withAnimation(.spring(response: 0.26, dampingFraction: 0.88)) {
@@ -101,6 +223,9 @@ final class TabManager: ObservableObject {
 
         if let id, let nextTab = tabs.first(where: { $0.id == id }) {
             nextTab.controllerBox.vc?.setTabActive(true)
+            if let secID = splitSecondaryTabID, secID != id, let secTab = tabs.first(where: { $0.id == secID }) {
+                secTab.controllerBox.vc?.setTabActive(true)
+            }
             let hide = nextTab.toolState.hud.isScrollChromeHidden
             if chromeState.isReaderChromeHidden != hide {
                 chromeState.isReaderChromeHidden = hide
@@ -134,20 +259,29 @@ final class TabManager: ObservableObject {
         }
 
         let wasActive = (activeTabID == id)
+        let wasSecondary = (splitSecondaryTabID == id)
         var nextID: String? = activeTabID
-        if wasActive && switchAfter {
-            if tabs.count == 1 {
-                nextID = nil
-            } else if idx > 0 {
-                nextID = tabs[idx - 1].id
-            } else {
-                nextID = tabs[1].id
+        if wasSecondary {
+            splitSecondaryTabID = nil
+        } else if wasActive {
+            if let secID = splitSecondaryTabID, secID != id {
+                // Closing primary while Split View is open promotes the remaining secondary pane cleanly!
+                nextID = secID
+                splitSecondaryTabID = nil
+            } else if switchAfter {
+                if tabs.count == 1 {
+                    nextID = nil
+                } else if idx > 0 {
+                    nextID = tabs[idx - 1].id
+                } else {
+                    nextID = tabs[1].id
+                }
             }
         }
 
         withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
             tabs.remove(at: idx)
-            if switchAfter {
+            if switchAfter || wasActive {
                 activeTabID = nextID
             }
         }
@@ -171,6 +305,7 @@ final class TabManager: ObservableObject {
         withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
             tabs.removeAll()
             activeTabID = nil
+            splitSecondaryTabID = nil
         }
         persistOpenTabs()
     }
@@ -206,6 +341,7 @@ final class TabManager: ObservableObject {
         guard let idx = tabs.firstIndex(where: { $0.relativePath.lowercased() == low }) else { return }
         let oldTab = tabs[idx]
         let wasActive = (activeTabID == oldTab.id)
+        let wasSecondary = (splitSecondaryTabID == oldTab.id)
         let isHobo = oldTab.isHobonichi
         let keepTool = oldTab.toolState.tool
         let keepPage = oldTab.toolState.currentPage
@@ -238,6 +374,8 @@ final class TabManager: ObservableObject {
         tabs.insert(newTab, at: min(idx, tabs.count))
         if wasActive {
             selectTab(newTab.id)
+        } else if wasSecondary {
+            splitSecondaryTabID = newTab.id
         }
         persistOpenTabs()
     }

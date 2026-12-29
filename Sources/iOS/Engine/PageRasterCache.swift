@@ -122,7 +122,26 @@ final class PageRasterCache {
 
     // MARK: - Kernel-Purgeable FIFO Zero-Copy IOSurface Pool
 
-    /// Acquires a reusable 64-byte row-aligned `32BGRA` `IOSurfaceRef` tagged with `sRGB`,
+    /// Native screen-matched colorspace (Display P3 on wide-gamut iPad Air M1 / modern iPhones, sRGB otherwise)
+    /// so iOS skips live color-conversion passes during display scanout.
+    static let nativeDisplayColorSpace: CGColorSpace = {
+        let isP3: Bool
+        if Thread.isMainThread {
+            isP3 = UIScreen.main.traitCollection.displayGamut == .P3
+        } else {
+            var flag = false
+            DispatchQueue.main.sync {
+                flag = UIScreen.main.traitCollection.displayGamut == .P3
+            }
+            isP3 = flag
+        }
+        if isP3, let p3 = CGColorSpace(name: CGColorSpace.displayP3) {
+            return p3
+        }
+        return CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    }()
+
+    /// Acquires a reusable 64-byte row-aligned `32BGRA` `IOSurfaceRef` tagged with `nativeDisplayColorSpace`,
     /// restoring it from `kIOSurfacePurgeableVolatile` or allocating fresh if needed.
     static func allocateSurface(width: Int, height: Int) -> IOSurfaceRef? {
         shared.acquireSurface(width: width, height: height)
@@ -169,7 +188,7 @@ final class PageRasterCache {
             kIOSurfacePixelFormat: kCVPixelFormatType_32BGRA
         ]
         guard let surface = IOSurfaceCreate(props as CFDictionary) else { return nil }
-        IOSurfaceSetValue(surface, "IOSurfaceColorSpace" as CFString, CGColorSpace.sRGB)
+        IOSurfaceSetValue(surface, "IOSurfaceColorSpace" as CFString, Self.nativeDisplayColorSpace.name ?? CGColorSpace.sRGB)
 
         poolLock.lock()
         surfaceAllocations &+= 1
@@ -301,6 +320,20 @@ final class PageRasterCache {
         return nil
     }
 
+    /// Zero-decode predictive 1-page warmth: loads ONLY an already-persisted `.plz4` entry for Page N+1
+    /// from Tier-2 SSD into Tier-1 RAM cache (`0%` PDF decode CPU).
+    func warmFromSSDIntoRAMIfPresent(key: String) {
+        if ramCache.object(forKey: key as NSString) != nil { return }
+        let filename = diskFileName(for: key)
+        diskIndexLock.lock()
+        let confirmedOnSSD = diskIndexLoaded && knownDiskFiles.contains(filename)
+        diskIndexLock.unlock()
+        guard confirmedOnSSD else { return }
+        if let diskBlob = readBlobFromDisk(key: key) {
+            ramCache.setObject(diskBlob, forKey: key as NSString, cost: max(1024, diskBlob.lz4Data.count))
+        }
+    }
+
     // MARK: - Store (Compress IOSurface -> Tier-1 RAM + Async Tier-2 SSD)
 
     func store(surface: IOSurfaceRef, zoomScale: CGFloat, key: String) {
@@ -356,6 +389,11 @@ final class PageRasterCache {
         reusableDecodeScratchPtr?.deallocate()
         reusableDecodeScratchPtr = nil
         decodeLock.unlock()
+    }
+
+    /// Drains queued background SSD writes deterministically (used by XCTest suites to avoid timing sleeps).
+    func waitForPendingDiskWritesForTesting() {
+        diskQueue.sync {}
     }
 
     func clearAllCaches(completion: (() -> Void)? = nil) {
@@ -521,6 +559,7 @@ final class PageRasterCache {
         if alreadyOnDisk { return }
 
         let url = diskDirURL.appendingPathComponent(filename, isDirectory: false)
+        try? FileManager.default.createDirectory(at: diskDirURL, withIntermediateDirectories: true)
         var data = Data(capacity: Self.headerSize + blob.lz4Data.count)
         appendLE(&data, Self.diskMagic)
         appendLE(&data, Self.diskFormatVersion)

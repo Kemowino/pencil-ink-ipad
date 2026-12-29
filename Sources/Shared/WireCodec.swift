@@ -72,6 +72,7 @@ enum WireCodec {
         var bs: Int?
         var sh: String?
         var st: Int?
+        var lid: String?
 
         init(from stroke: InkStroke) {
             self.id = stroke.id
@@ -84,10 +85,11 @@ enum WireCodec {
             self.bs = (stroke._bakedSmooth == true) ? 1 : nil
             self.sh = stroke._smartShape
             self.st = (stroke.straight == true) ? 1 : nil
+            self.lid = (stroke.layerId == nil || stroke.layerId == "" || stroke.layerId == "default") ? nil : stroke.layerId
         }
 
         enum CodingKeys: String, CodingKey {
-            case id, t, tool, style, color, size, d, bs, sh, st
+            case id, t, tool, style, color, size, d, bs, sh, st, lid
         }
 
         init(from decoder: Decoder) throws {
@@ -112,6 +114,8 @@ enum WireCodec {
             if let v = try? c.decode(Int.self, forKey: .st) { st = v }
             else if let b = try? c.decode(Bool.self, forKey: .st) { st = b ? 1 : 0 }
             else { st = nil }
+            let rawLid = try? c.decode(String.self, forKey: .lid)
+            lid = (rawLid == nil || rawLid == "" || rawLid == "default") ? nil : rawLid
         }
 
         func expand() -> InkStroke? {
@@ -128,7 +132,8 @@ enum WireCodec {
                 _bakedSmooth: (bs == 1) ? true : nil,
                 _smoothLevel: nil,
                 _sens: nil,
-                _smartShape: sh
+                _smartShape: sh,
+                layerId: lid
             )
         }
     }
@@ -217,6 +222,49 @@ enum WireCodec {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             v = (try? c.decode(Int.self, forKey: .v)) ?? 1
             texts = (try? c.decode([String: [InkTextBox]].self, forKey: .texts)) ?? [:]
+        }
+    }
+
+    struct StudyExtrasLogPayload: Codable {
+        var v: Int
+        var tapes: [String: [StudyTapeItem]]
+        var layers: [AnnotationLayer]
+        var extendedMargins: [String: ExtendedMarginSpec]
+        var pinnedPages: [String: PageMark]
+        var images: [String: [InkImageItem]]
+        var links: [String: [PageDeepLink]]
+
+        init(
+            v: Int = 1,
+            tapes: [String: [StudyTapeItem]] = [:],
+            layers: [AnnotationLayer] = [],
+            extendedMargins: [String: ExtendedMarginSpec] = [:],
+            pinnedPages: [String: PageMark] = [:],
+            images: [String: [InkImageItem]] = [:],
+            links: [String: [PageDeepLink]] = [:]
+        ) {
+            self.v = v
+            self.tapes = tapes
+            self.layers = layers
+            self.extendedMargins = extendedMargins
+            self.pinnedPages = pinnedPages
+            self.images = images
+            self.links = links
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case v, tapes, layers, extendedMargins, pinnedPages, images, links
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            v = (try? c.decode(Int.self, forKey: .v)) ?? 1
+            tapes = (try? c.decode([String: [StudyTapeItem]].self, forKey: .tapes)) ?? [:]
+            layers = (try? c.decode([AnnotationLayer].self, forKey: .layers)) ?? []
+            extendedMargins = (try? c.decode([String: ExtendedMarginSpec].self, forKey: .extendedMargins)) ?? [:]
+            pinnedPages = (try? c.decode([String: PageMark].self, forKey: .pinnedPages)) ?? [:]
+            images = (try? c.decode([String: [InkImageItem]].self, forKey: .images)) ?? [:]
+            links = (try? c.decode([String: [PageDeepLink]].self, forKey: .links)) ?? [:]
         }
     }
 
