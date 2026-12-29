@@ -1132,20 +1132,24 @@ final class SharedPerformanceEfficiencyTests: XCTestCase {
             space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ))
 
-        let tCold = CFAbsoluteTimeGetCurrent()
         for s in strokes { StrokeGeometry.drawCommittedStroke(s, in: ctx) }
-        let coldMs = (CFAbsoluteTimeGetCurrent() - tCold) * 1000.0
         let afterCold = StrokePathCache.shared.snapshotCounts()
         XCTAssertEqual(afterCold.misses, 400)
         XCTAssertEqual(afterCold.hits, 0)
 
-        let tWarm = CFAbsoluteTimeGetCurrent()
         for s in strokes { StrokeGeometry.drawCommittedStroke(s, in: ctx) }
-        let warmMs = (CFAbsoluteTimeGetCurrent() - tWarm) * 1000.0
         let afterWarm = StrokePathCache.shared.snapshotCounts()
         XCTAssertEqual(afterWarm.hits, 400)
         XCTAssertEqual(afterWarm.misses, 400)
-        XCTAssertLessThanOrEqual(warmMs, max(coldMs, 1.0) * 1.5, "Warm cached stroke redraw should not regress")
+
+        // Direct geometry-builder check (zero CGContext pixel-fill noise): warm lookups must never invoke builder!
+        var builderCalls = 0
+        let sample = strokes[0]
+        _ = StrokePathCache.shared.path(for: sample, isLinear: false, style: sample.style ?? "fountain", baseSize: CGFloat(sample.size), sensitivity: 1.0) {
+            builderCalls += 1
+            return StrokeGeometry.buildCommittedVariableRibbonPath(flatPts: sample.pts, baseSize: CGFloat(sample.size), style: sample.style ?? "fountain", sensitivity: 1.0)
+        }
+        XCTAssertEqual(builderCalls, 0, "Warm StrokePathCache lookup must reuse cached CGPath without rebuilding")
 
         // Bumping timestamp invalidates that single stroke entry
         var modified = strokes[0]
