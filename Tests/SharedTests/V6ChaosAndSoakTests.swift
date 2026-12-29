@@ -489,4 +489,50 @@ final class V6ChaosAndSoakTests: XCTestCase {
             }
         }
     }
+
+    func testStudyOnlyBooksHasAnyContentAndWALBaselineAfterRemoteMerge() throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("v6-studyonly-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        // Each study-extra-only book (zero strokes & zero texts) must report hasStudyExtras & hasAnyContent == true
+        let variants: [(String, (inout InkDocument) -> Void)] = [
+            ("tapes", { $0.tapes["1"] = [StudyTapeItem(id: "t1", t: 10, x: 10, y: 10, w: 60, h: 20, color: "#e8a838")] }),
+            ("images", { $0.images["1"] = [InkImageItem(id: "im1", t: 10, x: 10, y: 10, w: 80, h: 60)] }),
+            ("links", { $0.links["1"] = [PageDeepLink(id: "lk1", t: 10, x: 10, y: 10, label: "P.2", targetPageKey: "2")] }),
+            ("layers", { _ = StudyToolsEngine.addLayer(name: "Notes", to: &$0) }),
+            ("pinned", { _ = StudyToolsEngine.togglePinnedPage(forPageKey: "1", in: &$0) }),
+            ("extMargin", { _ = StudyToolsEngine.toggleExtendedMargin(forPageKey: "1", in: &$0) })
+        ]
+        for (name, mutate) in variants {
+            var doc = InkDocument.empty(name: "\(name).pdf")
+            XCTAssertFalse(doc.hasStudyExtras)
+            XCTAssertFalse(doc.hasAnyContent)
+            mutate(&doc)
+            XCTAssertTrue(doc.hasStudyExtras, "\(name) must set hasStudyExtras")
+            XCTAssertTrue(doc.hasAnyContent, "\(name) must set hasAnyContent")
+            let pdfURL = tmpDir.appendingPathComponent("\(name).pdf")
+            try doc.save(for: pdfURL)
+            let reloaded = InkDocument.load(for: pdfURL)
+            XCTAssertTrue(reloaded.hasStudyExtras, "\(name) must reload with hasStudyExtras")
+            XCTAssertTrue(reloaded.hasAnyContent, "\(name) must reload with hasAnyContent")
+        }
+
+        // Updating walBaselineDoc after a remote merge ensures next local stroke emits ONLY 1 WAL entry
+        let localBefore = InkDocument.empty(name: "Merge.pdf")
+        var remoteMerged = localBefore
+        remoteMerged.pages["1"] = [
+            InkStroke(id: "rem-1", t: 100, tool: "pen", style: "ball", color: "#1c1c1e", size: 2.0, pts: [10, 10, 0.5, 40, 10, 0.5], straight: false, _bakedSmooth: true, _smoothLevel: 3, _sens: 1.0, _smartShape: nil),
+            InkStroke(id: "rem-2", t: 101, tool: "pen", style: "ball", color: "#1c1c1e", size: 2.0, pts: [10, 20, 0.5, 40, 20, 0.5], straight: false, _bakedSmooth: true, _smoothLevel: 3, _sens: 1.0, _smartShape: nil)
+        ]
+        let walBaselineAfterMerge = remoteMerged
+        var afterOneLocalEdit = remoteMerged
+        afterOneLocalEdit.pages["1"]?.append(
+            InkStroke(id: "loc-1", t: 200, tool: "pen", style: "ball", color: "#007aff", size: 2.0, pts: [10, 30, 0.5, 40, 30, 0.5], straight: false, _bakedSmooth: true, _smoothLevel: 3, _sens: 1.0, _smartShape: nil)
+        )
+        let deltas = try XCTUnwrap(InkWALStore.computeDelta(from: walBaselineAfterMerge, to: afterOneLocalEdit))
+        XCTAssertEqual(deltas.count, 1)
+        XCTAssertEqual(deltas[0].op, "addStroke")
+        XCTAssertEqual(deltas[0].stroke?.id, "loc-1")
+    }
 }

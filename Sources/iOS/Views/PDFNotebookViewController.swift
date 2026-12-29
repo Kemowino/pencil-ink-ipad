@@ -1996,6 +1996,7 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
                     || !loaded.removed.isEmpty
                     || !loaded.texts.isEmpty
                     || !loaded.deleted.isEmpty
+                    || loaded.hasStudyExtras
                 if hasLoadedContent {
                     self.applyRemoteMergedDocument(loaded)
                 }
@@ -5666,9 +5667,15 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
             }
         }
 
-        let structureChanged = (inkDoc.blanks != combined.blanks || inkDoc.removed != combined.removed)
+        let structureChanged = (inkDoc.blanks != combined.blanks
+            || inkDoc.removed != combined.removed
+            || inkDoc.extendedMargins != combined.extendedMargins)
         let oldPages = inkDoc.pages
         let oldTexts = inkDoc.texts
+        let oldTapes = inkDoc.tapes
+        let oldImages = inkDoc.images
+        let oldLinks = inkDoc.links
+        let layersChanged = (inkDoc.layers != combined.layers)
         inkDoc = combined
 
         if structureChanged {
@@ -5679,18 +5686,46 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
             let hidden = lassoSelection?.hiddenStrokeIDs ?? []
             let activeTextID = activeTextEditor?.originalBox?.id
             for pv in mountedPageViews.values {
-                let newStrokes = inkDoc.pages[pv.pageKey] ?? []
-                let oldStrokes = oldPages[pv.pageKey] ?? []
-                if newStrokes.count != oldStrokes.count || Set(newStrokes.map { $0.id }) != Set(oldStrokes.map { $0.id }) {
-                    pv.setStrokes(newStrokes, hiddenIDs: (lassoSelection?.pageKey == pv.pageKey) ? hidden : [])
+                let key = pv.pageKey
+                let newStrokes = inkDoc.pages[key] ?? []
+                let oldStrokes = oldPages[key] ?? []
+                if layersChanged || newStrokes.count != oldStrokes.count || Set(newStrokes.map { $0.id }) != Set(oldStrokes.map { $0.id }) {
+                    pv.setStrokes(
+                        StudyToolsEngine.visibleStrokes(forPageKey: key, in: inkDoc),
+                        hiddenIDs: (lassoSelection?.pageKey == key) ? hidden : []
+                    )
                 }
-                let newTexts = inkDoc.texts[pv.pageKey] ?? []
-                let oldT = oldTexts[pv.pageKey] ?? []
-                if newTexts != oldT {
-                    pv.setTextBoxes(newTexts, hiddenID: (activeTextEditor?.pageKey == pv.pageKey) ? activeTextID : nil)
+                let newTexts = inkDoc.texts[key] ?? []
+                let oldT = oldTexts[key] ?? []
+                if layersChanged || newTexts != oldT {
+                    pv.setTextBoxes(
+                        StudyToolsEngine.visibleTextBoxes(forPageKey: key, in: inkDoc),
+                        hiddenID: (activeTextEditor?.pageKey == key) ? activeTextID : nil
+                    )
+                }
+                let newTapes = inkDoc.tapes[key] ?? []
+                if newTapes != (oldTapes[key] ?? []) {
+                    pv.setTapes(newTapes)
+                }
+                let newImages = inkDoc.images[key] ?? []
+                if layersChanged || newImages != (oldImages[key] ?? []) {
+                    pv.setImages(
+                        StudyToolsEngine.visibleImages(forPageKey: key, in: inkDoc),
+                        pdfURL: pdfURL,
+                        selectedID: (selectedImagePageKey == key) ? selectedImageID : nil,
+                        isCropping: isCroppingImage
+                    )
+                }
+                let newLinks = inkDoc.links[key] ?? []
+                if newLinks != (oldLinks[key] ?? []) {
+                    pv.setLinks(newLinks)
                 }
             }
             syncDocumentMetadataToUI()
+        }
+        walBaselineDoc = inkDoc
+        if !isDirty {
+            hasUncompactedWAL = false
         }
     }
 

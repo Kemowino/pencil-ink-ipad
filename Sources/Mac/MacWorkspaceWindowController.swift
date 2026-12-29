@@ -1219,6 +1219,8 @@ final class MacWorkspaceWindowController: NSWindowController,
                 }
             )
             updateHobonichiRibbonState()
+            updatePinnedPagesBar()
+            sidebarVC.updateAnnotated(currentAnnotatedItems(for: session))
             updatePageIndicatorAndBookmarkUI()
             startSmartDriveSync(for: session)
             window?.makeFirstResponder(canvasView)
@@ -1508,6 +1510,7 @@ final class MacWorkspaceWindowController: NSWindowController,
                 || !loaded.removed.isEmpty
                 || !loaded.texts.isEmpty
                 || !loaded.deleted.isEmpty
+                || loaded.hasStudyExtras
             var docForBuild = hasContent ? loaded : baseDoc
             if docForBuild.name.isEmpty { docForBuild.name = rel }
             let built = MacVirtualPDFBuilder.build(from: pdfURL, inkDoc: &docForBuild)
@@ -1519,7 +1522,10 @@ final class MacWorkspaceWindowController: NSWindowController,
                 guard self.tabs.contains(where: { $0 === session }) else { return }
 
                 session.isInitialInkLoaded = true
-                let hasLocalEdits = session.isDirty || !session.inkDoc.pages.isEmpty || !session.inkDoc.texts.isEmpty
+                let hasLocalEdits = session.isDirty
+                    || !session.inkDoc.pages.isEmpty
+                    || !session.inkDoc.texts.isEmpty
+                    || session.inkDoc.hasStudyExtras
                 if !hasLocalEdits {
                     session.inkDoc = docForBuild
                     session.walBaselineDoc = docForBuild
@@ -1644,7 +1650,9 @@ final class MacWorkspaceWindowController: NSWindowController,
             }
         }
 
-        let structureChanged = (session.inkDoc.blanks != combined.blanks || session.inkDoc.removed != combined.removed)
+        let structureChanged = (session.inkDoc.blanks != combined.blanks
+            || session.inkDoc.removed != combined.removed
+            || session.inkDoc.extendedMargins != combined.extendedMargins)
         let curIdx = (activeTabID == session.id) ? canvasView.currentPageIndex : session.savedPageIndex
         session.inkDoc = combined
 
@@ -1657,7 +1665,14 @@ final class MacWorkspaceWindowController: NSWindowController,
         } else if activeTabID == session.id {
             canvasView.refreshAllMountedOverlays()
             sidebarVC.updateBookmarks(currentBookmarkItems(for: session))
+            sidebarVC.updateAnnotated(currentAnnotatedItems(for: session))
+            updatePinnedPagesBar()
+            updateHobonichiRibbonState()
             updatePageIndicatorAndBookmarkUI()
+        }
+        session.walBaselineDoc = session.inkDoc
+        if !session.isDirty {
+            session.hasUncompactedWAL = false
         }
     }
 

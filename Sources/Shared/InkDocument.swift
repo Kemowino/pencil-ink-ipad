@@ -660,15 +660,12 @@ struct InkDocument: Codable, Sendable {
     }
 
     var hasAnyContent: Bool {
+        if hasStudyExtras { return true }
         if pages.values.contains(where: { !$0.isEmpty }) { return true }
         if !blanks.isEmpty { return true }
         if bookmarks.values.contains(where: { $0.on }) || bookmarks["__hobo__"] != nil { return true }
         if removed.values.contains(where: { $0.on }) { return true }
         if texts.values.contains(where: { !$0.isEmpty }) { return true }
-        if tapes.values.contains(where: { !$0.isEmpty }) { return true }
-        if images.values.contains(where: { !$0.isEmpty }) { return true }
-        if links.values.contains(where: { !$0.isEmpty }) { return true }
-        if !layers.isEmpty || !extendedMargins.isEmpty || pinnedPages.values.contains(where: { $0.on }) { return true }
         return false
     }
 
