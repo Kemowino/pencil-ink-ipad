@@ -518,6 +518,11 @@ final class MacZeroScrollCanvasView: NSView {
         layer?.addSublayer(pagePillLayer)
     }
 
+    /// Exposes whether the detachable trackpad `CFRunLoopObserver` is currently attached (expected `false` at idle).
+    var isScrollCommitObserverAttachedForTesting: Bool {
+        scrollCommitObserver != nil
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if window == nil {
@@ -526,7 +531,6 @@ final class MacZeroScrollCanvasView: NSView {
             cancelSettleTimer()
         } else {
             refreshCachedDisplayProperties()
-            installScrollCommitObserverIfNeeded()
         }
     }
 
@@ -878,7 +882,7 @@ final class MacZeroScrollCanvasView: NSView {
     /// so macOS enters 100% App Nap (0.00% CPU, 0 wakeups/s).
     func handleWindowVisibilityChanged(visible: Bool) {
         if !visible {
-            needsImmediateScrollCommit = false
+            uninstallScrollCommitObserver()
             pauseDisplayLink()
             cancelSubframeFlushTimer()
             cancelSettleTimer()
@@ -898,6 +902,7 @@ final class MacZeroScrollCanvasView: NSView {
 
     /// Cancels all pending work and returns 100% of mounted & cached `IOSurface`s to `MacIOSurfacePool`.
     func hibernate() {
+        uninstallScrollCommitObserver()
         teardownDisplayLink()
         cancelSubframeFlushTimer()
         cancelSettleTimer()
@@ -916,6 +921,7 @@ final class MacZeroScrollCanvasView: NSView {
         CATransaction.commit()
         resetAutoHideChrome(hidden: false)
         teardownAllActivePages()
+        pdfDocument = nil
         renderer.hibernate()
     }
 
@@ -1624,12 +1630,13 @@ final class MacZeroScrollCanvasView: NSView {
             return wouldMove
         }
 
-        // Precise trackpad path: ZERO CADisplayLink!
+        // Precise trackpad path: ZERO CADisplayLink, observer attached only during active scroll!
         if wouldMove {
             pendingPreciseDX += effDX
             pendingPreciseDY += effDY
             if gestureEnded { pendingGestureEnded = true }
-            if scrollCommitObserver != nil {
+            if window != nil {
+                installScrollCommitObserverIfNeeded()
                 needsImmediateScrollCommit = true
             } else {
                 commitImmediateTrackpadScroll()
@@ -2287,6 +2294,9 @@ final class MacZeroScrollCanvasView: NSView {
                 return
             }
             self.smoothedVelocityVPPerSec = 0
+            if !self.displayLinkActive && !self.needsImmediateScrollCommit && abs(self.pendingPreciseDX) < 0.05 && abs(self.pendingPreciseDY) < 0.05 {
+                self.uninstallScrollCommitObserver()
+            }
             if !self.retinaUpgradedForCurrentStop {
                 self.retinaUpgradedForCurrentStop = true
                 if self.overlaysHaveGPUOffset {
@@ -2295,11 +2305,33 @@ final class MacZeroScrollCanvasView: NSView {
                 self.reconcileVisiblePages(tier: .retina, allowVelocitySkip: false, forceOverlayCheck: false)
                 self.updateCurrentPageFromViewport(forceNotify: true, updateToolbar: true)
                 MacIOSurfacePool.shared.markIdleSurfacesVolatile()
+                self.triggerNextPageSSDWarmIfNeeded()
             }
             self.scheduleScrollbarFadeAndPersist()
         }
         settleTimer = t
         t.resume()
+    }
+
+    private func triggerNextPageSSDWarmIfNeeded() {
+        guard PowerGovernor.shared.budget.allowOffscreenPrefetch,
+              !isHobonichi,
+              let (_, _, _, visHi) = computeVisiblePageRange() else { return }
+        let nextIdx = visHi + 1
+        guard nextIdx >= 0 && nextIdx < slots.count && nextIdx < pageFrames.count else { return }
+        let nextSlot = slots[nextIdx]
+        let viewSz = pageFrames[nextIdx].size
+        let fitScale = computeFitScaleFactor()
+        let isZoomedIn = scaleFactor > (fitScale * 1.15)
+        let (pw, ph) = MacProgressivePDFRenderer.retinaPixelSize(forViewSize: viewSz, backingScale: cachedBackingScale, isZoomedIn: isZoomedIn)
+        renderer.warmNextPageFromSSDIfAvailable(
+            slot: nextSlot,
+            isHobonichi: isHobonichi,
+            pixelW: pw,
+            pixelH: ph,
+            highQuality: MacPreferences.shared.highQualityImages,
+            paperMode: MacPreferences.shared.paperMode
+        )
     }
 
     private func scheduleScrollbarFadeAndPersist() {

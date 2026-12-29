@@ -740,6 +740,9 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
     private var undoStack: [UndoAction] = []
     private var redoStack: [UndoAction] = []
     private var saveWorkItem: DispatchWorkItem?
+    private var compactWorkItem: DispatchWorkItem?
+    private var walBaselineDoc: InkDocument?
+    private var hasUncompactedWAL: Bool = false
     private let saveQueue = DispatchQueue(label: "com.pencilink.ios.save", qos: .utility)
     private var inFlightSaveCount = 0
     private var isDirty = false
@@ -785,6 +788,8 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
 
     deinit {
         stopLaserLoop()
+        compactWorkItem?.cancel()
+        compactWorkItem = nil
         idleCheckTimer?.cancel()
         idleCheckTimer = nil
         zoomSettleWorkItem?.cancel()
@@ -1217,6 +1222,7 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
 
     private func evictOffscreenBitmaps(keepOnlyVisible: Bool) {
         PageRasterCache.shared.removeAllRAM()
+        StrokePathCache.shared.purge()
         syncManager?.trimInMemoryCaches(keeping: relativePath)
         renderQueue.async { [weak self] in
             self?.renderQueueCGDoc = nil
@@ -1977,6 +1983,7 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             var loaded = InkDocument.load(for: url)
             if loaded.name.isEmpty { loaded.name = rel }
+            let walBytes = InkWALStore.walFileSize(for: url)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.isInitialInkLoaded = true
@@ -1989,6 +1996,8 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
                 if hasLoadedContent {
                     self.applyRemoteMergedDocument(loaded)
                 }
+                self.walBaselineDoc = self.inkDoc
+                self.hasUncompactedWAL = (walBytes > 0)
                 if let restorePage = self.pendingSavedPageRestore {
                     self.pendingSavedPageRestore = nil
                     if restorePage > 1 && restorePage <= self.pageSlots.count && self.toolState.currentPage != restorePage {
@@ -2805,7 +2814,16 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
             }
         }
 
-        // All visible base pages are rendered — if settled & zoomed in (>1.32x), sharpen ONLY the visible crop!
+        // All visible base pages are rendered — opportunistically warm ONLY Page N+1 from SSD into RAM (0% PDF decode CPU!)
+        if isSettled && powerBudget.allowOffscreenPrefetch && visRange.upperBound < pageSlots.count {
+            let nextSlot = pageSlots[visRange.upperBound]
+            let nextKey = pageCacheKey(for: nextSlot.key, mode: currentReadingMode, quality: quality)
+            prefetchQueue.async {
+                PageRasterCache.shared.warmFromSSDIntoRAMIfPresent(key: nextKey)
+            }
+        }
+
+        // If settled & zoomed in (>1.32x), sharpen ONLY the visible crop!
         if isSettled && isZoomedIn && powerBudget.allowZoomCropUpgrades {
             pumpZoomDetailIfNeeded(visRange: visRange, visibleInDoc: visibleInDoc, zoom: zoom)
         }
@@ -3594,6 +3612,9 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
     func exportAnnotatedPDF() {
         commitActiveTextBox()
         clearLassoSelection(commitFirst: true)
+        if isDirty || hasUncompactedWAL {
+            saveNow(flushDriveImmediately: false, forceFullCompaction: true)
+        }
         let slots = pageSlots
         guard !slots.isEmpty else { return }
         let doc = lazyPDFDoc
@@ -5408,7 +5429,7 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         }
         stopLaserLoop()
         cancelHoldTimer()
-        if isDirty && activeTextEditor == nil {
+        if (isDirty || hasUncompactedWAL) && activeTextEditor == nil {
             saveNow(flushDriveImmediately: true)
         }
         if inFlightSaveCount > 0 {
@@ -5470,10 +5491,10 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
     }
 
     /// Foreground-only Adaptive Changes-API Pulse (~300 B when idle, 0 folder scans when unchanged!):
-    /// - Active collaboration (stages 0..4): every 6s -> sub-10s cross-device sync!
-    /// - Calm (stages 5..8): every 15s
-    /// - Idle (stages 9..12): every 45s
-    /// - Deep idle (stage 13+): every 180s (pauses completely when inactive/backgrounded or while writing!)
+    /// - Active collaboration (stages 0..3): every 6s -> sub-10s cross-device sync!
+    /// - Calm (stages 4..6): every 15s
+    /// - Idle (stages 7..9): every 45s
+    /// - Standby cutoff (stage >= 10): cancels timer completely (0.00 wakeups/hr!) until a real event wakes sync.
     private func scheduleNextIdleCheck(stage: Int) {
         idleCheckTimer?.cancel()
         idleCheckTimer = nil
@@ -5481,12 +5502,12 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
               AppSettings.shared.syncMode == .smart,
               let sm = syncManager, sm.config.isConnected, sm.config.autoSync else { return }
 
-        let baseDelay: TimeInterval
-        if stage < 5 { baseDelay = 6.0 }
-        else if stage < 9 { baseDelay = 15.0 }
-        else if stage < 13 { baseDelay = 45.0 }
-        else { baseDelay = 180.0 }
-        let delaySec = max(6, Int((baseDelay * PowerGovernor.shared.budget.syncIntervalMultiplier).rounded()))
+        guard let delaySec = SyncStandbyPolicy.nextDelaySeconds(
+            stage: stage,
+            multiplier: PowerGovernor.shared.budget.syncIntervalMultiplier
+        ) else {
+            return
+        }
         let leewaySec = max(1, min(15, delaySec / 3))
 
         let t = DispatchSource.makeTimerSource(queue: .main)
@@ -5507,7 +5528,7 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
                     return
                 }
                 guard sm.isOnline else {
-                    self.scheduleNextIdleCheck(stage: min(stage + 1, 14))
+                    self.scheduleNextIdleCheck(stage: stage + 1)
                     return
                 }
                 let check = await sm.checkDriveChangesLightly(forBookRelativePath: self.relativePath)
@@ -5517,7 +5538,7 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
                         self?.scheduleNextIdleCheck(stage: 0)
                     }
                 case .noChanges, .vaultStructureChanged, .failed:
-                    self.scheduleNextIdleCheck(stage: min(stage + 1, 14))
+                    self.scheduleNextIdleCheck(stage: stage + 1)
                 }
             }
         }
@@ -5549,6 +5570,9 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
             onComplete?(false)
             return
         }
+        if isDirty || hasUncompactedWAL {
+            saveNow(flushDriveImmediately: false, forceFullCompaction: true)
+        }
         let snap = inkDoc
         let url = pdfURL
         let rel = relativePath
@@ -5571,6 +5595,9 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
                     if !silent { self.toolState.showToast("Synced remote updates") }
                 } else if !silent {
                     self.toolState.showToast("Up to date with Google Drive")
+                }
+                if onComplete == nil && self.isTabActive {
+                    self.scheduleNextIdleCheck(stage: 0)
                 }
                 onComplete?(changed)
             } else {
@@ -5651,20 +5678,85 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
         }
     }
 
-    func saveNow(flushDriveImmediately: Bool = false) {
+    private func scheduleWALCompaction() {
+        compactWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.compactWorkItem = nil
+            guard self.hasUncompactedWAL else { return }
+            self.saveNow(flushDriveImmediately: false, forceFullCompaction: true)
+        }
+        compactWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 45.0, execute: item)
+    }
+
+    func saveNow(flushDriveImmediately: Bool = false, forceFullCompaction: Bool = false) {
         saveWorkItem?.cancel()
         saveWorkItem = nil
-        guard isDirty else { return }
+        let needsWork = isDirty || ((forceFullCompaction || flushDriveImmediately) && hasUncompactedWAL)
+        guard needsWork else { return }
         if !isInitialInkLoaded {
             pendingSaveAfterInitialLoad = true
             return
         }
+        let wasDirty = isDirty
         isDirty = false
         var snapshot = inkDoc
         snapshot.name = relativePath
         let docToSave = snapshot
         let targetURL = pdfURL
         let rel = relativePath
+
+        let shouldFullCompact = forceFullCompaction || flushDriveImmediately
+        if !shouldFullCompact,
+           let base = walBaselineDoc,
+           let deltas = InkWALStore.computeDelta(from: base, to: docToSave) {
+            if deltas.isEmpty {
+                return
+            }
+            walBaselineDoc = docToSave
+            hasUncompactedWAL = true
+            inFlightSaveCount += 1
+            saveQueue.async { [weak self] in
+                var writeError: Error?
+                do {
+                    try InkWALStore.append(deltas, for: targetURL)
+                } catch {
+                    writeError = error
+                }
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.inFlightSaveCount = max(0, self.inFlightSaveCount - 1)
+                    if writeError != nil {
+                        self.isDirty = true
+                        self.walBaselineDoc = base
+                        self.toolState.showToast("Could not save changes")
+                        return
+                    }
+                    self.toolState.saveStatus = "Saved"
+                    self.scheduleWALCompaction()
+                    guard let sm = self.syncManager,
+                          sm.config.isConnected,
+                          sm.config.autoSync,
+                          AppSettings.shared.syncMode == .smart,
+                          self.activePageView == nil && self.activeTextEditor == nil else { return }
+                    sm.scheduleBookSync(
+                        pdfURL: targetURL,
+                        relativePath: rel,
+                        delaySeconds: 1.6,
+                        localDocProvider: { [weak self] in self?.inkDoc ?? docToSave },
+                        onMerged: { [weak self] merged in self?.applyRemoteMergedDocument(merged) }
+                    )
+                    self.scheduleNextIdleCheck(stage: 0)
+                }
+            }
+            return
+        }
+
+        compactWorkItem?.cancel()
+        compactWorkItem = nil
+        walBaselineDoc = docToSave
+        hasUncompactedWAL = false
         inFlightSaveCount += 1
         saveQueue.async { [weak self] in
             var saveError: Error?
@@ -5677,7 +5769,8 @@ final class PDFNotebookViewController: UIViewController, UIScrollViewDelegate, U
                 guard let self else { return }
                 self.inFlightSaveCount = max(0, self.inFlightSaveCount - 1)
                 if saveError != nil {
-                    self.isDirty = true
+                    if wasDirty { self.isDirty = true }
+                    self.hasUncompactedWAL = true
                     self.toolState.showToast("Could not save changes")
                     return
                 }

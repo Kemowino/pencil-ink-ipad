@@ -152,3 +152,27 @@ final class PowerGovernor {
         }
     }
 }
+
+/// Shared finite idle-sync backoff schedule reaching true **0.00 wakeups/hr** standby after ~3–4 minutes
+/// with zero local edits and zero remote Drive changes.
+enum SyncStandbyPolicy {
+    /// First stage where idle polling cancels completely and returns `nil`.
+    static let standbyCutoffStage = 10
+
+    /// Returns the delay (in seconds) until the next lightweight Changes-API pulse,
+    /// or `nil` once the app should cancel its timer and enter zero-wakeup standby.
+    static func nextDelaySeconds(stage: Int, multiplier: Double = 1.0) -> Int? {
+        let s = max(0, stage)
+        let baseDelay: Int
+        if s < 4 {
+            baseDelay = 6
+        } else if s < 7 {
+            baseDelay = 15
+        } else if s < standbyCutoffStage {
+            baseDelay = 45
+        } else {
+            return nil
+        }
+        return max(6, Int((Double(baseDelay) * max(0.5, multiplier)).rounded()))
+    }
+}

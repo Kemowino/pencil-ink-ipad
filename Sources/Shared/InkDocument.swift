@@ -817,9 +817,14 @@ struct InkDocument: Codable, Sendable {
 
     static func load(for pdfURL: URL) -> InkDocument {
         let url = sidecarURL(for: pdfURL)
-        // Fast-path: avoid NSFileCoordinator XPC wakeup on fresh textbooks without an `.ink.json` sidecar!
+        let walExists = FileManager.default.fileExists(atPath: InkWALStore.walURL(for: pdfURL).path)
+        // Fast-path: avoid NSFileCoordinator XPC wakeup on fresh textbooks without `.ink.json` or `.ink.wal`!
         if !FileManager.default.fileExists(atPath: url.path) {
-            return .empty(name: pdfURL.lastPathComponent)
+            var doc = InkDocument.empty(name: pdfURL.lastPathComponent)
+            if walExists {
+                InkWALStore.replay(into: &doc, for: pdfURL)
+            }
+            return doc
         }
         var loadedData: Data?
         var coordError: NSError?
@@ -832,11 +837,17 @@ struct InkDocument: Codable, Sendable {
         if loadedData == nil, FileManager.default.fileExists(atPath: url.path) {
             loadedData = try? Data(contentsOf: url)
         }
-        guard let data = loadedData,
-              let decoded = try? JSONDecoder().decode(InkDocument.self, from: data) else {
-            return .empty(name: pdfURL.lastPathComponent)
+        var doc: InkDocument
+        if let data = loadedData,
+           let decoded = try? JSONDecoder().decode(InkDocument.self, from: data) {
+            doc = decoded
+        } else {
+            doc = .empty(name: pdfURL.lastPathComponent)
         }
-        return decoded
+        if walExists {
+            InkWALStore.replay(into: &doc, for: pdfURL)
+        }
+        return doc
     }
 
     func save(for pdfURL: URL) throws {
@@ -873,6 +884,7 @@ struct InkDocument: Codable, Sendable {
                 throw writeError ?? coordError ?? error
             }
         }
+        InkWALStore.deleteWAL(for: pdfURL)
     }
 }
 

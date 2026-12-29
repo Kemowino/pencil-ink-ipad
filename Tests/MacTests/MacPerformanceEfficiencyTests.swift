@@ -278,4 +278,33 @@ final class MacPerformanceEfficiencyTests: XCTestCase {
         XCTAssertEqual(card.layer?.shadowOpacity ?? 0, 0)
         XCTAssertEqual(ribbon.layer?.shadowOpacity ?? 0, 0)
     }
+
+    @MainActor
+    func testMacDetachableScrollObserverAndICCColorSpaceTagging() {
+        let canvas = MacZeroScrollCanvasView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
+        XCTAssertFalse(canvas.isScrollCommitObserverAttachedForTesting, "RunLoop observer must stay detached at idle")
+        canvas.hibernate()
+        XCTAssertFalse(canvas.isScrollCommitObserverAttachedForTesting, "RunLoop observer must detach on hibernate")
+
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
+        XCTAssertEqual(MacIOSurfacePool.colorSpaceKey(for: srgb), CGColorSpace.sRGB as String)
+        if let surf = MacIOSurfacePool.shared.acquire(tier: .draft, width: 64, height: 64, colorSpace: srgb) {
+            let tagged = IOSurfaceCopyValue(surf, "IOSurfaceColorSpace" as CFString)
+            XCTAssertNotNil(tagged)
+            MacIOSurfacePool.shared.recycle(surf, tier: .draft, colorSpaceName: MacIOSurfacePool.colorSpaceKey(for: srgb))
+        } else {
+            XCTFail("Expected IOSurface allocation for sRGB")
+        }
+
+        let displayCS = MacIOSurfacePool.preferredDisplayColorSpace(for: NSScreen.main)
+        let displayKey = MacIOSurfacePool.colorSpaceKey(for: displayCS)
+        XCTAssertFalse(displayKey.isEmpty)
+        if let surf = MacIOSurfacePool.shared.acquire(tier: .draft, width: 64, height: 64, colorSpace: displayCS) {
+            let tagged = IOSurfaceCopyValue(surf, "IOSurfaceColorSpace" as CFString)
+            XCTAssertNotNil(tagged, "Display/ICC colorspace must be tagged on IOSurface")
+            MacIOSurfacePool.shared.recycle(surf, tier: .draft, colorSpaceName: displayKey)
+        } else {
+            XCTFail("Expected IOSurface allocation for display colorspace")
+        }
+    }
 }

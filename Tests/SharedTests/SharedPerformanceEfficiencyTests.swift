@@ -990,4 +990,173 @@ final class SharedPerformanceEfficiencyTests: XCTestCase {
             XCTAssertFalse(sym.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
     }
+
+    func testSyncStandbyPolicyCutoffAndMultiplier() {
+        XCTAssertEqual(SyncStandbyPolicy.nextDelaySeconds(stage: -1, multiplier: 1.0), 6)
+        for s in 0...3 {
+            XCTAssertEqual(SyncStandbyPolicy.nextDelaySeconds(stage: s, multiplier: 1.0), 6)
+        }
+        for s in 4...6 {
+            XCTAssertEqual(SyncStandbyPolicy.nextDelaySeconds(stage: s, multiplier: 1.0), 15)
+        }
+        for s in 7...9 {
+            XCTAssertEqual(SyncStandbyPolicy.nextDelaySeconds(stage: s, multiplier: 1.0), 45)
+        }
+        XCTAssertNil(SyncStandbyPolicy.nextDelaySeconds(stage: 10, multiplier: 1.0))
+        XCTAssertNil(SyncStandbyPolicy.nextDelaySeconds(stage: 14, multiplier: 1.0))
+        XCTAssertNil(SyncStandbyPolicy.nextDelaySeconds(stage: 99, multiplier: 3.5))
+
+        XCTAssertEqual(SyncStandbyPolicy.nextDelaySeconds(stage: 0, multiplier: 2.0), 12)
+        XCTAssertEqual(SyncStandbyPolicy.nextDelaySeconds(stage: 5, multiplier: 2.0), 30)
+        XCTAssertEqual(SyncStandbyPolicy.nextDelaySeconds(stage: 8, multiplier: 2.0), 90)
+        XCTAssertNil(SyncStandbyPolicy.nextDelaySeconds(stage: SyncStandbyPolicy.standbyCutoffStage, multiplier: 2.0))
+    }
+
+    func testInkWALStoreDeltaReplayCrashSafetyAndCompaction() throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("pink-wal-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let pdfURL = tmpDir.appendingPathComponent("Textbook.pdf")
+
+        // Build a dense 500-stroke textbook and write compacted `.ink.json`
+        var doc = InkDocument.empty(name: "Textbook.pdf")
+        var strokes: [InkStroke] = []
+        strokes.reserveCapacity(500)
+        for i in 0..<500 {
+            let x = Double(20 + (i % 25) * 20)
+            let y = Double(40 + (i / 25) * 30)
+            strokes.append(InkStroke(
+                id: "wal-s-\(i)",
+                t: Int64(1_700_000_000_000 + i),
+                tool: "pen",
+                style: "fountain",
+                color: "#1c1c1e",
+                size: 2.4,
+                pts: [x, y, 0.5, x + 12, y + 6, 0.7, x + 22, y + 2, 0.4],
+                straight: false,
+                _bakedSmooth: true,
+                _smoothLevel: 3,
+                _sens: 1.0,
+                _smartShape: nil
+            ))
+        }
+        doc.pages["1"] = strokes
+        try doc.save(for: pdfURL)
+
+        let jsonBytes = try (FileManager.default.attributesOfItem(atPath: InkDocument.sidecarURL(for: pdfURL).path)[.size] as? NSNumber)?.int64Value ?? 0
+        XCTAssertGreaterThan(jsonBytes, 10_000)
+
+        // Append a single new stroke + 1 text box via WAL
+        var updated = doc
+        let addedStroke = InkStroke(
+            id: "wal-s-500",
+            t: 1_700_000_500_000,
+            tool: "pen",
+            style: "ball",
+            color: "#007aff",
+            size: 2.0,
+            pts: [10, 10, 0.5, 40, 20, 0.5],
+            straight: false,
+            _bakedSmooth: true,
+            _smoothLevel: 3,
+            _sens: 1.0,
+            _smartShape: nil
+        )
+        updated.pages["1"]?.append(addedStroke)
+        let deltas = try XCTUnwrap(InkWALStore.computeDelta(from: doc, to: updated))
+        XCTAssertEqual(deltas.count, 1)
+        try InkWALStore.append(deltas, for: pdfURL)
+
+        let walBytes = InkWALStore.walFileSize(for: pdfURL)
+        XCTAssertGreaterThan(walBytes, 0)
+        XCTAssertGreaterThan(Double(jsonBytes) / Double(walBytes), 5.0, "WAL delta must be >5x smaller than full .ink.json")
+
+        // Simulate abrupt mid-write crash by appending a truncated JSON line
+        let walURL = InkWALStore.walURL(for: pdfURL)
+        let handle = try FileHandle(forWritingTo: walURL)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data("{\"op\":\"addStroke\",\"t\":999".utf8))
+        try handle.close()
+
+        // Reloading `.ink.json` must replay the valid WAL entry and ignore the corrupted tail
+        let replayed = InkDocument.load(for: pdfURL)
+        XCTAssertEqual(replayed.pages["1"]?.count, 501)
+        XCTAssertEqual(replayed.pages["1"]?.last?.id, "wal-s-500")
+
+        // Compaction deletes `.ink.wal` and persists all 501 strokes cleanly
+        try replayed.save(for: pdfURL)
+        XCTAssertEqual(InkWALStore.walFileSize(for: pdfURL), 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: walURL.path))
+        XCTAssertEqual(InkDocument.load(for: pdfURL).pages["1"]?.count, 501)
+
+        // Structural change (blank insert) forces full compaction (`computeDelta == nil`)
+        var withBlank = replayed
+        withBlank.blanks["b1"] = BlankPage(id: "b1", anchor: 1)
+        XCTAssertNil(InkWALStore.computeDelta(from: replayed, to: withBlank))
+    }
+
+    func testStrokePathCacheHitSpeedupInvalidationAndPurge() throws {
+        StrokePathCache.shared.purge()
+        StrokePathCache.shared.resetCounters()
+
+        var strokes: [InkStroke] = []
+        strokes.reserveCapacity(400)
+        for i in 0..<400 {
+            let x = Double((i % 20) * 28 + 20)
+            let y = Double((i / 20) * 28 + 20)
+            var pts: [Double] = []
+            for j in 0..<12 {
+                pts.append(x + Double(j) * 2.1)
+                pts.append(y + sin(Double(j) * 0.7) * 5.0)
+                pts.append(0.35 + Double(j % 4) * 0.16)
+            }
+            strokes.append(InkStroke(
+                id: "spc-\(i)",
+                t: Int64(1_700_000_000_000 + i),
+                tool: "pen",
+                style: (i % 2 == 0) ? "fountain" : "brush",
+                color: "#1c1c1e",
+                size: 2.6,
+                pts: pts,
+                straight: false,
+                _bakedSmooth: true,
+                _smoothLevel: 3,
+                _sens: 1.0,
+                _smartShape: nil
+            ))
+        }
+
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let ctx = try XCTUnwrap(CGContext(
+            data: nil, width: 600, height: 600, bitsPerComponent: 8, bytesPerRow: 0,
+            space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+
+        let tCold = CFAbsoluteTimeGetCurrent()
+        for s in strokes { StrokeGeometry.drawCommittedStroke(s, in: ctx) }
+        let coldMs = (CFAbsoluteTimeGetCurrent() - tCold) * 1000.0
+        let afterCold = StrokePathCache.shared.snapshotCounts()
+        XCTAssertEqual(afterCold.misses, 400)
+        XCTAssertEqual(afterCold.hits, 0)
+
+        let tWarm = CFAbsoluteTimeGetCurrent()
+        for s in strokes { StrokeGeometry.drawCommittedStroke(s, in: ctx) }
+        let warmMs = (CFAbsoluteTimeGetCurrent() - tWarm) * 1000.0
+        let afterWarm = StrokePathCache.shared.snapshotCounts()
+        XCTAssertEqual(afterWarm.hits, 400)
+        XCTAssertEqual(afterWarm.misses, 400)
+        XCTAssertLessThanOrEqual(warmMs, max(coldMs, 1.0) * 1.5, "Warm cached stroke redraw should not regress")
+
+        // Bumping timestamp invalidates that single stroke entry
+        var modified = strokes[0]
+        modified.t += 1
+        StrokeGeometry.drawCommittedStroke(modified, in: ctx)
+        let afterBump = StrokePathCache.shared.snapshotCounts()
+        XCTAssertEqual(afterBump.misses, 401)
+
+        // Purge clears all cached entries cleanly
+        StrokePathCache.shared.purge()
+        StrokeGeometry.drawCommittedStroke(strokes[1], in: ctx)
+        XCTAssertEqual(StrokePathCache.shared.snapshotCounts().misses, 402)
+    }
 }

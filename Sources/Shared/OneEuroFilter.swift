@@ -152,6 +152,77 @@ final class OneEuroSmoother {
     }
 }
 
+/// Thread-safe, memory-pressure-purgeable cache of precomputed committed stroke `CGPath` geometry
+/// (uniform splines and variable-width fountain/brush ribbons).
+final class StrokePathCache {
+    static let shared = StrokePathCache()
+
+    private final class Entry {
+        let path: CGPath
+        init(_ path: CGPath) { self.path = path }
+    }
+
+    private let cache = NSCache<NSString, Entry>()
+    private let statsLock = NSLock()
+    private var hitCount: UInt64 = 0
+    private var missCount: UInt64 = 0
+    private var memoryPressureSource: DispatchSourceMemoryPressure?
+
+    private init() {
+        cache.countLimit = 2500
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .global(qos: .utility))
+        source.setEventHandler { [weak self] in
+            self?.purge()
+        }
+        source.resume()
+        self.memoryPressureSource = source
+    }
+
+    deinit {
+        memoryPressureSource?.cancel()
+    }
+
+    func path(
+        for stroke: InkStroke,
+        isLinear: Bool,
+        style: String,
+        baseSize: CGFloat,
+        sensitivity: Double,
+        builder: () -> CGPath
+    ) -> CGPath {
+        let key = "\(stroke.id)|\(stroke.t)|\(stroke.pointCount)|\(isLinear ? 1 : 0)|\(style)|\(Int((baseSize * 100).rounded()))|\(Int((sensitivity * 100).rounded()))" as NSString
+        if let hit = cache.object(forKey: key) {
+            statsLock.lock()
+            hitCount &+= 1
+            statsLock.unlock()
+            return hit.path
+        }
+        let built = builder()
+        cache.setObject(Entry(built), forKey: key)
+        statsLock.lock()
+        missCount &+= 1
+        statsLock.unlock()
+        return built
+    }
+
+    func purge() {
+        cache.removeAllObjects()
+    }
+
+    func snapshotCounts() -> (hits: UInt64, misses: UInt64) {
+        statsLock.lock()
+        defer { statsLock.unlock() }
+        return (hitCount, missCount)
+    }
+
+    func resetCounters() {
+        statsLock.lock()
+        hitCount = 0
+        missCount = 0
+        statsLock.unlock()
+    }
+}
+
 enum StrokeGeometry {
     /// Returns true if the turn at `b` between `a -> b` and `b -> c` is a genuine sharp corner (> ~83°)
     /// that must be preserved crisply rather than rounded off by midpoint curve averaging.
@@ -934,7 +1005,15 @@ enum StrokeGeometry {
                 let r = baseSize * 0.5 * 1.15
                 ctx.fillEllipse(in: CGRect(x: CGFloat(s.pts[0]) - r, y: CGFloat(s.pts[1]) - r, width: r * 2, height: r * 2))
             } else {
-                let path = isLinear ? buildLinearPath(from: s.pts) : buildSmoothPath(from: s.pts)
+                let path = StrokePathCache.shared.path(
+                    for: s,
+                    isLinear: isLinear,
+                    style: style,
+                    baseSize: baseSize,
+                    sensitivity: 1.0
+                ) {
+                    isLinear ? buildLinearPath(from: s.pts) : buildSmoothPath(from: s.pts)
+                }
                 ctx.addPath(path)
                 ctx.strokePath()
             }
@@ -959,17 +1038,34 @@ enum StrokeGeometry {
         if pMax - pMin < 0.018 && n < 6 {
             let w = pointWidth(pressure: (pMin + pMax) * 0.5, baseSize: baseSize, style: style, sensitivity: sensitivity)
             ctx.setLineWidth(w)
-            ctx.addPath(buildSmoothPath(from: s.pts))
+            let path = StrokePathCache.shared.path(
+                for: s,
+                isLinear: false,
+                style: "ball",
+                baseSize: w,
+                sensitivity: 1.0
+            ) {
+                buildSmoothPath(from: s.pts)
+            }
+            ctx.addPath(path)
             ctx.strokePath()
             return
         }
 
-        let ribbon = buildCommittedVariableRibbonPath(
-            flatPts: s.pts,
-            baseSize: baseSize,
+        let ribbon = StrokePathCache.shared.path(
+            for: s,
+            isLinear: false,
             style: style,
+            baseSize: baseSize,
             sensitivity: sensitivity
-        )
+        ) {
+            buildCommittedVariableRibbonPath(
+                flatPts: s.pts,
+                baseSize: baseSize,
+                style: style,
+                sensitivity: sensitivity
+            )
+        }
         ctx.addPath(ribbon)
         ctx.fillPath(using: .winding)
     }
