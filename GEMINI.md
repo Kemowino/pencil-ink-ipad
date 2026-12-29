@@ -1,6 +1,6 @@
 # Pencil Ink Native
 
-Native PDF reader, annotator, Hobonichi planner, and Obsidian-compatible `.ink.json` companion (currently v5.2.3) targeting **iPadOS/iOS** (UIKit/SwiftUI, iOS 16+) and **Intel macOS** (AppKit, macOS 13+, `x86_64`). Features zero-copy `IOSurface` rendering with LZ4 caching, a chunked ink engine with corner-preserving One-Euro smoothing, opaque low-overhead UI (`DesignTokens`), and Google Drive CRDT sync.
+Native PDF reader, annotator, Hobonichi planner, and Obsidian-compatible `.ink.json` companion (currently v6.0.0) targeting **iPadOS/iOS** (UIKit/SwiftUI, iOS 16+) and **Intel macOS** (AppKit, macOS 13+, `x86_64`). Features zero-copy `IOSurface` rendering with LZ4 caching, a chunked ink engine with corner-preserving One-Euro smoothing, opaque low-overhead UI (`DesignTokens`), and Google Drive CRDT sync.
 
 ## Git Rules (Mandatory)
 
@@ -25,22 +25,24 @@ Native PDF reader, annotator, Hobonichi planner, and Obsidian-compatible `.ink.j
 - `project.yml` — XcodeGen project spec for `PencilInkNative` (iOS), `PencilInkNativeTests`, `PencilInkMac` (macOS), and `PencilInkMacTests`.
 - `.github/workflows/build-ipa.yml` — GitHub Actions CI build, test, artifact upload, and release workflow.
 - `Sources/Shared/` — Cross-platform core:
-  - `InkDocument.swift` — Document, stroke, page template, and annotation models.
-  - `VaultManager.swift` — Local vault/folder/book management.
+  - `InkDocument.swift`, `InkWALStore.swift` — Document, stroke, page template, annotation models, and crash-safe `.ink.wal` append-only delta journal.
+  - `VaultManager.swift` — Local vault/folder/book management (incl. `.ink.wal` & `.ink.assets` lifecycle).
   - `DriveSyncManager.swift`, `GoogleDriveClient.swift` — Google Drive CRDT delta sync, chunked transfers, and vault index.
-  - `HobonichiEngine.swift`, `OneEuroFilter.swift`, `PowerGovernor.swift`, `WireCodec.swift`, `DesignTokens.swift`, `PlatformShim.swift`, `PerformanceBenchmarkSuite.swift`.
+  - `TemplateLineGrid.swift`, `CommandPaletteEngine.swift`, `DocumentNoteSearch.swift`, `ChecklistNoteHelper.swift` — Line-snapped typing, `Cmd+K` palette, title/`#tag`/note search, and clickable `- [ ]` checklists.
+  - `StudyToolsModel.swift`, `InkAssetStore.swift`, `SplitViewState.swift` — Study Tape, Annotation Layers, Extended Right Margins, Pinned Pages, pasted/cropped images, Deep Links/Jump-Back, and Split View state.
+  - `LassoEngine.swift`, `ShapeDetector.swift` — Shared Lasso selection/transform & smart shape detection (used by both iPadOS & macOS).
+  - `HobonichiEngine.swift`, `OneEuroFilter.swift` (incl. `StrokePathCache`), `PowerGovernor.swift` (incl. `SyncStandbyPolicy`), `WireCodec.swift`, `DesignTokens.swift` (incl. `AdaptiveMetrics` & `DesignIcons`), `PlatformShim.swift`, `PerformanceBenchmarkSuite.swift`.
 - `Sources/iOS/` — iOS/iPadOS app:
   - `PencilInkApp.swift` — App entry point (`@main`).
-  - `Engine/` — `PageRasterCache.swift`, `LassoEngine.swift`, `ShapeDetector.swift`, `PencilDrawingGestureRecognizer.swift`, `TabManager.swift`, `IOSDiagnosticsTelemetry.swift`.
+  - `Engine/` — `PageRasterCache.swift`, `PencilDrawingGestureRecognizer.swift`, `TabManager.swift`, `IOSDiagnosticsTelemetry.swift`.
   - `Models/` — `AppSettings.swift`, `IncomingFileManager.swift`, `ToolPaletteStore.swift`.
-  - `Views/` — `WorkspaceRootView.swift`, `LibraryView.swift`, `NotebookScreen.swift`, `PDFNotebookViewController.swift`, `PageCanvasView.swift`, plus import/settings/sync/diagnostics/overview sheets.
+  - `Views/` — `WorkspaceRootView.swift`, `LibraryView.swift`, `NotebookScreen.swift`, `PDFNotebookViewController.swift`, `PageCanvasView.swift`, `CommandPaletteSheet.swift`, `QuickCaptureSheet.swift`, `ExcerptCardOverlay.swift`, plus import/settings/sync/diagnostics/overview sheets.
 - `Sources/Mac/` — Native macOS AppKit app:
   - `MacAppDelegate.swift` — App entry point (`@main`), menu bar, and startup sync.
-  - `MacWorkspaceWindowController.swift`, `MacLibraryViewController.swift`, `MacSidebarViewController.swift`, `MacToolOptionsBar.swift`, `MacZeroScrollCanvasView.swift`, `MacPageOverlayView.swift`, `MacInlineTextBoxView.swift`, `MacPreferences.swift`.
+  - `MacWorkspaceWindowController.swift`, `MacLibraryViewController.swift`, `MacSidebarViewController.swift`, `MacToolOptionsBar.swift`, `MacHobonichiRibbonBar.swift`, `MacCommandPaletteView.swift`, `MacPageOverviewSheet.swift`, `MacSplitPaneHeaderView.swift`, `MacExcerptCardView.swift`, `MacZeroScrollCanvasView.swift`, `MacPageOverlayView.swift`, `MacInlineTextBoxView.swift`, `MacPreferences.swift`.
   - `MacProgressivePDFRenderer.swift`, `MacIOSurfacePool.swift`, `MacVirtualPDFBuilder.swift`, `MacDriveSyncWindowController.swift`, `MacDiagnosticsWindowController.swift`, `MacDiagnosticsTelemetry.swift`.
-- `Tests/` — `SharedTests/`, `iOSTests/`, and `MacTests/` performance/efficiency XCTest suites.
+- `Tests/` — `SharedTests/` (incl. `V6ChaosAndSoakTests.swift`), `iOSTests/`, and `MacTests/` performance/efficiency & soak XCTest suites.
 - `Resources/` — `Assets.xcassets` (iOS) and `MacAssets.xcassets` (macOS).
-- Root `PencilInkNative-v*.zip` files are historical source snapshots.
 
 ## Build & Test on GitHub
 
